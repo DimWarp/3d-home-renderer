@@ -49,6 +49,34 @@ export const NOISE_GLSL = /* glsl */ `
       f.z);
   }
 
+  /* 周期性 Worley：圈绒的线圈 / 地毯的绒簇都靠它。
+     3×3 邻域取最近特征点；格心用 mod(g, per) 取 hash，所以跨过一块料的边界
+     时相邻格还是同一批特征点，拼缝连续。jitter 0.9 接近满格，线圈才不排成方阵。
+     f1 是到最近格心的距离（格为单位），w 是该格的随机亮度。 */
+  void h3dWorley(vec2 p, vec2 per, float seed, out float f1, out float w) {
+    vec2 ip = floor(p);
+    vec2 q = fract(p);
+    f1 = 1e9;
+    w = 0.0;
+    for (int y = -1; y <= 1; y++) {
+      for (int x = -1; x <= 1; x++) {
+        vec2 g = ip + vec2(float(x), float(y));
+        vec2 cell = mod(g, per);
+        vec2 jit = vec2(
+          h3dHash(cell, seed),
+          h3dHash(cell + vec2(17.0, 31.0), seed)
+        ) - 0.5;
+        vec2 r = g + 0.5 + jit * 0.9 - (ip + q);
+        float d = dot(r, r);
+        if (d < f1) {
+          f1 = d;
+          w = h3dHash(cell + vec2(5.0, 11.0), seed);
+        }
+      }
+    }
+    f1 = sqrt(f1);
+  }
+
   /* 按像素足迹淡出：0 = 这个频率已经低于像素分辨率，只剩平均值；1 = 还能分辨。
      这是解析式程序化材质的"mipmap"——没有它，远处的年轮会变成一片噪声（摩尔纹）。
 
@@ -69,6 +97,13 @@ export const NOISE_GLSL = /* glsl */ `
      频率向量的两个分量写清楚，比传一个标量更不容易用错。 */
   float h3dFade2(vec2 freq, vec2 fp) {
     return 1.0 - smoothstep(0.18, 0.52, max(freq.x * fp.x, freq.y * fp.y));
+  }
+
+  /* Worley 专用带限：圆顶/线圈是径向结构，不像值噪声那样在 2~3 像素/周期
+     就排成方格，所以窗口可以放宽到 0.35~0.7（≈1.4~2.9 像素/周期）。
+     h3dFade 的 0.18~0.52 用在它身上会把近处 6mm 的圈绒提前抹平。 */
+  float h3dFadeW(vec2 freq, vec2 fp) {
+    return 1.0 - smoothstep(0.35, 0.70, max(freq.x * fp.x, freq.y * fp.y));
   }
 
   /* 带限 fbm：**每一层**按自己的频率判断能不能采，采不动的整层淡出。

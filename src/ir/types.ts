@@ -5,13 +5,13 @@ export type LengthUnit = 'm' | 'mm' | 'cm';
 /** 上方向。内部一律 Y-up，只在入口换算 */
 export type UpAxis = 'y' | 'z';
 
-/** 内建质感（封闭列表，随库版本走）。v1 只实现 generic */
+/** 内建质感（封闭列表，随库版本走） */
 export type SurfaceBase =
   | 'generic'
-  | 'oak' | 'walnut' | 'darkwood'
+  | 'oak' | 'walnut' | 'darkwood' | 'whiteoak'
   | 'marble' | 'travertine' | 'terrazzo' | 'concrete'
-  | 'limewash' | 'clay' | 'paint'
-  | 'fabric' | 'velvet' | 'boucle' | 'linen'
+  | 'limewash' | 'clay' | 'paint' | 'plaster'
+  | 'fabric' | 'velvet' | 'boucle' | 'linen' | 'rug' | 'shortpile'
   | 'metal' | 'glass';
 
 export interface IRTexture {

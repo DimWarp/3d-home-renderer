@@ -132,6 +132,69 @@ const PLASTER = /* glsl */ `
   }
 `;
 
+const BOUCLE = /* glsl */ `
+  /* 圈绒 Bouclé：两层错开的 Worley 圆顶 + 外面一环。环是关键——
+     只有圆顶就是一排蒜头，有环才像纱线绕出来的线圈。
+     uP = [每块圈数, 圈高, 基准粗糙, 每簇色差]
+
+     Worley 是径向圆顶，不像值噪声那样在 2~3 像素/周期就排成方格，
+     所以走 h3dFadeW（窗口 0.35~0.70），比通用带限晚一点收；
+     看不见的圈其高度也一起淡到 0。 */
+  void h3dSurf(vec2 st, out vec3 col, out float rough, out float h) {
+    vec2 fp = fwidth(st);
+    float n = max(2.0, uP.x);
+    float lod = h3dFadeW(vec2(n), fp);
+
+    float fa, wa, fb, wb;
+    h3dWorley(st * n, vec2(n), uSeed, fa, wa);
+    h3dWorley(st * n + vec2(0.5, 0.31), vec2(n), uSeed + 7.0, fb, wb);
+    float la = 1.0 - h3dSstep(0.0, 0.60, fa);
+    float lb = 1.0 - h3dSstep(0.0, 0.55, fb);
+    float ring = h3dSstep(0.12, 0.22, fa) * (1.0 - h3dSstep(0.28, 0.42, fa));
+    float loop = max(max(la * 0.75, lb * 0.7), ring * 0.9);
+
+    /* 淡到平均值 0.42：这是一个圈里有料有空的面积比，不是 0.5 的拍脑袋值。 */
+    loop = mix(0.42, loop, lod);
+    float kk = mix(1.0, 0.95 + 0.10 * wa, lod * uP.w);
+    vec3 c = mix(uC1, uC2, loop);
+    col = (c + (uC0 - c) * 0.5) * kk;
+    rough = clamp(uP.z, 0.02, 1.0);
+    h = (loop - 0.42) * uP.y * lod;
+  }
+`;
+
+const SHORTPILE = /* glsl */ `
+  /* 短绒地毯：每个 Worley 格心长一簇绒头（起鼓 + 中心偏亮），叠一层
+     "一丛一丛"的疏密，再叠极细的纤维。不做任何长周期条带——
+     条纹/围边属于图案层，材质只回答"这是一块剪绒毯"。
+     uP = [每块绒簇数, 疏密频率, 纤维频率, 基准粗糙] */
+  void h3dSurf(vec2 st, out vec3 col, out float rough, out float h) {
+    vec2 fp = fwidth(st);
+    float n = max(2.0, uP.x);
+    float lodT = h3dFadeW(vec2(n), fp);
+
+    float f1, w;
+    h3dWorley(st * n, vec2(n), uSeed, f1, w);
+    float tuft = 1.0 - h3dSstep(0.10, 0.86, f1);
+    float clump = h3dFbmLod(st * uP.y, vec2(uP.y), 3, uSeed, fp);
+    float fFib = h3dFade2(vec2(uP.z), fp);
+    float fibre = mix(0.5, h3dVNoise(st * uP.z, vec2(uP.z), uSeed), fFib);
+
+    /* 颜色淡到 0.45（绒面平均亮度）；簇/疏密/纤维各自已经带限。 */
+    float t = mix(0.45, tuft * 0.5 + clump * 0.32 + fibre * 0.18, lodT);
+    float kk = mix(1.0, 0.96 + 0.08 * w, lodT);
+    vec3 c = mix(uC1, uC2, clamp(t, 0.0, 1.0));
+    col = (c + (uC0 - c) * 0.42) * kk;
+    rough = clamp(uP.w - fibre * 0.05, 0.02, 1.0);
+
+    /* 高度淡到 0：看不见的绒头就是平的。三项分开设 LOD，
+       否则纤维那层的格点在掠射角下会被 dFdx 放大成棋盘。 */
+    h = (mix(0.45, tuft, lodT) - 0.45) * 0.6
+      + (clump - 0.5) * 0.15 * h3dFade(uP.y, fp)
+      + (fibre - 0.5) * 0.12 * fFib;
+  }
+`;
+
 export const BASES: Record<string, BaseDef> = {
   generic: {
     size: [1, 1],
@@ -163,9 +226,26 @@ export const BASES: Record<string, BaseDef> = {
     bump: 0.004,
     glsl: PLASTER,
   },
+  /* 一圈约 6mm：size 0.2m / 34 圈。沙发是大面积，圈太细远看会糊成平色。 */
+  boucle: {
+    size: [0.2, 0.2],
+    params: [34, 1.0, 0.95, 1.0],
+    colors: ['#ede7dc', '#c9bfae', '#fbf8f1'],
+    bump: 0.010,
+    glsl: BOUCLE,
+  },
+  /* 一块料 1m / 96 簇 → 绒头约 1cm；纤维 460 周期约 2mm。
+     两轴必须同为 1m，否则长宽比不同的毯面会把绒头拉成椭圆。 */
+  rug: {
+    size: [1, 1],
+    params: [96, 14, 460, 0.97],
+    colors: ['#b9ab96', '#93856f', '#d8cdb9'],
+    bump: 0.008,
+    glsl: SHORTPILE,
+  },
 };
 
-/** 同一个结构走不同配色：这些名字直接复用 oak 的 GLSL */
+/** 同一个结构走不同配色：名字不同，GLSL 和参数语义复用同一个基底 */
 export const BASE_ALIASES: Record<string, string> = {
   walnut: 'oak',
   darkwood: 'oak',
@@ -173,6 +253,10 @@ export const BASE_ALIASES: Record<string, string> = {
   /* 涂料一族共用石灰洗的结构，只有配色不同：涂料墙的"质感"本来就是这个 */
   clay: 'limewash',
   paint: 'plaster',
+  /* 同一类圈绒/短绒的不同色号：结构相同，配色由 IR 的 surface.colors 给 */
+  fabric: 'boucle',
+  rust: 'boucle',
+  shortpile: 'rug',
 };
 
 export function resolveBase(name: string): BaseDef | null {
