@@ -42,8 +42,9 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
      同一个材质铺在地板和茶几上是不同的平铺次数 */
   const materialFor = (id: string | null, uvMeters: [number, number]): Material => {
     const desc = id ? ir.materials.get(id) : undefined;
-    /* 只有带程序化基底的材质才按 uvMeters 拆：平色材质与环境无关，拆了只会白涨材质数 */
-    const needsUv = !!desc && (desc.base !== 'generic' || desc.surface !== null);
+    /* 带程序化基底或拼缝层的材质才按 uvMeters 拆：平色材质与尺度无关，拆了只会白涨材质数。
+       拼缝层也吃 uvMeters（缝宽按米算），所以它同样要拆。 */
+    const needsUv = !!desc && (desc.base !== 'generic' || desc.surface !== null || desc.pattern !== null);
     const key = needsUv
       ? `${id}|${uvMeters[0].toFixed(3)}x${uvMeters[1].toFixed(3)}`
       : (id ?? '__default');
@@ -52,7 +53,7 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
     const mat = createMaterial(
       desc ?? {
         id: '__default', base: 'generic', bump: { scale: 22, amount: 0, aspect: [1, 1, 1] }, surface: null,
-        map: null, color: '#cccccc', tint: 'multiply', roughness: 1, metalness: 0,
+        pattern: null, map: null, color: '#cccccc', tint: 'multiply', roughness: 1, metalness: 0,
         normal: null, ao: null, emissive: { color: '#000', map: null, intensity: 0 },
         alpha: 'opaque', alphaCutoff: 0.5, doubleSided: false, defaultOverlay: null,
       },

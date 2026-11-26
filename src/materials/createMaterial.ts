@@ -27,12 +27,14 @@ export function createMaterial(m: NormalizedMaterial, uvMeters: [number, number]
     mat.emissiveIntensity = m.emissive.intensity;
   }
 
-  /* 两层注入：
+  /* 三层注入：
      - surface：UV 空间图案（只有声明了基底才有）
+     - pattern：米制拼缝（板条 / 方砖），叠在基底上面
      - detail：世界空间微起伏（bump.amount > 0 就有，纯色材质也吃得到） */
   const sf = m.surface;
   const wantsSurface = m.base !== 'generic' || sf !== null;
   applyExtensions(mat, {
+    uvMeters,
     surface: wantsSurface
       ? {
           base: m.base,
@@ -44,9 +46,11 @@ export function createMaterial(m: NormalizedMaterial, uvMeters: [number, number]
           uvMeters,
         }
       : null,
+    pattern: m.pattern,
     detail: m.bump.amount > 0
       ? { scale: m.bump.scale, amount: m.bump.amount, aspect: m.bump.aspect }
       : null,
   });
+  return mat;
   return mat;
 }

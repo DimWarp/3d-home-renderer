@@ -16,6 +16,8 @@
 import { Color, Vector2, Vector4, type MeshStandardMaterial } from 'three';
 import { NOISE_GLSL, SURFACE_HEADER } from './noise.js';
 import { resolveBase } from './bases.js';
+import { PATTERN_GLSL, patternUniforms } from '../pattern.js';
+import type { NormalizedPattern } from '../../ir/normalize.js';
 
 export interface SurfaceSpec {
   /** 基底 id，见 BASES */
@@ -45,6 +47,9 @@ export interface DetailSpec {
 export interface Extensions {
   surface?: SurfaceSpec | null;
   detail?: DetailSpec | null;
+  pattern?: NormalizedPattern | null;
+  /** 几何 uv 一个单位等于多少米。基底和拼缝层共用 */
+  uvMeters?: [number, number];
 }
 
 /** 补齐到 n 个，缺的用最后一个补（和参数表里的写法一致） */
@@ -57,7 +62,8 @@ function pad<T>(arr: T[], n: number, fallback: T): T[] {
 export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boolean {
   const surface = ext.surface ?? null;
   const detail = ext.detail && ext.detail.amount > 0 && ext.detail.scale > 0 ? ext.detail : null;
-  if (!surface && !detail) return false;
+  const pattern = ext.pattern ?? null;
+  if (!surface && !detail && !pattern) return false;
 
   const def = surface ? resolveBase(surface.base) : null;
   if (surface && !def) return false;
@@ -70,6 +76,8 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
     : [1, 1];
   const colors = pad(surface?.colors.length ? surface.colors : (def?.colors ?? ['#ffffff']), 3, '#ffffff');
   const params = pad(surface?.params.length ? surface.params : (def?.params ?? [0]), 4, 0);
+  /* 拼缝层和基底共用同一套米制 uv —— 一个表面只可能有一套物理尺寸 */
+  const uvMet: [number, number] = ext.uvMeters ?? surface?.uvMeters ?? [1, 1];
 
   const uniforms = {
     uSize: { value: new Vector2(size[0], size[1]) },
@@ -79,10 +87,11 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
     uP: { value: new Vector4(params[0]!, params[1]!, params[2]!, params[3]!) },
     uSeed: { value: surface?.seed ?? 0 },
     uBump: { value: (def?.bump ?? 0.01) * (surface?.bump ?? 1) },
-    uUvMeters: { value: new Vector2(surface?.uvMeters[0] ?? 1, surface?.uvMeters[1] ?? 1) },
+    uUvMeters: { value: new Vector2(uvMet[0], uvMet[1]) },
     uDetScale: { value: detail?.scale ?? 0 },
     uDetAmount: { value: detail?.amount ?? 0 },
     uDetAspect: { value: new Vector4(...(detail?.aspect ?? [1, 1, 1]), 0) },
+    ...(patternUniforms(pattern) ?? {}),
   };
 
   mat.defines = { ...(mat.defines ?? {}), H3D_SURFACE: '' };
@@ -102,45 +111,82 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
         '#include <begin_vertex>\n  vUvM = uv * uUvMeters;\n  vH3dWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;',
       );
 
-    const head = `${NOISE_GLSL}\n${surface ? SURFACE_HEADER : ''}\n${surface ? def!.glsl : ''}`;
+    const head = `${NOISE_GLSL}\n${surface ? SURFACE_HEADER : ''}\n${surface ? def!.glsl : ''}\n${pattern ? PATTERN_GLSL : ''}`;
 
     let fs = shader.fragmentShader.replace(
       '#include <common>',
       `#include <common>\n  varying vec3 vH3dWPos;\n  uniform float uSeed;\n  uniform float uDetScale;\n  uniform float uDetAmount;\n  uniform vec4 uDetAspect;\n${head}`,
     );
 
-    /* ① 基底：颜色、粗糙度、高度一次算完，后两处复用 */
+    /* ① 基底 + 拼缝：颜色、粗糙度、高度一次算完，后两处复用。
+       拼缝放在基底之后：缝要压在木纹上面，而不是被木纹调制。 */
+    let colorBlock = '#include <color_fragment>';
     if (surface) {
-      fs = fs
-        .replace(
-          '#include <color_fragment>',
-          `#include <color_fragment>
+      colorBlock += `
           vec2 h3dSt = vUvM / uSize;
           vec3 h3dCol;
           float h3dRough;
           float h3dH;
           h3dSurf(h3dSt, h3dCol, h3dRough, h3dH);
-          diffuseColor.rgb *= h3dCol;`,
-        )
-        .replace(
-          '#include <roughnessmap_fragment>',
-          `#include <roughnessmap_fragment>
+          diffuseColor.rgb *= h3dCol;`;
+    }
+    if (pattern) {
+      colorBlock += `
+          float h3dPatCover;
+          float h3dPatHalo;
+          float h3dPatHeight;
+          float h3dPatTint;
+          h3dPattern(vUvM, h3dPatCover, h3dPatHalo, h3dPatHeight, h3dPatTint);
+          /* 每块的色差是"同一批料不同块"的色偏，乘在固有色上 */
+          diffuseColor.rgb *= h3dPatTint;
+          /* 缝是填进去的胶/灰：往缝色上混，不是乘黑。
+             乘法永远只能逼近黑，混色才能让缝是棕的、灰的甚至白的（填缝剂）。
+             缝深控制混多少；软暗带只给 10%，它是倒角的外缘，不该被染成实心色。 */
+          float h3dPatMix = clamp(uPatP.w * (h3dPatCover + h3dPatHalo * 0.10), 0.0, 1.0);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uPatColor, h3dPatMix);`;
+    }
+    fs = fs.replace('#include <color_fragment>', colorBlock);
+
+    if (surface) {
+      fs = fs.replace(
+        '#include <roughnessmap_fragment>',
+        `#include <roughnessmap_fragment>
           roughnessFactor = clamp(h3dRough, 0.02, 1.0);`,
-        )
-        /* 法线扰动：坡度必须除以"每像素走过多少世界距离"，否则同样 1cm 的起伏
-           远处几乎看不见、近处炸开。dFdx 必须无条件求值（非一致控制流里是未定义行为）。 */
-        .replace(
-          '#include <normal_fragment_maps>',
-          `#include <normal_fragment_maps>
+      );
+    }
+    if (pattern) {
+      fs = fs.replace(
+        '#include <roughnessmap_fragment>',
+        `#include <roughnessmap_fragment>
+          /* 缝里的灰浆比木头糙 */
+          roughnessFactor = clamp(mix(roughnessFactor, 0.96, h3dPatCover), 0.02, 1.0);`,
+      );
+    }
+    /* 法线扰动：坡度必须除以"每像素走过多少世界距离"，否则同样 1cm 的起伏
+       远处几乎看不见、近处炸开。dFdx 必须无条件求值（非一致控制流里是未定义行为）。
+       基底和拼缝各贡献一份高度，加在一起求一次导 —— 分开求导再相加是等价的，
+       但只除一次 h3dFp 更省，也不容易出现两份坡度各自爆掉。 */
+    if (surface || pattern) {
+      const height = [
+        surface ? 'dFdx(h3dH) * uBump' : null,
+        pattern ? 'dFdx(h3dPatHeight)' : null,
+      ].filter(Boolean).join(' + ');
+      const heightY = [
+        surface ? 'dFdy(h3dH) * uBump' : null,
+        pattern ? 'dFdy(h3dPatHeight)' : null,
+      ].filter(Boolean).join(' + ');
+      fs = fs.replace(
+        '#include <normal_fragment_maps>',
+        `#include <normal_fragment_maps>
           {
             vec3 h3dPos = -vViewPosition;
             vec2 h3dFp = vec2(max(length(dFdx(h3dPos)), 1e-4), max(length(dFdy(h3dPos)), 1e-4));
-            vec2 h3dSlope = vec2(dFdx(h3dH), dFdy(h3dH)) / h3dFp * uBump;
+            vec2 h3dSlope = vec2(${height}, ${heightY}) / h3dFp;
             float h3dSl = length(h3dSlope);
             if (h3dSl > 1.0) h3dSlope *= 1.0 / h3dSl;
             normal = normalize(normal - vec3(h3dSlope, 0.0));
           }`,
-        );
+      );
     }
 
     /* ② 细节层：世界空间噪声。着色器里所有 dFdx 都在条件外先算好——
@@ -191,7 +237,8 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
   };
 
   /* 同一套注入代码共用同一个编译产物；参数走 uniform，改参数不触发重编译 */
-  mat.customProgramCacheKey = () => `h3d:${surface ? surface.base : 'none'}:${detail ? 'd' : '-'}`;
+  mat.customProgramCacheKey = () =>
+    `h3d:${surface ? surface.base : 'none'}:${detail ? 'd' : '-'}:${pattern ? 'p' : '-'}`;
   mat.needsUpdate = true;
   return true;
 }

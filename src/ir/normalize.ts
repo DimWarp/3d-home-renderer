@@ -32,6 +32,17 @@ export interface NormalizedAsset {
   triangles: number;
 }
 
+export interface NormalizedPattern {
+  kind: 'plank' | 'tile';
+  cell: [number, number];
+  offset: number;
+  jitter: number;
+  seam: number;
+  depth: number;
+  tint: number;
+  color: string | number;
+}
+
 export interface NormalizedMaterial {
   id: string;
   base: string;
@@ -42,6 +53,7 @@ export interface NormalizedMaterial {
     params: number[];
     seed: number;
   } | null;
+  pattern: NormalizedPattern | null;
   map: string | null;
   color: string | number;
   tint: 'multiply' | 'replace';
@@ -173,6 +185,7 @@ const DEFAULT_MATERIAL = (id: string): NormalizedMaterial => ({
   base: 'generic',
   bump: { scale: 22, amount: 0, aspect: [1, 1, 1] },
   surface: null,
+  pattern: null,
   map: null,
   color: '#ffffff',
   tint: 'multiply',
@@ -228,6 +241,27 @@ export function normalizeIR(ir: IR): { ir: NormalizedIR; warnings: Warning[] } {
         params,
         seed: num(sf.seed, 0),
       };
+    }
+    if (isObj(raw.pattern)) {
+      const pt = raw.pattern;
+      const kind = pt.kind === 'tile' ? 'tile' : 'plank';
+      const cellRaw = Array.isArray(pt.cell) ? num2(pt.cell) : null;
+      if (!cellRaw) {
+        warn('PAT_BAD_CELL', `materials.${id}.pattern.cell`, '拼缝层缺 cell，已忽略这一层');
+      } else if (cellRaw[0] <= 0 || cellRaw[1] <= 0) {
+        warn('PAT_BAD_CELL', `materials.${id}.pattern.cell`, 'cell 必须为正，已忽略这一层');
+      } else {
+        m.pattern = {
+          kind,
+          cell: cellRaw,
+          offset: clamp01(num(pt.offset, kind === 'tile' ? 0 : 0.5)),
+          jitter: clamp01(num(pt.jitter, kind === 'tile' ? 0 : 0.34)),
+          seam: Math.max(0, num(pt.seam, 0.0055)),
+          depth: Math.max(0, Math.min(1, num(pt.depth, 0.58))),
+          tint: clamp01(num(pt.tint, 0)),
+          color: typeof pt.color === 'string' || typeof pt.color === 'number' ? pt.color : '#2a1a0e',
+        };
+      }
     }
     if (typeof raw.map === 'string') m.map = raw.map;
     if (typeof p.color === 'string' || typeof p.color === 'number') m.color = p.color;

@@ -11,6 +11,6 @@ export type { PipelineParams } from './pipeline/createPipeline.js';
 /* IR 类型：调用者拼数据时需要，纯类型，运行时零开销 */
 export type {
   IR, IRAsset, IRItem, IRMaterial, IRTexture, IROverlay, IRLight, IRLights, IREnv,
-  IRAtmosphere, IRFog, IRFogAperture,
+  IRAtmosphere, IRFog, IRFogAperture, IRSurface, IRPattern,
   LengthUnit, UpAxis, LightType, SurfaceBase,
 } from './ir/types.js';

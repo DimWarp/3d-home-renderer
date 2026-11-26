@@ -36,6 +36,34 @@ export interface IRSurface {
   seed?: number;
 }
 
+/**
+ * 拼缝层：板条 / 方砖怎么拼。
+ *
+ * 它和 `base` 是两件事，必须分开：
+ *   · `base` 回答"这块料是什么"（年轮、石纹、织纹），按 `surface.size` 铺；
+ *   · `pattern` 回答"这些料怎么拼起来"（缝在哪、每块差多少色、缝多深），
+ *     按米算，所以地板上一块板 1.9m、茶几上还是一块板 1.9m。
+ * 合一的话，换板长就得连木纹一起缩放，木纹会跟着变大变小。
+ */
+export interface IRPattern {
+  /** 拼法：plank 错缝板条 / tile 方砖（齐缝） */
+  kind: 'plank' | 'tile';
+  /** 一块料多大（米）[沿 u, 沿 v]；plank 是 [板长, 板宽] */
+  cell?: [number, number];
+  /** 错缝：每行相对上一行平移多少块（0 齐缝 / 0.5 错半块） */
+  offset?: number;
+  /** 行间附加随机相位（0~1 块），打散规则错缝 */
+  jitter?: number;
+  /** 缝宽（米） */
+  seam?: number;
+  /** 缝深（相对高度，缝是一条沟） */
+  depth?: number;
+  /** 每块之间的亮度差幅度（0 = 每块一模一样） */
+  tint?: number;
+  /** 缝色（一般是深色，缝是填进去的胶/灰） */
+  color?: string | number;
+}
+
 export interface IRMaterial {
   /** 内建质感 id；缺省 'generic' */
   base?: SurfaceBase;
@@ -52,6 +80,8 @@ export interface IRMaterial {
   };
   /** 程序化基底的数据部分（配色 / 一块料多大 / 专属参数） */
   surface?: IRSurface;
+  /** 拼缝层（板条 / 方砖）。不给 = 不拼，就是这一块料铺满 */
+  pattern?: IRPattern | null;
   /** 颜色贴图 id */
   map?: string | null;
   pbr?: {

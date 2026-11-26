@@ -78,6 +78,48 @@ const GENERIC = /* glsl */ `
   }
 `;
 
+const PLASTER = /* glsl */ `
+  /* 石灰洗 / 涂料墙面。参考场景 k=14 的做法，参数原样保留：
+     uP = [斑驳强度, 颗粒强度, 底色调回比例, 基准粗糙度]，配色 C0 底 / C1 深 / C2 浅。
+
+     关键在那两个**斜向矩阵**：把噪声沿某个方向拉长，画面上就是一道道带流挂感的
+     竖向斑驳，而不是均匀的砂面。
+       q1 = (6x+2y, -4x+12y) → 沿 (2,12) 方向拉长，接近重力方向
+       q2 = (-3x+6y,  8x+4y) → 反向斜切，把斑块的边打碎
+     权重 .5/.3/.2 送进 sstep(.25,.75) 才会切出"斑块"；直接混是渐变，墙就像脏了。
+
+     为什么旋转之后还能平铺：fbm 每层 per 与坐标同步翻倍，条件化简成
+     "Δ 能被初始 per 整除"。q1 在 x+1 时增量 (6,-4)×(2,4)=(12,-16)，12%2=0、
+     -16%4=0；q2 增量 (-3,8)×(3,4)=(-9,32)，-9%3=0、32%4=0。
+     矩阵元素与 per 同乘一个系数时这个关系恒成立，所以整体缩放频率不会破平铺。
+
+     频率**不要**抬：这一层在 2.4m 的块里是"1.1m 尺度的柔和流挂"。乘 2 之后
+     同样的结构缩到 55cm，不再是墙面斑驳，而是像墙纸的横向刷痕，远景连成竖带。
+     想延长重复周期只能放大 size。 */
+  void h3dSurf(vec2 st, out vec3 col, out float rough, out float h) {
+    vec2 fp = fwidth(st);
+    float big = h3dFbmLod(st * 2.0, vec2(2.0), 6, uSeed, fp);
+    /* 先把坐标扭一下：没刷匀的石灰，斑块边缘不会是规整的圆 */
+    float wx = st.x + (h3dFbmLod(st * 3.0 + 0.1, vec2(3.0), 3, uSeed, fp) - 0.5) * 0.2;
+    float wy = st.y + (h3dFbmLod(st * 3.0 + 0.6, vec2(3.0), 3, uSeed, fp) - 0.5) * 0.2;
+    float s1 = h3dFbmLod(vec2(6.0 * wx + 2.0 * wy, -4.0 * wx + 12.0 * wy), vec2(2.0, 4.0), 6, uSeed, fp);
+    float s2 = h3dFbmLod(vec2(-3.0 * wx + 6.0 * wy, 8.0 * wx + 4.0 * wy), vec2(3.0, 4.0), 5, uSeed, fp);
+
+    /* 窗口 .25~.75、权重 .5/.3/.2 —— 这套数出来的纹理只有 ±15 个灰阶，
+       正是"大面积看不出重复"的本钱。收窄窗口是在跟原始设计对着干。 */
+    float k = h3dSstep(0.25, 0.75, big * 0.5 + s1 * 0.3 + s2 * 0.2) * uP.x;
+    vec3 c = mix(uC1, uC2, k);
+    /* 拉回一点 C0 底色，两块之间才不是生硬拼接 */
+    col = c + (uC0 - c) * uP.z;
+    rough = uP.w * (1.0 - (s1 - 0.5) * 0.06);
+
+    /* 颗粒：极细的一层起伏，靠细节层（世界空间 22~24/m）出，这里只留一点点 */
+    float grain = h3dFbmLod(st * 90.0, vec2(90.0), 2, uSeed, fp);
+    col *= 1.0 + (grain - 0.5) * 0.05 * uP.y;
+    h = s1 * 0.3 + big * 0.15 + (grain - 0.5) * 0.03;
+  }
+`;
+
 export const BASES: Record<string, BaseDef> = {
   generic: {
     size: [1, 1],
@@ -93,6 +135,22 @@ export const BASES: Record<string, BaseDef> = {
     bump: 0.020,
     glsl: OAK,
   },
+  /* 墙面：一块料 2.4~2.6m。repeat 不到两次才看不出重复，
+     但块太大又会让 1024 级的分辨率不够——2.6 是参考场景试出来的中间值 */
+  limewash: {
+    size: [2.6, 2.6],
+    params: [1.0, 1.0, 0.30, 0.93],
+    colors: ['#d4bf9e', '#bfa681', '#e3d2b6'],
+    bump: 0.004,
+    glsl: PLASTER,
+  },
+  plaster: {
+    size: [2.6, 2.6],
+    params: [1.0, 1.0, 0.30, 0.94],
+    colors: ['#d8d2c8', '#c4beb3', '#e6e0d6'],
+    bump: 0.004,
+    glsl: PLASTER,
+  },
 };
 
 /** 同一个结构走不同配色：这些名字直接复用 oak 的 GLSL */
@@ -100,6 +158,9 @@ export const BASE_ALIASES: Record<string, string> = {
   walnut: 'oak',
   darkwood: 'oak',
   whiteoak: 'oak',
+  /* 涂料一族共用石灰洗的结构，只有配色不同：涂料墙的"质感"本来就是这个 */
+  clay: 'limewash',
+  paint: 'plaster',
 };
 
 export function resolveBase(name: string): BaseDef | null {
