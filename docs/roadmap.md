@@ -222,6 +222,16 @@ mm 场景的 `fix[0] = 0.001` 且平移分量保持 1（验收 #21 的前置）�
 - 修掉 `aoRadius`：schema 标它 uniform，但原来只有重建管线才生效
 - 示例仓的参数面板完全由 describe() 生成，页面不写滑杆表；验收 #24 有独立测试
 
+### M3-1 高频变换通道 ✅ 已完成
+
+- `HomeRenderer.setTransforms([{id, matrix}])`：只写已有 Mesh 的 matrix，
+  不增删对象、不重编译材质；`beginInteractive()` / `endInteractive()` 包住拖动过程，
+  结束时重新贴合阴影相机
+- `BuiltScene` 保存 id→Mesh 与 id→fix，坏 id / 坏矩阵只写 warning，不抛异常
+- `stats.rebuilds` 计数；拖动测试断言前后不变（验收 #10）
+- 示例页自己用隐形盒拾取并算平面拖动，库不知道谁在拖——符合"调用者拥有交互"的边界
+- 剩余：`patch` / `setOverrides` / `setSelection` / `setHover` 与实例化通道
+
 ## 仓库结构约定
 
 ```

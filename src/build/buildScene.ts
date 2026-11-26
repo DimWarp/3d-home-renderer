@@ -8,15 +8,25 @@ import {
   AmbientLight, Box3, Color, DirectionalLight, Group, HemisphereLight, Matrix4,
   Mesh, Object3D, PointLight, SpotLight, Vector3, type Material,
 } from 'three';
-import type { NormalizedIR } from '../ir/normalize.js';
+import type { NormalizedIR, Warning } from '../ir/normalize.js';
 import { createMaterial } from '../materials/createMaterial.js';
 
 export interface BuiltScene {
   root: Group;
   /** 主太阳：体积雾与光束要用它的方向与颜色。没有方向光时为 null */
   sun: { dir: Vector3; color: Color; intensity: number } | null;
+  /** 高频通道用：id → Mesh。只写 matrix，不碰场景拓扑 */
+  objects: Map<string, Mesh>;
+  /** 每个资产的单位/轴向修正，setTransforms 要把 item.matrix × fix 写回 mesh */
+  fixes: Map<string, Matrix4>;
   dispose(): void;
   counts: { meshes: number; materials: number; lights: number; triangles: number };
+}
+
+export interface TransformPatch {
+  id: string;
+  /** IR 坐标（米 / Y-up）下的物件矩阵，列主序。库内部会再乘资产的 fix */
+  matrix: ArrayLike<number>;
 }
 
 const DEG = Math.PI / 180;
@@ -77,6 +87,8 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
   /* ── 物件 ─────────────────────────────────────────── */
   const tmp = new Matrix4();
   const fix = new Matrix4();
+  const objects = new Map<string, Mesh>();
+  const fixes = new Map<string, Matrix4>();
   let meshes = 0;
   let triangles = 0;
 
@@ -91,9 +103,11 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
 
     const mesh = new Mesh(asset.geometry, mats.length === 1 ? mats[0]! : mats);
     mesh.name = item.id;
+    objects.set(item.id, mesh);
 
     // 世界矩阵 = item.matrix × 单位/轴向修正
     fix.fromArray(asset.fix as number[]);
+    fixes.set(item.id, fix.clone());
     tmp.fromArray(item.matrix);
     tmp.multiply(fix);
     mesh.matrixAutoUpdate = false;
@@ -177,13 +191,49 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
   return {
     root,
     sun: sunInfo,
+    objects,
+    fixes,
     counts: { meshes, materials: matCache.size, lights: lights.children.length, triangles },
     dispose() {
       for (const m of matCache.values()) m.dispose();
       matCache.clear();
+      objects.clear();
+      fixes.clear();
       root.clear();
     },
   };
+}
+
+/**
+ * 高频变换通道：只改已有 Mesh 的矩阵，不建/删对象，也不重编译材质。
+ *
+ * 坏 id / 坏矩阵只记 warning，绝不抛异常——拖动过程中调用者可能拿到过期 id。
+ */
+export function applyTransforms(built: BuiltScene | null, patches: readonly TransformPatch[]): Warning[] {
+  const warnings: Warning[] = [];
+  if (!patches?.length) return warnings;
+  const tmp = new Matrix4();
+  for (const p of patches) {
+    if (!p || typeof p.id !== 'string') {
+      warnings.push({ code: 'TRANSFORM_BAD_ID', path: 'setTransforms', message: '变换项缺 id' });
+      continue;
+    }
+    const mesh = built?.objects.get(p.id);
+    const fix = built?.fixes.get(p.id);
+    if (!mesh || !fix) {
+      warnings.push({ code: 'TRANSFORM_UNKNOWN_ID', path: `setTransforms.${p.id}`, message: `未知物件 ${p.id}` });
+      continue;
+    }
+    const m = p.matrix;
+    if (!m || m.length !== 16 || !Array.from(m).every(Number.isFinite)) {
+      warnings.push({ code: 'TRANSFORM_BAD_MATRIX', path: `setTransforms.${p.id}`, message: '矩阵必须是 16 个有限数字' });
+      continue;
+    }
+    tmp.fromArray(m as number[]).multiply(fix);
+    mesh.matrix.copy(tmp);
+    mesh.matrixWorldNeedsUpdate = true;
+  }
+  return warnings;
 }
 
 /** 阴影相机贴合：把方向光/聚光灯的投影范围收到场景包围盒，避免分辨率浪费与裁切 */

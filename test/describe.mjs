@@ -53,6 +53,8 @@ test('describe() 自报的能力与已有基底一致', () => {
   const d = describeMod.describeRenderer();
   assert.equal(d.capabilities.ao, 1);
   assert.equal(d.capabilities.dof, 1);
+  assert.equal(d.capabilities.transforms, 1);
+  assert.equal(d.capabilities.patch, 0);
   assert.equal(d.capabilities.instancing, 0, 'M3 才做实例化，不能提前许诺');
   for (const name of ['oak', 'plaster', 'boucle', 'rug']) {
     assert.ok(d.bases.includes(name), `缺基底 ${name}`);

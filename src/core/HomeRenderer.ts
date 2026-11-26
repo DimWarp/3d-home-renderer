@@ -6,7 +6,9 @@ import {
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
 import { normalizeIR, type NormalizedIR, type Warning } from '../ir/normalize.js';
 import type { IR } from '../ir/types.js';
-import { buildScene, fitShadowToScene, type BuiltScene } from '../build/buildScene.js';
+import {
+  applyTransforms, buildScene, fitShadowToScene, type BuiltScene, type TransformPatch,
+} from '../build/buildScene.js';
 import { createEnvTexture } from '../env/preset.js';
 import { createPipeline, DEFAULT_PIPELINE, type Pipeline, type PipelineParams } from '../pipeline/createPipeline.js';
 import { describeRenderer, type DescribeResult } from '../query/describe.js';
@@ -60,6 +62,9 @@ export class HomeRenderer {
 
   #warnings: Warning[] = [];
   #disposed = false;
+  /** 场景重建次数。拖动只写矩阵，这个数不能涨 */
+  #rebuilds = 0;
+  #interactive = false;
 
   constructor(target: RenderTarget, options: HomeRendererOptions = {}) {
     if (target == null) {
@@ -86,6 +91,7 @@ export class HomeRenderer {
   /** 只读统计，供调用者决定要不要降档 */
   get stats(): {
     meshes: number; materials: number; lights: number; triangles: number; drawCalls: number;
+    rebuilds: number;
   } {
     return {
       meshes: this.#built?.counts.meshes ?? 0,
@@ -93,6 +99,7 @@ export class HomeRenderer {
       lights: this.#built?.counts.lights ?? 0,
       triangles: this.#built?.counts.triangles ?? 0,
       drawCalls: this.#pipeline?.frame.calls ?? 0,
+      rebuilds: this.#rebuilds,
     };
   }
 
@@ -139,6 +146,7 @@ export class HomeRenderer {
     this.#built = built;
     this.#scene = scene;
     this.#normalized = normalized;
+    this.#rebuilds++;
     this.#pipeline = null;          // 场景换了，旧管线连的树已经不在
     this.#pipelineKey = '';
     return warnings;
@@ -148,6 +156,37 @@ export class HomeRenderer {
   setCamera(camera: Camera): void {
     this.#assertAlive();
     this.#camera = camera;
+  }
+
+  /** 是否处于交互预览。拖动过程里调用者驱动 raf，库只写矩阵 */
+  get interactive(): boolean {
+    return this.#interactive;
+  }
+
+  /**
+   * 高频变换通道：只改已有物件的矩阵，不重建场景、不重编译材质。
+   *
+   * 矩阵用 IR 坐标（米 / Y-up），列主序；库内部会乘回资产的 units/up 修正。
+   * 未知 id / 坏矩阵只写 warnings，不抛异常——拖动时调用者可能拿着过期 id。
+   */
+  setTransforms(patches: readonly TransformPatch[]): readonly Warning[] {
+    this.#assertAlive();
+    const warnings = applyTransforms(this.#built, patches);
+    if (warnings.length) this.#warnings.push(...warnings);
+    return warnings;
+  }
+
+  /** 拖动开始：库进入轻量模式，调用者每帧 setTransforms 即可 */
+  beginInteractive(): void {
+    this.#assertAlive();
+    this.#interactive = true;
+  }
+
+  /** 拖动结束：重新贴合阴影相机；不重建场景 */
+  endInteractive(): void {
+    if (this.#disposed || !this.#interactive) return;
+    this.#interactive = false;
+    if (this.#built) fitShadowToScene(this.#built.root);
   }
 
   /** 当前管线参数（只读快照，改它不生效） */

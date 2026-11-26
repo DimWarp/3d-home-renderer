@@ -51,6 +51,11 @@ const CAPABILITIES: Record<string, 0 | 1> = {
   bloom: 1,
   grade: 1,
   shadows: 1,
+  /* M3-1：只写矩阵的高频通道已经可用；结构 patch / 逐实例覆写还没做 */
+  transforms: 1,
+  patch: 0,
+  overrides: 0,
+  selection: 0,
   /* 库自建上下文时 antialias:false；注入 renderer 时由调用者决定 */
   msaa: 0,
   instancing: 0,
