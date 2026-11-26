@@ -93,7 +93,7 @@ export interface IRItem {
   dynamic?: boolean;
 }
 
-export type LightType = 'sun' | 'area' | 'point' | 'spot';
+export type LightType = 'sun' | 'area' | 'point' | 'spot' | 'hemi';
 
 export interface IRLight {
   type: LightType;
@@ -110,6 +110,9 @@ export interface IRLight {
   pos?: [number, number, number];
   distance?: number;
   decay?: number;
+  /** hemi：天空色 / 地面色 */
+  skyColor?: string | number;
+  groundColor?: string | number;
   /** 只有 sun / spot 允许投影 */
   shadow?: boolean;
 }

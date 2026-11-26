@@ -74,6 +74,8 @@ export interface NormalizedLight {
   distance: number;
   decay: number;
   shadow: boolean;
+  skyColor: string | number;
+  groundColor: string | number;
 }
 
 export interface NormalizedIR {
@@ -91,7 +93,7 @@ export interface NormalizedIR {
 }
 
 const UNIT_SCALE: Record<LengthUnit, number> = { m: 1, mm: 0.001, cm: 0.01 };
-const LIGHT_TYPES = new Set(['sun', 'area', 'point', 'spot']);
+const LIGHT_TYPES = new Set(['sun', 'area', 'point', 'spot', 'hemi']);
 /** 只有这些类型能投影；点光阴影是 cube map，不支持 */
 const SHADOWABLE = new Set(['sun', 'spot']);
 
@@ -323,6 +325,8 @@ export function normalizeIR(ir: IR): { ir: NormalizedIR; warnings: Warning[] } {
       distance: num(raw.distance, 0),
       decay: num(raw.decay, 2),
       shadow,
+      skyColor: typeof raw.skyColor === 'string' || typeof raw.skyColor === 'number' ? raw.skyColor : '#ffffff',
+      groundColor: typeof raw.groundColor === 'string' || typeof raw.groundColor === 'number' ? raw.groundColor : '#444444',
     });
   }
   if (shadowCount > 2) warn('LIGHTS_SHADOW_BUDGET', 'lights.slots', `投影灯 ${shadowCount} 盏，预算上限 2`);
