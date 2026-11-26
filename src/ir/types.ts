@@ -21,11 +21,37 @@ export interface IRTexture {
   aniso?: number;
 }
 
+/**
+ * 程序化基底的**数据**部分：一块料多大、用什么配色、参数是多少。
+ * 结构本身由 `base` 决定（见库内建基底表），这里只给"这一块料长什么样"。
+ */
+export interface IRSurface {
+  /** 一块料铺多少米 [x, y]；缺省用基底的默认值 */
+  size?: [number, number];
+  /** 调色板（sRGB），最多三个，语义由基底决定（木材：早材 / 晚材 / 导管） */
+  colors?: (string | number)[];
+  /** 基底专属参数，语义见文档的材质表 */
+  params?: number[];
+  /** 同一基底的不同随机种子 */
+  seed?: number;
+}
+
 export interface IRMaterial {
   /** 内建质感 id；缺省 'generic' */
   base?: SurfaceBase;
-  /** 整体凹凸：只暴露尺度与强度 */
-  bump?: { scale?: number; amount?: number };
+  /**
+   * 世界空间细节层（所有材质都吃得到的那种"表面颗粒"）。
+   * - `scale`：每米多少个噪声周期。涂料 22 / 木 30 / 石 26 / 地毯 85
+   * - `amount`：强度，0 = 关
+   * - `aspect`：各向异性，木纹沿板长方向拉成丝而不是圆斑
+   */
+  bump?: {
+    scale?: number;
+    amount?: number;
+    aspect?: [number, number, number];
+  };
+  /** 程序化基底的数据部分（配色 / 一块料多大 / 专属参数） */
+  surface?: IRSurface;
   /** 颜色贴图 id */
   map?: string | null;
   pbr?: {

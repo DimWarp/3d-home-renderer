@@ -1,0 +1,184 @@
+/**
+ * 把程序化表面注入一个 MeshStandardMaterial。
+ *
+ * 两层，可以单独用也可以叠加：
+ * - **基底（surface）**：UV 空间的图案，回答"这块料是什么"（年轮、织纹、石纹）。
+ *   按 `一块料多少米` 铺，所以铺到地板和茶几上密度一致。
+ * - **细节（detail）**：世界空间的微起伏，回答"这块料表面糙不糙"。不依赖 UV，
+ *   所以合批之后跨物体仍然连成一片，接缝处不会断。
+ *
+ * 只用一个 `onBeforeCompile`：两层的注入点相同，分成两个会互相覆盖。
+ *
+ * 为什么用字符串替换而不是自写 ShaderMaterial：我们要的正是 three 那套 PBR
+ * （IBL、区域光、阴影、色调映射），重写等于把这些全部复制一遍还得跟着升级。
+ * 替换虽然脆，但它脆在编译期——换版本立刻报错，不会悄悄画错。
+ */
+import { Color, Vector2, Vector4, type MeshStandardMaterial } from 'three';
+import { NOISE_GLSL, SURFACE_HEADER } from './noise.js';
+import { resolveBase } from './bases.js';
+
+export interface SurfaceSpec {
+  /** 基底 id，见 BASES */
+  base: string;
+  /** 一块料多少米 */
+  size: [number, number];
+  /** 调色板（sRGB），最多三个；缺的沿用最后一个 */
+  colors: (string | number)[];
+  /** 基底专属参数 */
+  params: number[];
+  seed: number;
+  /** 凹凸强度倍数（1 = 基底基准） */
+  bump: number;
+  /** 这件物件的 UV：0~1 跨越多少米 */
+  uvMeters: [number, number];
+}
+
+export interface DetailSpec {
+  /** 每米多少个噪声周期（涂料 22 / 木 30 / 石 26 / 地毯 85） */
+  scale: number;
+  /** 强度，0 = 关 */
+  amount: number;
+  /** 各向异性：木纹沿板长方向拉成丝，不是圆斑 */
+  aspect: [number, number, number];
+}
+
+export interface Extensions {
+  surface?: SurfaceSpec | null;
+  detail?: DetailSpec | null;
+}
+
+/** 补齐到 n 个，缺的用最后一个补（和参数表里的写法一致） */
+function pad<T>(arr: T[], n: number, fallback: T): T[] {
+  const out = arr.slice(0, n);
+  while (out.length < n) out.push(out.length ? out[out.length - 1]! : fallback);
+  return out;
+}
+
+export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boolean {
+  const surface = ext.surface ?? null;
+  const detail = ext.detail && ext.detail.amount > 0 && ext.detail.scale > 0 ? ext.detail : null;
+  if (!surface && !detail) return false;
+
+  const def = surface ? resolveBase(surface.base) : null;
+  if (surface && !def) return false;
+
+  const size: [number, number] = surface
+    ? [
+        surface.size[0] > 1e-4 ? surface.size[0] : def!.size[0],
+        surface.size[1] > 1e-4 ? surface.size[1] : def!.size[1],
+      ]
+    : [1, 1];
+  const colors = pad(surface?.colors.length ? surface.colors : (def?.colors ?? ['#ffffff']), 3, '#ffffff');
+  const params = pad(surface?.params.length ? surface.params : (def?.params ?? [0]), 4, 0);
+
+  const uniforms = {
+    uSize: { value: new Vector2(size[0], size[1]) },
+    uC0: { value: new Color(colors[0]!) },
+    uC1: { value: new Color(colors[1]!) },
+    uC2: { value: new Color(colors[2]!) },
+    uP: { value: new Vector4(params[0]!, params[1]!, params[2]!, params[3]!) },
+    uSeed: { value: surface?.seed ?? 0 },
+    uBump: { value: (def?.bump ?? 0.01) * (surface?.bump ?? 1) },
+    uUvMeters: { value: new Vector2(surface?.uvMeters[0] ?? 1, surface?.uvMeters[1] ?? 1) },
+    uDetScale: { value: detail?.scale ?? 0 },
+    uDetAmount: { value: detail?.amount ?? 0 },
+    uDetAspect: { value: new Vector4(...(detail?.aspect ?? [1, 1, 1]), 0) },
+  };
+
+  mat.defines = { ...(mat.defines ?? {}), H3D_SURFACE: '' };
+
+  mat.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, uniforms);
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        '#include <common>\n  varying vec3 vH3dWPos;\n  varying vec2 vUvM;\n  uniform vec2 uUvMeters;',
+      )
+      /* `uv` 属性由 three 无条件声明，不需要 USE_UV，所以没有贴图的材质也能拿到；
+         世界坐标在 begin_vertex 之后算，合批过的几何本来就是世界坐标，乘单位阵不变 */
+      .replace(
+        '#include <begin_vertex>',
+        '#include <begin_vertex>\n  vUvM = uv * uUvMeters;\n  vH3dWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;',
+      );
+
+    const head = `${NOISE_GLSL}\n${surface ? SURFACE_HEADER : ''}\n${surface ? def!.glsl : ''}`;
+
+    let fs = shader.fragmentShader.replace(
+      '#include <common>',
+      `#include <common>\n  varying vec3 vH3dWPos;\n  uniform float uSeed;\n  uniform float uDetScale;\n  uniform float uDetAmount;\n  uniform vec4 uDetAspect;\n${head}`,
+    );
+
+    /* ① 基底：颜色、粗糙度、高度一次算完，后两处复用 */
+    if (surface) {
+      fs = fs
+        .replace(
+          '#include <color_fragment>',
+          `#include <color_fragment>
+          vec2 h3dSt = vUvM / uSize;
+          vec3 h3dCol;
+          float h3dRough;
+          float h3dH;
+          h3dSurf(h3dSt, h3dCol, h3dRough, h3dH);
+          diffuseColor.rgb *= h3dCol;`,
+        )
+        .replace(
+          '#include <roughnessmap_fragment>',
+          `#include <roughnessmap_fragment>
+          roughnessFactor = clamp(h3dRough, 0.02, 1.0);`,
+        )
+        /* 法线扰动：坡度必须除以"每像素走过多少世界距离"，否则同样 1cm 的起伏
+           远处几乎看不见、近处炸开。dFdx 必须无条件求值（非一致控制流里是未定义行为）。 */
+        .replace(
+          '#include <normal_fragment_maps>',
+          `#include <normal_fragment_maps>
+          {
+            vec3 h3dPos = -vViewPosition;
+            vec2 h3dFp = vec2(max(length(dFdx(h3dPos)), 1e-4), max(length(dFdy(h3dPos)), 1e-4));
+            vec2 h3dSlope = vec2(dFdx(h3dH), dFdy(h3dH)) / h3dFp * uBump;
+            float h3dSl = length(h3dSlope);
+            if (h3dSl > 1.0) h3dSlope *= 1.0 / h3dSl;
+            normal = normalize(normal - vec3(h3dSlope, 0.0));
+          }`,
+        );
+    }
+
+    /* ② 细节层：世界空间噪声。着色器里所有 dFdx 都在条件外先算好——
+       放进 if 里就是非一致控制流，ANGLE 会返回垃圾导数、法线全乱、整面墙发黑。 */
+    if (detail) {
+      fs = fs.replace(
+        '#include <normal_fragment_maps>',
+        `#include <normal_fragment_maps>
+        {
+          float h3dFoot = max(length(dFdx(vH3dWPos)), length(dFdy(vH3dWPos)));
+          float h3dMaxAsp = max(max(uDetAspect.x, uDetAspect.y), uDetAspect.z);
+          float h3dCell = 1.0 / max(uDetScale * h3dMaxAsp, 1e-3);
+          /* 采样率不够就按足迹淡出，否则远处噪声变成随机法线（整片发黑） */
+          float h3dLod = 1.0 - smoothstep(h3dCell * 0.22, h3dCell * 0.85, h3dFoot);
+          float h3dD = uDetAmount * h3dLod;
+
+          vec3 h3dWp = vH3dWPos * uDetScale * uDetAspect.xyz;
+          float h3dN1 = h3dVNoise3(h3dWp, uSeed);
+          float h3dN2 = h3dVNoise3(h3dWp * 3.7 + 19.3, uSeed);
+
+          vec2 h3dFpx = vec2(max(length(dFdx(vH3dWPos)), 1e-4), max(length(dFdy(vH3dWPos)), 1e-4));
+          vec2 h3dDslope = vec2(dFdx(h3dN1), dFdy(h3dN1)) / h3dFpx * (0.002 * h3dD);
+          float h3dDl = length(h3dDslope);
+          if (h3dDl > 0.15) h3dDslope *= 0.15 / h3dDl;   // 掠射角下会爆到几十，法线会被甩到背面
+          normal = normalize(normal - vec3(h3dDslope, 0.0));
+
+          float h3dHh = h3dN1 * 0.70 + h3dN2 * 0.30;
+          diffuseColor.rgb *= mix(1.0 - 0.09 * h3dD, 1.0 + 0.09 * h3dD, h3dHh);
+          roughnessFactor = clamp(roughnessFactor * (0.88 + 0.24 * h3dHh * h3dD), 0.02, 1.0);
+        }`,
+      );
+    }
+
+    shader.fragmentShader = fs;
+  };
+
+  /* 同一套注入代码共用同一个编译产物；参数走 uniform，改参数不触发重编译 */
+  mat.customProgramCacheKey = () => `h3d:${surface ? surface.base : 'none'}:${detail ? 'd' : '-'}`;
+  mat.needsUpdate = true;
+  return true;
+}

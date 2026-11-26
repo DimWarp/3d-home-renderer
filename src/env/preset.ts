@@ -44,8 +44,13 @@ const hexToRgb = (hex: string): [number, number, number] => {
   ];
 };
 
-/** sRGB 编码的 8bit 数据；three 会按 texture.colorSpace 解码 */
-const encode = (v: number) => Math.max(0, Math.min(255, Math.round(Math.pow(v, 1 / 2.2) * 255)));
+/**
+ * 存进 8bit 的是 **sRGB** 字节（贴图声明了 SRGBColorSpace，three 会解码回线性），
+ * 而上面的颜色字符串本来就是 sRGB —— 所以这里只做 ×255，**不能再做一次 gamma**。
+ * （曾经写成 pow(v, 1/2.2)：等于把 sRGB 又编码了一遍，整张环境贴图亮 60%，
+ *   结果全场景均匀偏亮 11%，查了很久才定位到这一行。）
+ */
+const toByte = (v: number) => Math.max(0, Math.min(255, Math.round(v * 255)));
 
 export function createEnvTexture(preset = 'interior-day', width = 512): DataTexture {
   const p = PRESETS[preset] ?? PRESETS['interior-day']!;
@@ -82,16 +87,18 @@ export function createEnvTexture(preset = 'interior-day', width = 512): DataText
         const dv = (v - s.v) / (s.r * s.squash);
         const d = Math.hypot(du, dv);
         if (d >= 1) continue;
-        const k = (1 - d) ** 1.6 * s.strength;
-        r += (s.rgb[0] - r) * k;
-        g += (s.rgb[1] - g) * k;
-        b += (s.rgb[2] - b) * k;
+        /* 与 canvas 的径向渐变一致：alpha 在 0~0.4 半径内从 1 线性降到 0.6，
+           之后线性降到 0。用 (1-d)^1.6 那种衰减会让亮斑实际覆盖面积大一圈。 */
+        const a = (d <= 0.4 ? 1 + (0.6 - 1) * (d / 0.4) : 0.6 * (1 - (d - 0.4) / 0.6)) * s.strength;
+        r += (s.rgb[0] - r) * a;
+        g += (s.rgb[1] - g) * a;
+        b += (s.rgb[2] - b) * a;
       }
 
       const i = (y * width + x) * 4;
-      data[i] = encode(r);
-      data[i + 1] = encode(g);
-      data[i + 2] = encode(b);
+      data[i] = toByte(r);
+      data[i + 1] = toByte(g);
+      data[i + 2] = toByte(b);
       data[i + 3] = 255;
     }
   }

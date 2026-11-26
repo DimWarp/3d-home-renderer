@@ -211,6 +211,17 @@ export class HomeRenderer {
        自动重置会让 info 只反映最后一趟。改由管线每帧开头统一 reset，
        这样 stats.drawCalls 才是整帧的真实数量。 */
     r.info.autoReset = false;
+    /* 着色器编译失败是**最危险的一类故障**：three 只会往控制台打一行，
+       材质随即渲染成黑色，看起来像"灯没开"或"材质没设"。这里把它变成告警，
+       调用者能从 warnings / 告警数里看见，不至于对着黑屏查半天。 */
+    r.debug.onShaderError = (gl, program) => {
+      const log = (gl.getProgramInfoLog(program) ?? '').trim();
+      this.#warnings.push({
+        code: 'SHADER_COMPILE',
+        path: 'material',
+        message: (log || '着色器编译失败（详见控制台）').slice(0, 400),
+      });
+    };
     r.setClearColor(new Color('#000000'), 1);
     this.#renderer = r;
     return r;

@@ -35,7 +35,13 @@ export interface NormalizedAsset {
 export interface NormalizedMaterial {
   id: string;
   base: string;
-  bump: { scale: number; amount: number };
+  bump: { scale: number; amount: number; aspect: [number, number, number] };
+  surface: {
+    size: [number, number] | null;
+    colors: (string | number)[];
+    params: number[];
+    seed: number;
+  } | null;
   map: string | null;
   color: string | number;
   tint: 'multiply' | 'replace';
@@ -165,7 +171,8 @@ function countTriangles(geometry: IRAsset['geometry'], fallbackSlots: number): {
 const DEFAULT_MATERIAL = (id: string): NormalizedMaterial => ({
   id,
   base: 'generic',
-  bump: { scale: 1, amount: 0.8 },
+  bump: { scale: 22, amount: 0, aspect: [1, 1, 1] },
+  surface: null,
   map: null,
   color: '#ffffff',
   tint: 'multiply',
@@ -199,7 +206,28 @@ export function normalizeIR(ir: IR): { ir: NormalizedIR; warnings: Warning[] } {
     const m = DEFAULT_MATERIAL(id);
     m.base = typeof raw.base === 'string' ? raw.base : 'generic';
     if (isObj(raw.bump)) {
-      m.bump = { scale: num(raw.bump.scale, 1), amount: num(raw.bump.amount, 0.8) };
+      const asp = Array.isArray(raw.bump.aspect) ? num3(raw.bump.aspect) : null;
+      m.bump = {
+        scale: Math.max(0, num(raw.bump.scale, 22)),
+        amount: Math.min(1, Math.max(0, num(raw.bump.amount, 0.15))),
+        aspect: asp ? [Math.max(asp[0], 0.01), Math.max(asp[1], 0.01), Math.max(asp[2], 0.01)] : [1, 1, 1],
+      };
+    }
+    if (isObj(raw.surface)) {
+      const sf = raw.surface;
+      const sizeRaw = Array.isArray(sf.size) ? num2(sf.size) : null;
+      const colors = Array.isArray(sf.colors)
+        ? sf.colors.filter((c): c is string | number => typeof c === 'string' || typeof c === 'number').slice(0, 3)
+        : [];
+      const params = Array.isArray(sf.params)
+        ? sf.params.filter((x): x is number => typeof x === 'number' && Number.isFinite(x)).slice(0, 4)
+        : [];
+      m.surface = {
+        size: sizeRaw && sizeRaw[0] > 0 && sizeRaw[1] > 0 ? sizeRaw : null,
+        colors,
+        params,
+        seed: num(sf.seed, 0),
+      };
     }
     if (typeof raw.map === 'string') m.map = raw.map;
     if (typeof p.color === 'string' || typeof p.color === 'number') m.color = p.color;

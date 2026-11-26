@@ -211,3 +211,50 @@ test('底色缺省为黑，可被 env.background 覆盖', () => {
   ir0.env = { background: '#101418' };
   assert.equal(normalizeIR(ir0).ir.env.background, '#101418');
 });
+
+test('材质：程序化基底的 surface 数据按上限收下', () => {
+  const ir0 = baseIR();
+  ir0.materials = {
+    oak: {
+      base: 'oak',
+      surface: {
+        size: [1.6, 0.4],
+        colors: ['#c99a62', '#93612e', '#6a431f', '#ffffff'],
+        params: [14, 0.9, 0.12, 0.46, 99],
+        seed: 16,
+      },
+      bump: { scale: 30, amount: 0.16, aspect: [0.2, 1, 1] },
+    },
+  };
+  const { ir } = normalizeIR(ir0);
+  const m = ir.materials.get('oak');
+
+  assert.deepEqual(m.surface.size, [1.6, 0.4]);
+  assert.equal(m.surface.colors.length, 3, '配色最多收 3 个');
+  assert.equal(m.surface.params.length, 4, '参数最多收 4 个');
+  assert.equal(m.surface.seed, 16);
+  assert.deepEqual(m.bump, { scale: 30, amount: 0.16, aspect: [0.2, 1, 1] });
+});
+
+test('材质：缺省是纯色（generic、无基底、细节层关闭）', () => {
+  const ir0 = baseIR();
+  ir0.materials = { plain: {} };
+  const { ir } = normalizeIR(ir0);
+  const m = ir.materials.get('plain');
+
+  assert.equal(m.base, 'generic');
+  assert.equal(m.surface, null);
+  assert.equal(m.bump.amount, 0, '没声明细节层就不注入，省一次编译');
+});
+
+test('材质：坏 surface 只降级不抛异常', () => {
+  const ir0 = baseIR();
+  ir0.materials = { bad: { base: 'oak', surface: { size: [0, -1], colors: 'nope', params: [1, 'x', 3] } } };
+  const { ir, warnings } = normalizeIR(ir0);
+  const m = ir.materials.get('bad');
+
+  assert.equal(m.surface.size, null, '退化尺寸当作没给');
+  assert.deepEqual(m.surface.colors, []);
+  assert.deepEqual(m.surface.params, [1, 3]);
+  assert.equal(warnings.length, 0, 'surface 缺失不算错误');
+});

@@ -38,21 +38,39 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
 
   /* ── 材质 ─────────────────────────────────────────── */
   const matCache = new Map<string, Material>();
-  const materialFor = (id: string | null): Material => {
-    const key = id ?? '__default';
+  /* 材质缓存键必须带 uvMeters：程序化基底按"一块料多少米"铺，
+     同一个材质铺在地板和茶几上是不同的平铺次数 */
+  const materialFor = (id: string | null, uvMeters: [number, number]): Material => {
+    const desc = id ? ir.materials.get(id) : undefined;
+    /* 只有带程序化基底的材质才按 uvMeters 拆：平色材质与环境无关，拆了只会白涨材质数 */
+    const needsUv = !!desc && (desc.base !== 'generic' || desc.surface !== null);
+    const key = needsUv
+      ? `${id}|${uvMeters[0].toFixed(3)}x${uvMeters[1].toFixed(3)}`
+      : (id ?? '__default');
     const hit = matCache.get(key);
     if (hit) return hit;
-    const desc = id ? ir.materials.get(id) : undefined;
     const mat = createMaterial(
       desc ?? {
-        id: '__default', base: 'generic', bump: { scale: 1, amount: 0 }, map: null,
-        color: '#cccccc', tint: 'multiply', roughness: 1, metalness: 0,
+        id: '__default', base: 'generic', bump: { scale: 22, amount: 0, aspect: [1, 1, 1] }, surface: null,
+        map: null, color: '#cccccc', tint: 'multiply', roughness: 1, metalness: 0,
         normal: null, ao: null, emissive: { color: '#000', map: null, intensity: 0 },
         alpha: 'opaque', alphaCutoff: 0.5, doubleSided: false, defaultOverlay: null,
       },
+      uvMeters,
     );
     matCache.set(key, mat);
     return mat;
+  };
+
+  /** UV 0~1 跨越多少米：优先用调用者声明的，缺省按包围盒最大的两个边推断 */
+  const uvMetersOf = (asset: NonNullable<ReturnType<typeof ir.assets.get>>): [number, number] => {
+    if (asset.uvMeters) return asset.uvMeters;
+    const b = asset.bounds;
+    const lo = b ? b[0] : [0, 0, 0];
+    const hi = b ? b[1] : [1, 1, 1];
+    const ext = [0, 1, 2].map(i => (hi[i] ?? 0) - (lo[i] ?? 0));
+    const d = ext.sort((x, y) => y - x);
+    return [Math.max(d[0] ?? 1, 1e-3), Math.max(d[1] ?? 1, 1e-3)];
   };
 
   /* ── 物件 ─────────────────────────────────────────── */
@@ -66,8 +84,9 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
     if (!asset) continue;
 
     const slots = Math.max(1, asset.slots);
+    const uvMeters = uvMetersOf(asset);
     const mats: Material[] = [];
-    for (let s = 0; s < slots; s++) mats.push(materialFor(item.materials[s] ?? null));
+    for (let s = 0; s < slots; s++) mats.push(materialFor(item.materials[s] ?? null, uvMeters));
 
     const mesh = new Mesh(asset.geometry, mats.length === 1 ? mats[0]! : mats);
     mesh.name = item.id;
