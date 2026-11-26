@@ -11,6 +11,9 @@ export function createMaterial(m: NormalizedMaterial): Material {
     transparent: m.alpha === 'blend',
     alphaTest: m.alpha === 'mask' ? m.alphaCutoff : 0,
     name: m.id,
+    // 画面走 composer：材质输出线性，色调映射交给末尾的 OutputPass，
+    // 否则会映射两次（实测整体亮度 +13%）
+    toneMapped: false,
   });
   if (m.emissive.intensity > 0) {
     mat.emissive = new Color(m.emissive.color);

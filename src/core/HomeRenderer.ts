@@ -8,6 +8,7 @@ import { normalizeIR, type NormalizedIR, type Warning } from '../ir/normalize.js
 import type { IR } from '../ir/types.js';
 import { buildScene, fitShadowToScene, type BuiltScene } from '../build/buildScene.js';
 import { createEnvTexture } from '../env/preset.js';
+import { createPipeline, type Pipeline } from '../pipeline/createPipeline.js';
 
 /** 渲染目标：自建上下文，或注入调用者已有的 three 渲染器 */
 export type RenderTarget = HTMLCanvasElement | { canvas: HTMLCanvasElement; renderer: WebGLRenderer };
@@ -35,6 +36,9 @@ export class HomeRenderer {
   #scene: Scene | null = null;
   #built: BuiltScene | null = null;
   #camera: Camera | null = null;
+
+  #pipeline: Pipeline | null = null;
+  #pipelineKey = '';
 
   #pmrem: PMREMGenerator | null = null;
   #envPreset = '';
@@ -108,7 +112,7 @@ export class HomeRenderer {
   }
 
   /** 由调用者的 raf 驱动。dt 单位秒（M1 暂未消费，留给内部微动） */
-  render(_dt = 0): void {
+  render(dt = 0): void {
     if (this.#disposed) return;
     const renderer = this.#renderer;
     const scene = this.#scene;
@@ -118,15 +122,30 @@ export class HomeRenderer {
     const canvas = renderer.domElement;
     const w = canvas.clientWidth || canvas.width;
     const h = canvas.clientHeight || canvas.height;
-    if (w > 0 && h > 0 && (canvas.width !== w || canvas.height !== h)) {
-      renderer.setSize(w, h, false);
+    const resized = w > 0 && h > 0 && (canvas.width !== w || canvas.height !== h);
+    if (resized) renderer.setSize(w, h, false);
+
+    // 场景或相机换了要重建管线（RenderPass 持有它们的引用）
+    const key = `${(scene as unknown as { uuid: string }).uuid}|${(camera as unknown as { uuid: string }).uuid}`;
+    if (this.#pipeline && key !== this.#pipelineKey) {
+      this.#pipeline.dispose();
+      this.#pipeline = null;
     }
-    renderer.render(scene, camera);
+    if (!this.#pipeline) {
+      this.#pipeline = createPipeline(renderer, scene, camera);
+      this.#pipelineKey = key;
+    } else if (resized) {
+      this.#pipeline.setSize(w, h);
+    }
+
+    this.#pipeline.composer.render(dt);
   }
 
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    this.#pipeline?.dispose();
+    this.#pipeline = null;
     this.#built?.dispose();
     this.#scene?.clear();
     this.#envTexture?.dispose();
