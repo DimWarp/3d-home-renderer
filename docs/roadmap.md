@@ -1,0 +1,163 @@
+# 路线图
+
+## 当前状态
+
+- 架构方案 **v1.2 已闭合**（见 [`architecture.md`](architecture.md)）
+- 代码：**尚未开始**
+- 下一步：**M1**
+
+## 里程碑总览
+
+| 里程碑 | 内容 | 验收 |
+|---|---|---|
+| **M1** | 骨架 + IR + `setScene`（只做静态场景，材质先简化） | 用参考房间当样例，**人审**「参考 vs 本库」并排图无可见差异 |
+| **M2** | 材质系统：`base` / `map` / `overlays` / `pbr` + `describe()` | 场景 A 材质全对；参数面板能由 schema 自动生成 |
+| **M3** | 实例化 + 非实例化通道（含骨骼件收养）+ `patch` / `setOverrides` / `setTransforms` + 交互提示 | 拖动零重建、draw call ≤200、人物动画正常 |
+| **M4** | 管线：AO / 雾 / 辉光 / 调色 / 抗锯齿 + `setQuality` + 光照（灯槽 / IBL） | 浏览态 p95 ≤ 16.7ms |
+| **M5** | 生命周期 + context lost + `warmup` + `setCachePolicy` | 切换 20 个户型不涨、context 恢复不黑 |
+| **M6** | 验收套件：25 条自动脚本 + 8 条人审清单 + 1 条双轨 | 自动全绿，人审全部签字 |
+
+> M1 是整条链的地基：它唯一的目标是**证明抽象没走歪**。这一步不通过，后面所有工作都建在流沙上。
+
+---
+
+## M1 拆解
+
+### M1-0 自检与人审装置 ✅ 已完成
+
+**产出在配套仓库** `3d-home-renderer-example`（库本身不可视化，测试装置必须独立成仓）：
+
+- `legacy/scene.html`：**冻结的参考场景**，`SCENE.json` 记 sha256 指纹（改动即报警）
+- `baseline/views.json`：三个固定机位（`overview` / `material` / `window`）
+- `tools/`：`capture`（截图）/ `compare`（并排比对）/ `freeze-scene`（指纹）/ `verify`（可选严格模式）
+
+**验收方式已调整为「人审为主、数值为辅」**，不做像素基线门槛（理由见 architecture.md §11.2）：
+
+- **基准图不入库**：需要时现场用 `capture` 从参考场景拍，比完即弃；仓库只保留场景与机位定义。
+- **人审**：我拍「参考场景 vs 本库」并排图，给一句"看什么"，你判断。
+- **数值**：draw call / program / 内存 / 重建次数走脚本断言。
+
+连跑两次 `max diff = 0` 的能力**仍然可用**（`verify` 保留为可选的严格模式），只是不再作为默认门槛。
+
+> 升级到 0.187.0 时实测到：**基础渲染几乎没变（+1.6%），差异全部来自 `UnrealBloomPass` 强了约 2.4 倍**（同参数）。这正是"像素基线答不了对不对"的例证——基线只会忠实地把新观感记成标准答案。
+
+### M1-1 工程骨架
+
+- `package.json`：`"type":"module"`、`sideEffects:false`、`exports`、`peerDependencies.three: "0.187.0"`（**精确版本，不加 `^`**）
+- TS + Vite lib 构建（同时出 ESM 与 `.d.ts`）
+- `src/index.ts` 只做一件事：导出 `HomeRenderer`
+
+**验收**：`import` 之后不建 renderer、不读 DOM、不写全局（对应验收 #1）。
+
+### M1-2 IR 定义与校验
+
+- 类型定义（`assets` / `materials` / `textures` / `items` / `lights` / `env`）
+- `normalize(ir)`：`units:'mm'` ×0.001、`up:'z'` 转 Y-up、矩阵归一、缺省字段补默认
+- 校验失败一律写 `warnings`，不抛异常（对应验收 #5）
+
+**验收**：mm + Z-up 的 IR 与 m + Y-up 的 IR 得到相同内部表示（验收 #21 的前置）。
+
+### M1-3 把参考场景转成 IR
+
+**M1 里最费人工的一步。** 参考场景的房间是硬编码的 `box(...)` / `boxWall(...)` 调用，要一次性转成 JSON。
+
+- 壳体（墙/地/顶/窗洞/窗框）→ `items`，`dynamic:false`
+- 家具（13 件）→ `items`，`dynamic:true`
+- 材质 → 描述符（M1 只映射 PBR 部分，程序化 `base` 先填 `'generic'`）
+- 灯 → 五个固定槽位：`hemi` / `sun` / `spot(落地灯)` / `area(窗)` / `point(补光)`
+- env → 沿用基准场景那张 canvas 等距柱状图，先原样搬过来
+
+**产出**：`scenes/room.ir.json`（放在示例仓库）
+
+> 注意：**不要把这五盏灯压成"一盏太阳 + 环境"**。像素对齐对光照非常敏感，压扁了会差得莫名。
+
+### M1-4 静态壳构建与合批
+
+- IR → 几何、按「材质 + 4m 空间块」合批
+- 家具 M1 先每件一个 mesh（实例化留到 M3）
+- 单位/轴向在入口转一次，内部只用米 + Y-up
+
+**验收**：draw call 与参考场景同量级（±20%）；隐藏 UI 同视角，几何轮廓与参考场景重合。
+
+### M1-5 材质（简化版）
+
+- 只做 glTF PBR 一对一映射：color / roughness / metalness / normal / emissive / alpha / doubleSided
+- 程序化 `base`、`overlays`、`bump`、`macro` **M1 不做**，全部走 `base:'generic'`
+- 色彩空间由库强制（base/emissive → sRGB，normal/orm → linear）
+
+**验收**：光照方向、强度、色彩倾向与参考场景一致；允许"没有程序化细节"的差异。
+
+### M1-6 管线照搬
+
+- `EffectComposer` + RenderPass，AO（半分辨率）、体积雾（1/4）、辉光、调色、DOF、MSAA
+- 参数从参考场景原样抄，`setQuality` 先只做内部默认值（不做 UI）
+- 阴影：方向光 2048，按焦点拟合
+
+**验收**：画面结构（明暗分布、雾的浓度、辉光范围）与参考场景一致。
+
+### M1-7 对齐与归因（人审）
+
+- 拍「参考场景 vs 本库」三组并排图，交给你判断
+- 你指出差异后，我**逐条归因**：材质差异 / 管线参数 / 浮尘时序 / 合批顺序
+- 归因与结论写进 `docs/alignment-report.md`
+
+**验收**：34 条里的 #13（迁移对齐）在人审下通过——你确认"看不出差别或差别可解释"。
+
+### M1 明确不做
+
+实例化、程序化材质、叠加层、骨骼、拾取、选中描边、`patch`、`setOverrides`、`setCachePolicy`、`warmup`。
+
+范围一旦蔓延，M1 就永远做不完。
+
+---
+
+## 仓库结构约定
+
+```
+src/
+  index.ts        # 唯一出口，零副作用
+  core/           # HomeRenderer 主体、帧循环、dispose
+  ir/             # 类型、校验、normalize（units / up）
+  build/          # IR → 场景：几何、合批、实例组、骨骼收养
+  materials/      # 材质工厂、描述符 hash、注入、锚点自检
+  pipeline/       # composer、AO/雾/辉光/调色/DOF、MSAA、阴影
+  query/          # getBounds / stats / describe
+  util/           # 数学、噪声（零 three 依赖）
+docs/
+```
+
+> **基线、示例页面、截图工具都在配套仓库** `3d-home-renderer-example`（同目录）。
+> 本仓库不放 `dev/`：库本身不产生界面，测试装置必须能独立运行、独立回归。
+
+**硬约束**：`src/` 里除 `import * as THREE from 'three'` 外，不得出现 `document` / `window` / DOM 查询。UI 与调试面板只能出现在示例仓库。
+
+---
+
+## 验收清单索引
+
+34 条验收在 [`architecture.md`](architecture.md) 第 11 章，分 8 组：
+
+| 组 | 范围 | 在哪 |
+|---|---|---|
+| A | 契约与接口（7 条） | M1–M3 |
+| B | 性能（5 条） | M3–M4 |
+| C | 视觉（4 条） | M1–M3 |
+| D | 资源与稳定性（4 条） | M5 |
+| E | 数据健壮性（4 条） | M1–M2 |
+| F | 版本与依赖（3 条） | M1 |
+| G | 光照（4 条） | M4 |
+| H | 动画（3 条） | M3 |
+
+---
+
+## 需要调用者提供的（M1 不需要，M2 起逐渐需要）
+
+1. 一个**真实户型 + 真实素材**样例（glb）：现在只有基准场景那一个房间，用它做对齐够，但验证不了 UV / 材质 / 尺寸的通用性
+2. 他们的**材质描述符形态**（是 glTF 直读，还是自有"材质库 ID + 参数覆盖"体系）
+3. 动画素材（人物 / 窗帘）能否提供一份，用来验 M3 的骨骼通道
+
+> three 版本已定：**0.187.0**（不再等调用者确认；他们要跟随就自己升，库不跟着动）。
+
+## 风险登记
+
+见 [`architecture.md`](architecture.md) 第 10 章（9 条已接受的风险 + 2 条脆弱点）。
