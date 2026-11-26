@@ -8,7 +8,7 @@ import { normalizeIR, type NormalizedIR, type Warning } from '../ir/normalize.js
 import type { IR } from '../ir/types.js';
 import { buildScene, fitShadowToScene, type BuiltScene } from '../build/buildScene.js';
 import { createEnvTexture } from '../env/preset.js';
-import { createPipeline, type Pipeline } from '../pipeline/createPipeline.js';
+import { createPipeline, DEFAULT_PIPELINE, type Pipeline, type PipelineParams } from '../pipeline/createPipeline.js';
 
 /** 渲染目标：自建上下文，或注入调用者已有的 three 渲染器 */
 export type RenderTarget = HTMLCanvasElement | { canvas: HTMLCanvasElement; renderer: WebGLRenderer };
@@ -18,9 +18,16 @@ export interface HomeRendererOptions {
   units?: 'm' | 'mm' | 'cm';
   /** IR 声明的上方向。库内部统一 Y-up，只在入口换算一次 */
   up?: 'y' | 'z';
+  /** 管线参数覆盖，缺的沿用 DEFAULT_PIPELINE */
+  pipeline?: Partial<PipelineParams>;
 }
 
 let ltcReady = false;
+
+/** 只有这些变化会改变 pass 拓扑或缓冲尺寸，必须重建 composer */
+const topologyKey = (p: PipelineParams): string => [
+  p.bloomOn, p.fogOn, p.aoStrength > 0, p.aoScale, p.fogScale, p.bloomScale,
+].join('|');
 
 /**
  * 渲染库主体。
@@ -30,7 +37,7 @@ let ltcReady = false;
  */
 export class HomeRenderer {
   readonly #target: RenderTarget;
-  readonly #options: Required<HomeRendererOptions>;
+  readonly #options: Required<Omit<HomeRendererOptions, 'pipeline'>>;
 
   #renderer: WebGLRenderer | null = null;
   #scene: Scene | null = null;
@@ -39,6 +46,8 @@ export class HomeRenderer {
 
   #pipeline: Pipeline | null = null;
   #pipelineKey = '';
+  #pipelineTopology = '';
+  #pipelineParams: PipelineParams = { ...DEFAULT_PIPELINE };
 
   #normalized: NormalizedIR | null = null;
   #boxMin = new Vector3();
@@ -57,9 +66,10 @@ export class HomeRenderer {
     }
     this.#target = target;
     this.#options = { units: options.units ?? 'm', up: options.up ?? 'y' };
+    this.#pipelineParams = { ...DEFAULT_PIPELINE, ...(options.pipeline ?? {}) };
   }
 
-  get options(): Readonly<Required<HomeRendererOptions>> {
+  get options(): Readonly<Required<Omit<HomeRendererOptions, 'pipeline'>>> {
     return this.#options;
   }
 
@@ -129,6 +139,33 @@ export class HomeRenderer {
     this.#camera = camera;
   }
 
+  /** 当前管线参数（只读快照，改它不生效） */
+  get pipeline(): Readonly<PipelineParams> {
+    return this.#pipelineParams;
+  }
+
+  /**
+   * 改管线参数。只做合并，没传的沿用当前值。
+   *
+   * 只改 uniform 级的（光圈、弥散、对焦、AO/辉光强度、调色开关）时是即时的，
+   * 不重建 buffer。改 pass 拓扑（开关 AO/雾/辉光、改缓冲比例）才重建 composer。
+   * 典型用法：
+   *   `setPipeline({ dofOn: false })` 看材质细节
+   *   `setPipeline({ dofFocus: camera.position.distanceTo(controls.target) })` 跟焦
+   */
+  setPipeline(patch: Partial<PipelineParams>): void {
+    this.#assertAlive();
+    const next = { ...this.#pipelineParams, ...patch };
+    this.#pipelineParams = next;
+    if (this.#pipeline && topologyKey(next) === this.#pipelineTopology) {
+      this.#pipeline.setParams(patch);
+      return;
+    }
+    this.#pipeline?.dispose();
+    this.#pipeline = null;
+    this.#pipelineKey = '';
+  }
+
   /** 由调用者的 raf 驱动。dt 单位秒（M1 暂未消费，留给内部微动） */
   render(dt = 0): void {
     if (this.#disposed) return;
@@ -162,8 +199,9 @@ export class HomeRenderer {
         sun: this.#built?.sun ?? null,
         near: (camera as unknown as { near?: number }).near ?? 0.1,
         far: (camera as unknown as { far?: number }).far ?? 200,
-      });
+      }, this.#pipelineParams);
       this.#pipelineKey = key;
+      this.#pipelineTopology = topologyKey(this.#pipelineParams);
     } else if (resized) {
       this.#pipeline.setSize(w, h);
     }

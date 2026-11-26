@@ -27,6 +27,8 @@ export interface PipelineParams {
   bloom: [number, number, number];
   /** 辉光缓冲的分辨率比例（0.5 = 半分辨率起算） */
   bloomScale: number;
+  /** 关掉辉光整趟 pass（强度为 0 仍会跑 5 级 mip） */
+  bloomOn: boolean;
   /** AO 缓冲比例 */
   aoScale: number;
   /** AO 采样半径（米） */
@@ -35,22 +37,38 @@ export interface PipelineParams {
   aoStrength: number;
   /** 雾缓冲比例 */
   fogScale: number;
+  /** 关掉雾与光轴整趟 pass（IR 里 density=0 时也会自动关） */
+  fogOn: boolean;
+  /** 调色开关。关掉 = 直接看线性渲染结果，排查偏色/对比用 */
+  gradeOn: boolean;
   /** 景深光圈与最大弥散圆（像素） */
   dofAperture: number;
   dofMaxCoC: number;
   dofOn: boolean;
+  /**
+   * 对焦距离（米）。`'auto'` = 相机指向的场景中心在视线上的投影。
+   *
+   * 为什么必须可覆盖：自动对焦只认识包围盒中心，遇上"贴着墙看表面细节"
+   * 或者"想把纵深压平"的机位就完全不对。调用者拿着 OrbitControls，
+   * 它知道 `controls.target` 在哪，比库里的包围盒准得多。
+   */
+  dofFocus: number | 'auto';
 }
 
 export const DEFAULT_PIPELINE: PipelineParams = {
   bloom: [0.26, 0.16, 0.8],
   bloomScale: 0.5,
+  bloomOn: true,
   aoScale: 0.5,
   aoRadius: 0.62,
   aoStrength: 2.6,
   fogScale: 0.25,
+  fogOn: true,
+  gradeOn: true,
   dofAperture: 1.6,
   dofMaxCoC: 7,
   dofOn: true,
+  dofFocus: 'auto',
 };
 
 export interface PipelineContext {
@@ -70,6 +88,12 @@ export interface PipelineContext {
 export interface Pipeline {
   render(dt: number): void;
   setSize(width: number, height: number): void;
+  /**
+   * 就地改参数（不动缓冲与 pass 拓扑）。只能改 uniform 级的：
+   * 光圈、弥散、对焦、AO 强度、辉光强度、调色开关。
+   * 开关 pass 得重建管线，那是 HomeRenderer.setPipeline 的事。
+   */
+  setParams(patch: Partial<PipelineParams>): void;
   /** 最近一帧的统计（composer 逐 pass 会重置 info，所以在末尾取一次） */
   readonly frame: { calls: number; triangles: number };
   dispose(): void;
@@ -92,8 +116,9 @@ function apertureAxes(axis: 'x' | 'y' | 'z'): [Vector3, Vector3, Vector3] {
 export function createPipeline(
   renderer: WebGLRenderer,
   ctx: PipelineContext,
-  params: PipelineParams = DEFAULT_PIPELINE,
+  paramsIn: PipelineParams = DEFAULT_PIPELINE,
 ): Pipeline {
+  const params: PipelineParams = { ...paramsIn };
   const { scene, camera } = ctx;
   const composer = new EffectComposer(renderer);
   const size = renderer.getDrawingBufferSize(new Vector2());
@@ -113,7 +138,7 @@ export function createPipeline(
 
   /* ── 雾 / 光轴（¼ 分辨率） ────────────────────── */
   const fogParams = ctx.fog;
-  const fogOn = fogParams.density > 0;
+  const fogOn = params.fogOn && fogParams.density > 0;
   const fog = new ScaledPass(FogShader, params.fogScale, camera);
   const fu = fog.uniforms;
   fu.uDensity.value = fogParams.density;
@@ -164,13 +189,16 @@ export function createPipeline(
   /* ── 辉光（半分辨率起算） ─────────────────────── */
   const [strength, radius, threshold] = params.bloom;
   const bloom = new UnrealBloomPass(new Vector2(1, 1), strength, radius, threshold);
-  const bloomSetSize = UnrealBloomPass.prototype.setSize;
-  bloom.setSize = function setSize(w: number, h: number) {
-    bloomSetSize.call(this, Math.max(1, Math.round(w * params.bloomScale)), Math.max(1, Math.round(h * params.bloomScale)));
-  };
-  composer.addPass(bloom);
+  if (params.bloomOn) {
+    const bloomSetSize = UnrealBloomPass.prototype.setSize;
+    bloom.setSize = function setSize(w: number, h: number) {
+      bloomSetSize.call(this, Math.max(1, Math.round(w * params.bloomScale)), Math.max(1, Math.round(h * params.bloomScale)));
+    };
+    composer.addPass(bloom);
+  }
 
   const grade = new ShaderPass(GradeShader);
+  grade.uniforms.uOn!.value = params.gradeOn ? 1 : 0;
   composer.addPass(grade);
 
   const output = new OutputPass();
@@ -210,10 +238,13 @@ export function createPipeline(
 
       camPos.setFromMatrixPosition(cam.matrixWorld);
       cam.getWorldDirection(camDir);
-      /* 自动对焦：焦平面压在"相机看向的场景中心"。没有控制器可以问，
-         就取包围盒中心在视线方向上的投影；中心跑到相机背后时退回直线距离。 */
+      /* 对焦：默认压在"相机看向的场景中心"。没有控制器可以问，
+         就取包围盒中心在视线方向上的投影；中心跑到相机背后时退回直线距离。
+         调用者给了固定距离（贴着看材质、或者故意压平纵深）就用它的。 */
       const along = center.clone().sub(camPos).dot(camDir);
-      cu.uFocus.value = along > 0.1 ? along : camPos.distanceTo(center);
+      cu.uFocus.value = typeof params.dofFocus === 'number'
+        ? params.dofFocus
+        : (along > 0.1 ? along : camPos.distanceTo(center));
       cu.uNear.value = cam.near;
       cu.uFar.value = cam.far;
 
@@ -235,6 +266,20 @@ export function createPipeline(
       composer.setSize(width, height);
       const s = renderer.getDrawingBufferSize(new Vector2());
       syncDepthSize(s.x, s.y);
+    },
+    setParams(patch: Partial<PipelineParams>): void {
+      Object.assign(params, patch);
+      if (patch.aoStrength !== undefined) ao.uniforms.uStrength!.value = patch.aoStrength;
+      if (patch.dofOn !== undefined) cu.uDofOn.value = patch.dofOn ? 1 : 0;
+      if (patch.dofAperture !== undefined) cu.uAperture.value = patch.dofAperture;
+      if (patch.dofMaxCoC !== undefined) cu.uMaxCoC.value = patch.dofMaxCoC;
+      if (patch.gradeOn !== undefined) grade.uniforms.uOn!.value = patch.gradeOn ? 1 : 0;
+      if (patch.bloom) {
+        bloom.strength = patch.bloom[0];
+        bloom.radius = patch.bloom[1];
+        bloom.threshold = patch.bloom[2];
+      }
+      /* dofFocus 只存进 params，下一帧 render 会读到 */
     },
     dispose(): void {
       ao.dispose();

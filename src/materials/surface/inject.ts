@@ -150,26 +150,39 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
         {
-          float h3dFoot = max(length(dFdx(vH3dWPos)), length(dFdy(vH3dWPos)));
-          float h3dMaxAsp = max(max(uDetAspect.x, uDetAspect.y), uDetAspect.z);
-          float h3dCell = 1.0 / max(uDetScale * h3dMaxAsp, 1e-3);
-          /* 采样率不够就按足迹淡出，否则远处噪声变成随机法线（整片发黑） */
-          float h3dLod = 1.0 - smoothstep(h3dCell * 0.22, h3dCell * 0.85, h3dFoot);
-          float h3dD = uDetAmount * h3dLod;
+          /* 带限：把"每像素在世界空间走过多少"按各轴的实际频率折成噪声周期数。
+             只看向量长度是不够的——uDetAspect 把噪声压扁以后（木纹 x 向只有 0.2），
+             拿最大轴一起淡出会把还能分辨的方向也糊掉；反过来，只按基频淡出，
+             第二层 3.7× 的高频还在超采样，就是远处地板那块"编织网格"的来源。
+             所以两层各算各的 LOD，最后按剩余权重归一化，收敛到均值而不是褪色。 */
+          vec3 h3dFq = uDetScale * uDetAspect.xyz;
+          vec3 h3dSx = abs(dFdx(vH3dWPos)) * h3dFq;
+          vec3 h3dSy = abs(dFdy(vH3dWPos)) * h3dFq;
+          float h3dCpp = max(max(h3dSx.x, h3dSy.x), max(h3dSx.y, h3dSy.y));
+          h3dCpp = max(h3dCpp, max(h3dSx.z, h3dSy.z));
+          float h3dL1 = 1.0 - smoothstep(0.18, 0.52, h3dCpp);
+          float h3dL2 = 1.0 - smoothstep(0.18, 0.52, h3dCpp * 3.7);
+          float h3dW1 = 0.70 * h3dL1;
+          float h3dW2 = 0.30 * h3dL2;
+          float h3dWt = h3dW1 + h3dW2;
+          float h3dD = uDetAmount * min(h3dWt, 1.0);
 
           vec3 h3dWp = vH3dWPos * uDetScale * uDetAspect.xyz;
           float h3dN1 = h3dVNoise3(h3dWp, uSeed);
           float h3dN2 = h3dVNoise3(h3dWp * 3.7 + 19.3, uSeed);
+          float h3dHh = (h3dN1 * h3dW1 + h3dN2 * h3dW2) / max(h3dWt, 1e-4);
 
           vec2 h3dFpx = vec2(max(length(dFdx(vH3dWPos)), 1e-4), max(length(dFdy(vH3dWPos)), 1e-4));
-          vec2 h3dDslope = vec2(dFdx(h3dN1), dFdy(h3dN1)) / h3dFpx * (0.002 * h3dD);
+          /* 梯度取**带限之后**的高度：拿原始 N1 求导会把已经淡掉的频率
+             又通过 dFdx 放回法线里，远处整片噪声法线（发黑）就是这么来的 */
+          vec2 h3dDslope = vec2(dFdx(h3dHh), dFdy(h3dHh)) / h3dFpx * (0.002 * h3dD);
           float h3dDl = length(h3dDslope);
           if (h3dDl > 0.15) h3dDslope *= 0.15 / h3dDl;   // 掠射角下会爆到几十，法线会被甩到背面
           normal = normalize(normal - vec3(h3dDslope, 0.0));
 
-          float h3dHh = h3dN1 * 0.70 + h3dN2 * 0.30;
           diffuseColor.rgb *= mix(1.0 - 0.09 * h3dD, 1.0 + 0.09 * h3dD, h3dHh);
-          roughnessFactor = clamp(roughnessFactor * (0.88 + 0.24 * h3dHh * h3dD), 0.02, 1.0);
+          /* h3dD = 0（这一层驻底看不见了）时必须回到 1.0，不能留 0.88 的偏置 */
+          roughnessFactor = clamp(roughnessFactor * mix(1.0, 0.88 + 0.24 * h3dHh, h3dD), 0.02, 1.0);
         }`,
       );
     }

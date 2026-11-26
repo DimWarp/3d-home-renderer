@@ -6,6 +6,7 @@
  */
 export { HomeRenderer } from './core/HomeRenderer.js';
 export type { HomeRendererOptions, RenderTarget } from './core/HomeRenderer.js';
+export type { PipelineParams } from './pipeline/createPipeline.js';
 
 /* IR 类型：调用者拼数据时需要，纯类型，运行时零开销 */
 export type {

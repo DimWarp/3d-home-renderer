@@ -30,22 +30,6 @@ export const NOISE_GLSL = /* glsl */ `
     return mix(mix(n00, n10, u.x), mix(n01, n11, u.x), u.y);
   }
 
-  /* 分形叠加。per 每层翻倍，所以整层仍然是 per 的整数周期 */
-  float h3dFbm(vec2 p, vec2 per, int oct, float seed) {
-    float s = 0.0;
-    float amp = 0.5;
-    float tot = 0.0;
-    for (int i = 0; i < 6; i++) {
-      if (i >= oct) break;
-      s += amp * h3dVNoise(p, per, seed);
-      tot += amp;
-      p *= 2.0;
-      per *= 2.0;
-      amp *= 0.5;
-    }
-    return s / max(tot, 1e-4);
-  }
-
   /* 3D 值噪声：世界空间细节层用（不依赖 UV，所以合批后跨物体连成一片） */
   float h3dHash3(vec3 p, float seed) {
     vec3 p3 = fract(p * vec3(0.1031, 0.1030, 0.0973) + seed * 0.017);
@@ -67,9 +51,52 @@ export const NOISE_GLSL = /* glsl */ `
 
   /* 按像素足迹淡出：0 = 这个频率已经低于像素分辨率，只剩平均值；1 = 还能分辨。
      这是解析式程序化材质的"mipmap"——没有它，远处的年轮会变成一片噪声（摩尔纹）。
-     阈值放在 0.5 个周期/像素附近：再高就采样不足，图像上表现为随机跳变。 */
+
+     窗口必须压在 Nyquist 以内：0.5 周期/像素就是采样极限，超过它的频率
+     根本采不出来，留在着色器里只会变成摩尔纹。所以**全强度只到 0.18**，
+     到 0.5 已经完全消失。曾经用 0.35~0.95，等于让一堆"采不动"的频率
+     一路漏到画面上——那就是远地板看起来像编织网格的直接原因。 */
   float h3dFade(float freq, vec2 fp) {
-    return 1.0 - smoothstep(0.35, 0.95, freq * max(fp.x, fp.y));
+    return 1.0 - smoothstep(0.18, 0.52, freq * max(fp.x, fp.y));
+  }
+
+  /* 各向异性版：频率本身是个向量时，**每个轴各算各的**，取大的那个。
+     这不是"更宽松"，是唯一正确的算法：
+       · 顺纹的细丝只有 y 方向有频率（fx=0），x 方向的像素走得再远也不影响
+         它能不能采样——拿 freq*max(fp) 去判会把它提前淡掉，地面掠射角下
+         木纹就整片消失（贴图加 aniso=8 能留住、解析式留不住的差别就在这）。
+       · 年轮/导管孔是格点噪声，两个方向都有能量，max 取大的那个才安全。
+     频率向量的两个分量写清楚，比传一个标量更不容易用错。 */
+  float h3dFade2(vec2 freq, vec2 fp) {
+    return 1.0 - smoothstep(0.18, 0.52, max(freq.x * fp.x, freq.y * fp.y));
+  }
+
+  /* 带限 fbm：**每一层**按自己的频率判断能不能采，采不动的整层淡出。
+     一个统一的 fade 只看基频，2×/4×/8× 的高层照样全速采样——那些频率已经
+     超过像素分辨率，采出来就是摩尔纹：值噪声的格点排成十字，远处看起来
+     像一块编织布。这是解析式材质唯一能替代 mipmap 的东西。
+
+     淡出时按**还剩多少权重**归一化：高频层掉出去以后，剩下几层仍然撑满
+     对比度，画面收敛到"低频结构"而不是褪成一片平均色；全都没了才回 0.5。
+
+     （注意声明顺序：h3dFade 必须在它前面，GLSL 没有函数提升，反过来写
+     编译立刻失败——而失败是静默的，材质会整块画黑。） */
+  float h3dFbmLod(vec2 p, vec2 per, int oct, float seed, vec2 fp) {
+    float s = 0.0;
+    float amp = 0.5;
+    float tot = 0.0;
+    vec2 f = per;
+    for (int i = 0; i < 6; i++) {
+      if (i >= oct) break;
+      float w = amp * h3dFade2(f, fp);
+      s += w * h3dVNoise(p, per, seed);
+      tot += w;
+      p *= 2.0;
+      per *= 2.0;
+      f *= 2.0;
+      amp *= 0.5;
+    }
+    return mix(0.5, s / max(tot, 1e-4), smoothstep(0.0, 0.10, tot));
   }
 
   float h3dSstep(float a, float b, float x) {

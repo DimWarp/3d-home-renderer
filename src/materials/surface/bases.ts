@@ -30,29 +30,31 @@ const OAK = /* glsl */ `
        · 24 / 520 导管孔，极细的一排排短横线
      导管孔同时把高度往下压 0.9：它是凹进去的沟，不是浅斑点。
 
-     每一项都按像素足迹淡出到它的**平均值**，不是淡出到 0：
-     远处这一层看不见时，画面应该收敛成"这块料平均是什么颜色"，
-     而不是变成一片均匀的亮色。年轮平均下来约 30% 是晚材，所以 late 淡到 0.30。 */
+     每一项都按像素足迹淡出。年轮/导管孔这类**单频**结构用一个 fade 就够；
+     扭曲、细丝、导管孔都是 fbm，必须走 h3dFbmLod — 它逐层判断能不能采，
+     否则 4 层 fbm 里 8× 频的那两层永远在超采样，远处就是编织网格。
+
+     淡出后的收敛目标是"这块料平均是什么颜色"：年轮平均下来约 30% 是晚材，
+     所以 late 淡到 0.30；fbm 淡到 0.5（均值）。 */
   void h3dSurf(vec2 st, out vec3 col, out float rough, out float h) {
     vec2 fp = fwidth(st);
-    float fRing = h3dFade(uP.x, fp);
-    float fFig  = h3dFade(40.0, fp);
-    float fPor  = h3dFade(520.0, fp);
+    float fRing = h3dFade2(vec2(0.0, uP.x), fp);   // 年轮是"横条"，只有 y 向有频率
+    float fPor  = h3dFade2(vec2(24.0, 520.0), fp);
 
-    float warp = (h3dFbm(st * vec2(2.0, 6.0), vec2(2.0, 6.0), 4, uSeed) - 0.5) * 2.0 * uP.y;
+    float warp = (h3dFbmLod(st * vec2(2.0, 6.0), vec2(2.0, 6.0), 4, uSeed, fp) - 0.5) * 2.0 * uP.y;
     float wv = st.y * uP.x + warp
-             + 0.35 * sin(st.x * 6.2831853 + h3dFbm(st * vec2(1.0, 3.0), vec2(1.0, 3.0), 2, uSeed) * 3.0);
+             + 0.35 * sin(st.x * 6.2831853 + h3dFbmLod(st * vec2(1.0, 3.0), vec2(1.0, 3.0), 2, uSeed, fp) * 3.0);
     float ring = fract(wv);
     float late = h3dSstep(0.45, 0.85, ring) * (1.0 - h3dSstep(0.90, 1.0, ring));
     late = mix(0.30, late, fRing);
 
-    float fig = mix(0.5, h3dFbm(st * vec2(3.0, 40.0), vec2(3.0, 40.0), 4, uSeed), fFig);
+    float fig = h3dFbmLod(st * vec2(3.0, 40.0), vec2(3.0, 40.0), 4, uSeed, fp);
     float t = clamp(late * 0.7 + (fig - 0.5) * 0.6, 0.0, 1.0);
 
     float por = h3dSstep(1.0 - uP.z, 1.0,
                          h3dVNoise(st * vec2(24.0, 520.0), vec2(24.0, 520.0), uSeed));
     por *= fPor;
-    float k = 0.9 + 0.2 * h3dFbm(st * vec2(1.0, 5.0), vec2(1.0, 5.0), 3, uSeed);
+    float k = 0.9 + 0.2 * h3dFbmLod(st * vec2(1.0, 5.0), vec2(1.0, 5.0), 3, uSeed, fp);
 
     vec3 c = mix(uC0, uC1, t);
     col = (c + (uC2 - c) * por * 0.55) * k;
@@ -68,9 +70,8 @@ const GENERIC = /* glsl */ `
      uP = [基准粗糙度, 颗粒强度] */
   void h3dSurf(vec2 st, out vec3 col, out float rough, out float h) {
     vec2 fp = fwidth(st);
-    float f = h3dFade(9.0, fp);
-    float n = mix(0.5, h3dFbm(st * vec2(9.0), vec2(9.0), 3, uSeed), f);
-    float m = mix(0.5, h3dFbm(st * vec2(2.5), vec2(2.5), 2, uSeed), f);
+    float n = h3dFbmLod(st * vec2(9.0), vec2(9.0), 3, uSeed, fp);
+    float m = h3dFbmLod(st * vec2(2.5), vec2(2.5), 2, uSeed, fp);
     col = uC0 * (0.95 + 0.10 * (n - 0.5) * 2.0);
     rough = clamp(uP.x + (n - 0.5) * 0.10, 0.02, 1.0);
     h = ((n - 0.5) * 0.7 + (m - 0.5) * 0.3) * uP.y;
