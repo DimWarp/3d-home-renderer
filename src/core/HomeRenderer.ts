@@ -9,6 +9,7 @@ import type { IR } from '../ir/types.js';
 import { buildScene, fitShadowToScene, type BuiltScene } from '../build/buildScene.js';
 import { createEnvTexture } from '../env/preset.js';
 import { createPipeline, DEFAULT_PIPELINE, type Pipeline, type PipelineParams } from '../pipeline/createPipeline.js';
+import { describeRenderer, type DescribeResult } from '../query/describe.js';
 
 /** 渲染目标：自建上下文，或注入调用者已有的 three 渲染器 */
 export type RenderTarget = HTMLCanvasElement | { canvas: HTMLCanvasElement; renderer: WebGLRenderer };
@@ -93,6 +94,16 @@ export class HomeRenderer {
       triangles: this.#built?.counts.triangles ?? 0,
       drawCalls: this.#pipeline?.frame.calls ?? 0,
     };
+  }
+
+  /**
+   * 能力清单。调用者据此生成 UI，不要两边各写一份滑杆表。
+   *
+   * `affects:'uniform'` 的项改完立刻生效且不重建 composer；
+   * `regroup` 会重建整条 pass 链，UI 应该在松手后再提交。
+   */
+  describe(): DescribeResult {
+    return describeRenderer(this.#pipelineParams);
   }
 
   /** 全量快照：替换一切，旧 id 立刻失效 */

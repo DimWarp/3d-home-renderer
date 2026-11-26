@@ -71,6 +71,25 @@ export const DEFAULT_PIPELINE: PipelineParams = {
   dofFocus: 'auto',
 };
 
+/**
+ * 参数代价分类。describe() 直接引用这里，避免"schema 说 uniform、实现却重建"
+ * 这种最伤调用者的谎报（验收 #24）。
+ *
+ * - uniform：只写 uniform / 下一帧读 params，改它绝不重建 composer。
+ * - topology：改 pass 有没有、缓冲多大，必须重建。
+ * - mixed：aoStrength 在正值之间是 uniform，跨过 0 时拓扑变（AO pass 摘掉）。
+ *   describe() 必须把它标成 regroup，不能许诺"绝不重建"。
+ */
+export const PIPELINE_UNIFORM_KEYS = [
+  'bloom', 'aoRadius', 'dofOn', 'dofAperture', 'dofMaxCoC', 'dofFocus', 'gradeOn',
+] as const satisfies readonly (keyof PipelineParams)[];
+
+export const PIPELINE_TOPOLOGY_KEYS = [
+  'bloomOn', 'fogOn', 'aoScale', 'fogScale', 'bloomScale',
+] as const satisfies readonly (keyof PipelineParams)[];
+
+export const PIPELINE_MIXED_KEYS = ['aoStrength'] as const satisfies readonly (keyof PipelineParams)[];
+
 export interface PipelineContext {
   scene: Scene;
   camera: Camera;
@@ -269,6 +288,9 @@ export function createPipeline(
     },
     setParams(patch: Partial<PipelineParams>): void {
       Object.assign(params, patch);
+      /* aoRadius 原本漏了：describe() 标它 uniform，改了却只有重建才生效。
+         acceptance #24 要的就是"标 uniform 的真不重建且真生效"。 */
+      if (patch.aoRadius !== undefined) ao.uniforms.uRadius!.value = patch.aoRadius;
       if (patch.aoStrength !== undefined) ao.uniforms.uStrength!.value = patch.aoStrength;
       if (patch.dofOn !== undefined) cu.uDofOn.value = patch.dofOn ? 1 : 0;
       if (patch.dofAperture !== undefined) cu.uAperture.value = patch.dofAperture;
