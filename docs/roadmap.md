@@ -89,21 +89,35 @@ mm 场景的 `fix[0] = 0.001` 且平移分量保持 1（验收 #21 的前置）�
 所以 M1 的画面与参考场景**必然有差异**，差异全部集中在表面质感上；几何、光照、后期应当一致。
 这正是 M1 与 M2 的分界：M1 证明"骨架对"，M2 才补"质感像"。
 
-### M1-4 静态壳构建与合批
+### M1-4 场景构建与首帧 ✅ 已完成
 
-- IR → 几何、按「材质 + 4m 空间块」合批
-- 家具 M1 先每件一个 mesh（实例化留到 M3）
-- 单位/轴向在入口转一次，内部只用米 + Y-up
+`src/build/buildScene.ts`：IR → three 场景
+- 一个物件一个 Mesh（**先不合批**，合批单独做并用"开/关两图一致"验证）
+- 世界矩阵 = `item.matrix × asset.fix`；投影/可见性按 `renderState`
+- 灯：sun（方位角/仰角→方向）、spot、point、area（RectAreaLight + LTC 初始化）、hemi
+- `fitShadowToScene`：阴影相机贴合场景包围盒
 
-**验收**：draw call 与参考场景同量级（±20%）；隐藏 UI 同视角，几何轮廓与参考场景重合。
+`src/materials/createMaterial.ts`：描述符 → `MeshStandardMaterial`（平色，无程序化）
+`src/env/preset.ts`：**用 DataTexture 纯数学生成等距柱状图**，不碰 canvas，保住零 DOM 约束
 
-### M1-5 材质（简化版）
+示例侧：`pages/interior.html` + `vite`（裸模块解析、`dedupe: three`），从 `scenes/room.json`
+还原 BufferGeometry 并交给库；带 `?lights=` / `?noenv` / `?noshadow` 三个诊断开关。
 
-- 只做 glTF PBR 一对一映射：color / roughness / metalness / normal / emissive / alpha / doubleSided
+**踩到的坑（值得记住）**：`fitShadowToScene` 里先 `position.copy(center)` 再取
+`position - target` 求方向，得到的是**零向量**——灯停在场景中心，表现为"整个房间全黑、
+只有自发光可见"。方向必须在改 target 之前取出来。
+
+**验收**：同机位与参考场景并排（人审）——窗形光斑、窗棂影子、落地灯光晕、墙面明暗层次对齐；
+整体亮度 0.390 vs 参考 0.401。差异集中在材质质感（无贴图/程序化）与后期（无 AO/雾/辉光，M1-6）。
+
+### M1-5 材质（简化版）—— 平色部分已完成
+
+- ✅ `color` / `roughness` / `metalness` / `emissive` / `alpha` / `doubleSided` 已映射（`createMaterial.ts`）
+- ✅ 色彩空间由库强制：`renderer.outputColorSpace = sRGB`，环境贴图按 sRGB 编码
+- ⬜ 贴图槽位（`map` / `normal` / `ao`）未接：M1 的 IR 不带贴图，等 M2 的 textures 表
 - 程序化 `base`、`overlays`、`bump`、`macro` **M1 不做**，全部走 `base:'generic'`
-- 色彩空间由库强制（base/emissive → sRGB，normal/orm → linear）
 
-**验收**：光照方向、强度、色彩倾向与参考场景一致；允许"没有程序化细节"的差异。
+**验收**：光照方向、强度、色彩倾向与参考场景一致；允许"没有程序化细节"的差异 —— 已通过人审。
 
 ### M1-6 管线照搬
 

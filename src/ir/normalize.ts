@@ -71,8 +71,11 @@ export interface NormalizedLight {
   matrix: number[] | null;
   size: [number, number] | null;
   pos: [number, number, number] | null;
+  target: [number, number, number] | null;
   distance: number;
   decay: number;
+  angle: number;
+  penumbra: number;
   shadow: boolean;
   skyColor: string | number;
   groundColor: string | number;
@@ -322,8 +325,11 @@ export function normalizeIR(ir: IR): { ir: NormalizedIR; warnings: Warning[] } {
       matrix: Array.isArray(raw.matrix) || ArrayBuffer.isView(raw.matrix) ? Array.from(raw.matrix as ArrayLike<number>) : null,
       size: num2(raw.size),
       pos: num3(raw.pos),
+      target: num3(raw.target),
       distance: num(raw.distance, 0),
       decay: num(raw.decay, 2),
+      angle: num(raw.angle, Math.PI / 3),
+      penumbra: Math.min(1, Math.max(0, num(raw.penumbra, 0))),
       shadow,
       skyColor: typeof raw.skyColor === 'string' || typeof raw.skyColor === 'number' ? raw.skyColor : '#ffffff',
       groundColor: typeof raw.groundColor === 'string' || typeof raw.groundColor === 'number' ? raw.groundColor : '#444444',

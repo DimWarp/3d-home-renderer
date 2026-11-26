@@ -1,0 +1,191 @@
+/**
+ * IR → three 场景。
+ *
+ * M1 版本：**不做合批**，一个物件一个 Mesh。先保证画面正确，
+ * 合批单独做、并用"开/关合批两图应当一致"来验——否则画面不对时分不清是谁的问题。
+ */
+import {
+  AmbientLight, Box3, Color, DirectionalLight, Group, HemisphereLight, Matrix4,
+  Mesh, Object3D, PointLight, SpotLight, Vector3, type Material,
+} from 'three';
+import type { NormalizedIR } from '../ir/normalize.js';
+import { createMaterial } from '../materials/createMaterial.js';
+
+export interface BuiltScene {
+  root: Group;
+  dispose(): void;
+  counts: { meshes: number; materials: number; lights: number; triangles: number };
+}
+
+const DEG = Math.PI / 180;
+
+/** 方位角/仰角（度）→ 单位方向向量 */
+export function directionFromAngles(azimuthDeg: number, elevationDeg: number): Vector3 {
+  const az = azimuthDeg * DEG;
+  const el = elevationDeg * DEG;
+  return new Vector3(
+    Math.cos(el) * Math.sin(az),
+    Math.sin(el),
+    Math.cos(el) * Math.cos(az),
+  ).normalize();
+}
+
+export function buildScene(ir: NormalizedIR): BuiltScene {
+  const root = new Group();
+  root.name = 'home-renderer/scene';
+
+  /* ── 材质 ─────────────────────────────────────────── */
+  const matCache = new Map<string, Material>();
+  const materialFor = (id: string | null): Material => {
+    const key = id ?? '__default';
+    const hit = matCache.get(key);
+    if (hit) return hit;
+    const desc = id ? ir.materials.get(id) : undefined;
+    const mat = createMaterial(
+      desc ?? {
+        id: '__default', base: 'generic', bump: { scale: 1, amount: 0 }, map: null,
+        color: '#cccccc', tint: 'multiply', roughness: 1, metalness: 0,
+        normal: null, ao: null, emissive: { color: '#000', map: null, intensity: 0 },
+        alpha: 'opaque', alphaCutoff: 0.5, doubleSided: false, defaultOverlay: null,
+      },
+    );
+    matCache.set(key, mat);
+    return mat;
+  };
+
+  /* ── 物件 ─────────────────────────────────────────── */
+  const tmp = new Matrix4();
+  const fix = new Matrix4();
+  let meshes = 0;
+  let triangles = 0;
+
+  for (const item of ir.items) {
+    const asset = ir.assets.get(item.asset);
+    if (!asset) continue;
+
+    const slots = Math.max(1, asset.slots);
+    const mats: Material[] = [];
+    for (let s = 0; s < slots; s++) mats.push(materialFor(item.materials[s] ?? null));
+
+    const mesh = new Mesh(asset.geometry, mats.length === 1 ? mats[0]! : mats);
+    mesh.name = item.id;
+
+    // 世界矩阵 = item.matrix × 单位/轴向修正
+    fix.fromArray(asset.fix as number[]);
+    tmp.fromArray(item.matrix);
+    tmp.multiply(fix);
+    mesh.matrixAutoUpdate = false;
+    mesh.matrix.copy(tmp);
+    mesh.matrixWorldNeedsUpdate = true;
+
+    mesh.visible = item.visible;
+    mesh.castShadow = item.castShadow;
+    mesh.receiveShadow = item.receiveShadow;
+    mesh.userData.dynamic = item.dynamic;
+
+    root.add(mesh);
+    meshes++;
+    triangles += asset.triangles;
+  }
+
+  /* ── 灯 ───────────────────────────────────────────── */
+  const lights = new Group();
+  lights.name = 'home-renderer/lights';
+  for (const slot of ir.lights.slots) {
+    if (!slot) continue;
+    switch (slot.type) {
+      case 'sun': {
+        const dir = directionFromAngles(slot.dir?.[0] ?? 0, slot.dir?.[1] ?? 45);
+        const target = new Vector3(...(ir.lights.shadowFocus ?? [0, 1, 0]));
+        const light = new DirectionalLight(new Color(slot.color), slot.intensity);
+        light.position.copy(target).addScaledVector(dir, 60);
+        light.target.position.copy(target);
+        light.castShadow = slot.shadow;
+        light.shadow.mapSize.set(2048, 2048);
+        light.shadow.bias = -0.0004;
+        light.shadow.normalBias = 0.03;
+        lights.add(light, light.target);
+        break;
+      }
+      case 'spot': {
+        const pos = new Vector3(...(slot.pos ?? [0, 2, 0]));
+        const tgt = new Vector3(...(slot.target ?? [pos.x, 0, pos.z]));
+        const light = new SpotLight(
+          new Color(slot.color), slot.intensity, slot.distance, slot.angle, slot.penumbra, slot.decay,
+        );
+        light.position.copy(pos);
+        light.target.position.copy(tgt);
+        light.castShadow = slot.shadow;
+        light.shadow.mapSize.set(1024, 1024);
+        light.shadow.bias = -0.0012;
+        light.shadow.normalBias = 0.02;
+        lights.add(light, light.target);
+        break;
+      }
+      case 'point': {
+        const light = new PointLight(
+          new Color(slot.color), slot.intensity, slot.distance, slot.decay,
+        );
+        light.position.set(...(slot.pos ?? [0, 2, 0]));
+        lights.add(light);
+        break;
+      }
+      case 'hemi': {
+        const light = new HemisphereLight(new Color(slot.skyColor), new Color(slot.groundColor), slot.intensity);
+        lights.add(light);
+        break;
+      }
+      case 'area': {
+        // 区域光需要 LTC 查找表，在 HomeRenderer 里统一初始化后延迟挂载
+        const placeholder = new Object3D();
+        placeholder.name = 'pending-area-light';
+        placeholder.userData.area = {
+          color: slot.color, intensity: slot.intensity,
+          matrix: slot.matrix, size: slot.size,
+        };
+        lights.add(placeholder);
+        break;
+      }
+    }
+  }
+  root.add(lights);
+
+  return {
+    root,
+    counts: { meshes, materials: matCache.size, lights: lights.children.length, triangles },
+    dispose() {
+      for (const m of matCache.values()) m.dispose();
+      matCache.clear();
+      root.clear();
+    },
+  };
+}
+
+/** 阴影相机贴合：把方向光/聚光灯的投影范围收到场景包围盒，避免分辨率浪费与裁切 */
+export function fitShadowToScene(root: Object3D, pad = 0.6): void {
+  root.updateMatrixWorld(true);
+  const box = new Box3().setFromObject(root);
+  if (box.isEmpty()) return;
+  const center = box.getCenter(new Vector3());
+  const size = box.getSize(new Vector3());
+  const radius = Math.max(size.x, size.y, size.z) * 0.75 + pad;
+
+  root.traverse(o => {
+    const light = o as DirectionalLight;
+    if (!light.isDirectionalLight || !light.castShadow) return;
+    const cam = light.shadow.camera;
+    cam.left = -radius;
+    cam.right = radius;
+    cam.top = radius;
+    cam.bottom = -radius;
+    cam.near = 0.5;
+    cam.far = radius * 4;
+    cam.updateProjectionMatrix();
+    // 方向必须在改 target 之前取出来：先 copy(center) 再减 target 会得到零向量，
+    // 灯会停在场景中心、退化成一个"原地坏掉"的方向光（表现为全黑）
+    const dir = light.position.clone().sub(light.target.position).normalize();
+    light.target.position.copy(center);
+    light.position.copy(center).addScaledVector(dir, radius * 2);
+    light.shadow.needsUpdate = true;
+  });
+}

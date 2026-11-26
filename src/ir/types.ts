@@ -108,8 +108,13 @@ export interface IRLight {
   size?: [number, number];
   /** point/spot */
   pos?: [number, number, number];
+  /** spot 的照射目标点 */
+  target?: [number, number, number];
   distance?: number;
   decay?: number;
+  /** spot：锥角（弧度）与半影 0~1 */
+  angle?: number;
+  penumbra?: number;
   /** hemi：天空色 / 地面色 */
   skyColor?: string | number;
   groundColor?: string | number;
