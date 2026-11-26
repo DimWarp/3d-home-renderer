@@ -12,7 +12,7 @@
 |---|---|---|
 | **M1** | 骨架 + IR + `setScene`（只做静态场景，材质先简化） | 用参考房间当样例，**人审**「参考 vs 本库」并排图无可见差异 |
 | **M2** | 材质系统：`base` / `map` / `overlays` / `pbr` + `describe()` | 场景 A 材质全对；参数面板能由 schema 自动生成 |
-| **M3** | 实例化 + 非实例化通道（含骨骼件收养）+ `patch` / `setOverrides` / `setTransforms` + 交互提示 | 拖动零重建、draw call ≤200、人物动画正常 |
+| **M3** | 实例化 + 非实例化通道 + `patch` / `setOverrides` / `setTransforms` + 交互提示 | 拖动零重建、draw call ≤200 |
 | **M4** | 管线：AO / 雾 / 辉光 / 调色 / 抗锯齿 + `setQuality` + 光照（灯槽 / IBL） | 浏览态 p95 ≤ 16.7ms |
 | **M5** | 生命周期 + context lost + `warmup` + `setCachePolicy` | 切换 20 个户型不涨、context 恢复不黑 |
 | **M6** | 验收套件：25 条自动脚本 + 8 条人审清单 + 1 条双轨 | 自动全绿，人审全部签字 |
@@ -118,7 +118,7 @@ src/
   index.ts        # 唯一出口，零副作用
   core/           # HomeRenderer 主体、帧循环、dispose
   ir/             # 类型、校验、normalize（units / up）
-  build/          # IR → 场景：几何、合批、实例组、骨骼收养
+  build/          # IR → 场景：几何、合批、实例组
   materials/      # 材质工厂、描述符 hash、注入、锚点自检
   pipeline/       # composer、AO/雾/辉光/调色/DOF、MSAA、阴影
   query/          # getBounds / stats / describe
@@ -154,7 +154,7 @@ docs/
 
 1. 一个**真实户型 + 真实素材**样例（glb）：现在只有基准场景那一个房间，用它做对齐够，但验证不了 UV / 材质 / 尺寸的通用性
 2. 他们的**材质描述符形态**（是 glTF 直读，还是自有"材质库 ID + 参数覆盖"体系）
-3. 动画素材（人物 / 窗帘）能否提供一份，用来验 M3 的骨骼通道
+3. 动画素材（窗帘布褶一类）能否提供一份；**人物/骨骼不做**（v1 无角色，留 v2）
 
 > three 版本已定：**0.187.0**（不再等调用者确认；他们要跟随就自己升，库不跟着动）。
 
