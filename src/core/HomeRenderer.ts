@@ -1,6 +1,6 @@
 import {
-  ACESFilmicToneMapping, Color, Matrix4, PCFSoftShadowMap, PMREMGenerator,
-  RectAreaLight, SRGBColorSpace, Scene, WebGLRenderer,
+  ACESFilmicToneMapping, Box3, Color, Matrix4, PCFShadowMap, PMREMGenerator,
+  RectAreaLight, SRGBColorSpace, Scene, Vector3, WebGLRenderer,
   type Camera, type Object3D, type Texture,
 } from 'three';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
@@ -25,8 +25,8 @@ let ltcReady = false;
 /**
  * 渲染库主体。
  *
- * 当前进度：M1-4 —— 几何 + 材质 + 灯光 + IBL，直出画面。
- * 管线（AO / 雾 / 辉光 / 调色 / MSAA）在 M1-6，届时 render() 内部换成 composer。
+ * 当前进度：M1-6 —— 几何 + 材质 + 灯光 + IBL + 管线（AO / 雾与光轴 / 景深 /
+ * 辉光 / 调色），render() 内部走 composer。
  */
 export class HomeRenderer {
   readonly #target: RenderTarget;
@@ -39,6 +39,10 @@ export class HomeRenderer {
 
   #pipeline: Pipeline | null = null;
   #pipelineKey = '';
+
+  #normalized: NormalizedIR | null = null;
+  #boxMin = new Vector3();
+  #boxMax = new Vector3();
 
   #pmrem: PMREMGenerator | null = null;
   #envPreset = '';
@@ -77,7 +81,7 @@ export class HomeRenderer {
       materials: this.#built?.counts.materials ?? 0,
       lights: this.#built?.counts.lights ?? 0,
       triangles: this.#built?.counts.triangles ?? 0,
-      drawCalls: this.#renderer?.info.render.calls ?? 0,
+      drawCalls: this.#pipeline?.frame.calls ?? 0,
     };
   }
 
@@ -98,10 +102,24 @@ export class HomeRenderer {
     this.#applyEnvironment(renderer, scene, normalized);
     fitShadowToScene(built.root);
 
+    // 场景包围盒：体积雾的体积盒缺省就用它
+    built.root.updateMatrixWorld(true);
+    const box = new Box3().setFromObject(built.root);
+    if (box.isEmpty()) {
+      this.#boxMin.set(-1, -1, -1);
+      this.#boxMax.set(1, 1, 1);
+    } else {
+      this.#boxMin.copy(box.min);
+      this.#boxMax.copy(box.max);
+    }
+
     this.#built?.dispose();
     this.#scene?.clear();
     this.#built = built;
     this.#scene = scene;
+    this.#normalized = normalized;
+    this.#pipeline = null;          // 场景换了，旧管线连的树已经不在
+    this.#pipelineKey = '';
     return warnings;
   }
 
@@ -132,13 +150,27 @@ export class HomeRenderer {
       this.#pipeline = null;
     }
     if (!this.#pipeline) {
-      this.#pipeline = createPipeline(renderer, scene, camera);
+      const ir = this.#normalized;
+      this.#pipeline = createPipeline(renderer, {
+        scene,
+        camera,
+        fog: ir?.atmosphere.fog ?? {
+          density: 0, shaftGain: 0, uniform: 0.45, haze: '#20242e', box: null, aperture: null,
+        },
+        boxMin: this.#boxMin,
+        boxMax: this.#boxMax,
+        sun: this.#built?.sun ?? null,
+        near: (camera as unknown as { near?: number }).near ?? 0.1,
+        far: (camera as unknown as { far?: number }).far ?? 200,
+      });
       this.#pipelineKey = key;
     } else if (resized) {
       this.#pipeline.setSize(w, h);
     }
 
-    this.#pipeline.composer.render(dt);
+    // 内部时间交给管线累加（雾的漂移用它）：render(0) 表示"画一帧但不推进"，
+    // 用于出图与冻结测试。上限 0.1s，防止切标签页回来时雾跳一下。
+    this.#pipeline.render(Math.min(Math.max(dt, 0), 0.1));
   }
 
   dispose(): void {
@@ -148,6 +180,7 @@ export class HomeRenderer {
     this.#pipeline = null;
     this.#built?.dispose();
     this.#scene?.clear();
+    this.#normalized = null;
     this.#envTexture?.dispose();
     this.#pmrem?.dispose();
     this.#renderer?.dispose();
@@ -172,8 +205,13 @@ export class HomeRenderer {
     r.toneMapping = ACESFilmicToneMapping;
     r.toneMappingExposure = 1;
     r.shadowMap.enabled = true;
-    r.shadowMap.type = PCFSoftShadowMap;
-    r.setClearColor(new Color('#0a0c11'), 1);
+    /* r187 移除了 PCFSoftShadowMap（用到会退化成 PCFShadowMap 并告警），直接指定现行类型 */
+    r.shadowMap.type = PCFShadowMap;
+    /* 关掉自动重置：一帧要渲好几趟（主渲染 + AO + 雾 + 合成 + 辉光…），
+       自动重置会让 info 只反映最后一趟。改由管线每帧开头统一 reset，
+       这样 stats.drawCalls 才是整帧的真实数量。 */
+    r.info.autoReset = false;
+    r.setClearColor(new Color('#000000'), 1);
     this.#renderer = r;
     return r;
   }
@@ -220,6 +258,9 @@ export class HomeRenderer {
 
   #applyEnvironment(renderer: WebGLRenderer, scene: Scene, ir: NormalizedIR): void {
     renderer.toneMappingExposure = ir.env.exposure;
+    /* 底色要经过色调映射与调色，所以"看起来和 CSS 里那个颜色一样"是做不到的：
+       给 #000000 经 ACES + 抬阴影之后输出约 #0e0e0f，正好是深色片的观感。 */
+    renderer.setClearColor(new Color(ir.env.background), 1);
 
     if (ir.env.preset !== this.#envPreset || !this.#envTexture) {
       this.#pmrem ??= new PMREMGenerator(renderer);

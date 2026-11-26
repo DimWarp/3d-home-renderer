@@ -153,3 +153,61 @@ test('空场景也不炸：没有资产、没有物件、没有灯', () => {
   assert.equal(ir.lights.slots.length, 0);
   assert.ok(codes({ warnings }).includes('LIGHTS_EMPTY'));
 });
+
+test('空气：没写 atmosphere 就不开雾（不缺省替调用者花钱）', () => {
+  const { ir, warnings } = normalizeIR(baseIR());
+  assert.equal(ir.atmosphere.fog.density, 0, '缺省不开雾');
+  assert.equal(codes({ warnings }).includes('FOG_NO_APERTURE'), false);
+});
+
+test('空气：写了 fog 就按缺省值开，缺窗口矩形要告警', () => {
+  const ir0 = baseIR();
+  ir0.atmosphere = { fog: {} };
+  const { ir, warnings } = normalizeIR(ir0);
+
+  assert.equal(ir.atmosphere.fog.density, 0.012);
+  assert.equal(ir.atmosphere.fog.shaftGain, 0.16);
+  assert.equal(ir.atmosphere.fog.uniform, 0.45);
+  assert.equal(ir.atmosphere.fog.aperture, null);
+  assert.ok(codes({ warnings }).includes('FOG_NO_APERTURE'));
+});
+
+test('空气：窗口矩形与体积盒按原样收下', () => {
+  const ir0 = baseIR();
+  ir0.atmosphere = {
+    fog: {
+      density: 0.02,
+      box: [[-6, 0, -5], [6, 3.6, 5]],
+      aperture: { axis: 'z', at: -4.7, rect: [-4, 0.8, 0.67, 3.23], softness: 0.2 },
+    },
+  };
+  const { ir, warnings } = normalizeIR(ir0);
+
+  assert.deepEqual(ir.atmosphere.fog.box, [[-6, 0, -5], [6, 3.6, 5]]);
+  assert.deepEqual(ir.atmosphere.fog.aperture, {
+    axis: 'z', at: -4.7, rect: [-4, 0.8, 0.67, 3.23], softness: 0.2,
+  });
+  assert.equal(codes({ warnings }).includes('FOG_BAD_BOX'), false);
+  assert.equal(codes({ warnings }).includes('FOG_NO_APERTURE'), false);
+});
+
+test('空气：坏的体积盒与坏的矩形只告警，降级处理', () => {
+  const ir0 = baseIR();
+  ir0.atmosphere = { fog: { box: [[0, 0, 0], [0, 0, 0]], aperture: { rect: [1, 2] } } };
+  const { ir, warnings } = normalizeIR(ir0);
+  const c = codes({ warnings });
+
+  assert.equal(ir.atmosphere.fog.box, null, '退化盒子当作没给');
+  assert.equal(ir.atmosphere.fog.aperture, null);
+  assert.ok(c.includes('FOG_BAD_BOX'));
+  assert.ok(c.includes('FOG_BAD_APERTURE'));
+});
+
+test('底色缺省为黑，可被 env.background 覆盖', () => {
+  const a = normalizeIR(baseIR());
+  assert.equal(a.ir.env.background, '#000000');
+
+  const ir0 = baseIR();
+  ir0.env = { background: '#101418' };
+  assert.equal(normalizeIR(ir0).ir.env.background, '#101418');
+});

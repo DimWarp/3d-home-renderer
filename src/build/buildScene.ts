@@ -13,6 +13,8 @@ import { createMaterial } from '../materials/createMaterial.js';
 
 export interface BuiltScene {
   root: Group;
+  /** 主太阳：体积雾与光束要用它的方向与颜色。没有方向光时为 null */
+  sun: { dir: Vector3; color: Color; intensity: number } | null;
   dispose(): void;
   counts: { meshes: number; materials: number; lights: number; triangles: number };
 }
@@ -91,6 +93,7 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
   /* ── 灯 ───────────────────────────────────────────── */
   const lights = new Group();
   lights.name = 'home-renderer/lights';
+  let sunInfo: BuiltScene['sun'] = null;
   for (const slot of ir.lights.slots) {
     if (!slot) continue;
     switch (slot.type) {
@@ -105,6 +108,7 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
         light.shadow.bias = -0.0004;
         light.shadow.normalBias = 0.03;
         lights.add(light, light.target);
+        sunInfo = { dir: dir.clone(), color: new Color(slot.color), intensity: slot.intensity };
         break;
       }
       case 'spot': {
@@ -152,6 +156,7 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
 
   return {
     root,
+    sun: sunInfo,
     counts: { meshes, materials: matCache.size, lights: lights.children.length, triangles },
     dispose() {
       for (const m of matCache.values()) m.dispose();

@@ -81,6 +81,23 @@ export interface NormalizedLight {
   groundColor: string | number;
 }
 
+export interface NormalizedFog {
+  /** 0 = 关闭 */
+  density: number;
+  shaftGain: number;
+  uniform: number;
+  haze: string | number;
+  /** null = 用场景包围盒 */
+  box: [[number, number, number], [number, number, number]] | null;
+  /** null = 不投影光轴 */
+  aperture: {
+    axis: 'x' | 'y' | 'z';
+    at: number;
+    rect: [number, number, number, number];
+    softness: number;
+  } | null;
+}
+
 export interface NormalizedIR {
   version: 1;
   units: LengthUnit;
@@ -90,7 +107,8 @@ export interface NormalizedIR {
   textures: Map<string, NonNullable<IR['textures']>[string]>;
   items: NormalizedItem[];
   lights: { slots: (NormalizedLight | null)[]; shadowFocus: [number, number, number] | null };
-  env: { preset: string; intensity: number; rotation: number; exposure: number };
+  env: { preset: string; intensity: number; rotation: number; exposure: number; background: string | number };
+  atmosphere: { fog: NormalizedFog };
   /** 用于 stats 与验收 */
   counts: { assets: number; items: number; materials: number; textures: number; triangles: number };
 }
@@ -112,6 +130,11 @@ const num2 = (v: unknown): [number, number] | null => {
   if (!Array.isArray(v) || v.length !== 2) return null;
   return v.every(n => typeof n === 'number' && Number.isFinite(n)) ? (v as [number, number]) : null;
 };
+const num4 = (v: unknown): [number, number, number, number] | null => {
+  if (!Array.isArray(v) || v.length !== 4) return null;
+  return v.every(n => typeof n === 'number' && Number.isFinite(n)) ? (v as [number, number, number, number]) : null;
+};
+const clamp01 = (v: number): number => (v < 0 ? 0 : v > 1 ? 1 : v);
 
 /** 单位 + 上方向 → 局部修正矩阵（列主序，与 three 的 Matrix4.elements 一致） */
 export function localFixMatrix(unitScale: number, up: UpAxis): number[] {
@@ -339,6 +362,63 @@ export function normalizeIR(ir: IR): { ir: NormalizedIR; warnings: Warning[] } {
   if (slots.length > 8) warn('LIGHTS_TOO_MANY', 'lights.slots', `灯槽 ${slots.length} 个，建议不超过 8`);
 
   const env = isObj(ir.env) ? ir.env : {};
+
+  /* ── 空气 ─────────────────────────────────────── */
+  /* 雾缺省**关闭**：它是可选的气氛效果，也是最贵的一趟（每像素 16 步光线步进）。
+     只有调用者显式写了 atmosphere.fog 才开，不给"什么都没说就替他开雾"这种默认。 */
+  const atmosRaw = isObj(ir.atmosphere) ? ir.atmosphere : null;
+  const fogSection = atmosRaw && isObj(atmosRaw.fog) ? atmosRaw.fog : null;
+  const hasFogSection = fogSection !== null;
+  const fogRaw: Record<string, unknown> = fogSection ?? {};
+  const boxRaw = fogRaw.box;
+  let fogBox: NormalizedFog['box'] = null;
+  if (boxRaw != null) {
+    const lo = Array.isArray(boxRaw) ? num3(boxRaw[0]) : null;
+    const hi = Array.isArray(boxRaw) ? num3(boxRaw[1]) : null;
+    if (lo && hi && lo[0] < hi[0] && lo[1] < hi[1] && lo[2] < hi[2]) fogBox = [lo, hi];
+    else warnings.push({ code: 'FOG_BAD_BOX', path: 'atmosphere.fog.box', message: '不是合法的 [min,max]，改用场景包围盒' });
+  }
+
+  const apRaw = isObj(fogRaw.aperture) ? fogRaw.aperture : null;
+  const apRect = apRaw ? num4(apRaw.rect) : null;
+  const apAxis = apRaw && (apRaw.axis === 'x' || apRaw.axis === 'y' || apRaw.axis === 'z') ? apRaw.axis : 'z';
+  let fogAperture: NormalizedFog['aperture'] = null;
+  if (apRaw && apRect) {
+    fogAperture = {
+      axis: apAxis,
+      at: num(apRaw.at, 0),
+      rect: apRect,
+      softness: Math.max(0, num(apRaw.softness, 0.25)),
+    };
+  } else if (apRaw) {
+    warnings.push({
+      code: 'FOG_BAD_APERTURE',
+      path: 'atmosphere.fog.aperture.rect',
+      message: '需要 4 个数 [u0,u1,v0,v1]，已忽略光轴',
+    });
+  }
+
+  const fogDensity = Math.max(0, num(fogRaw.density, hasFogSection ? 0.012 : 0));
+  const fogShaft = Math.max(0, num(fogRaw.shaftGain, 0.16));
+  if (fogDensity > 0 && fogShaft > 0 && !fogAperture) {
+    warnings.push({
+      code: 'FOG_NO_APERTURE',
+      path: 'atmosphere.fog.aperture',
+      message: '雾开了但没给窗口矩形，光轴无法投影（只会有均匀雾）',
+    });
+  }
+
+  const atmosphere = {
+    fog: {
+      density: fogDensity,
+      shaftGain: fogShaft,
+      uniform: clamp01(num(fogRaw.uniform, 0.45)),
+      haze: typeof fogRaw.haze === 'string' || typeof fogRaw.haze === 'number' ? fogRaw.haze : '#20242e',
+      box: fogBox,
+      aperture: fogAperture,
+    } satisfies NormalizedFog,
+  };
+
   const out: NormalizedIR = {
     version: 1,
     units,
@@ -356,7 +436,11 @@ export function normalizeIR(ir: IR): { ir: NormalizedIR; warnings: Warning[] } {
       intensity: num(env.intensity, 1),
       rotation: num(env.rotation, 0),
       exposure: num(env.exposure, 1),
+      background: typeof env.background === 'string' || typeof env.background === 'number'
+        ? env.background
+        : '#000000',
     },
+    atmosphere,
     counts: {
       assets: assets.size,
       items: items.length,

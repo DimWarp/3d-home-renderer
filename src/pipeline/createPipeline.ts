@@ -1,15 +1,14 @@
 /**
- * 后处理管线：主渲染 → 辉光 → 调色 → 输出。
+ * 后处理管线：主渲染 → AO(½) → 雾/光轴(¼) → 合成(AO×雾×景深) → 辉光(½) → 调色 → 输出。
  *
- * 顺序照参考场景：辉光与调色都在**色调映射之前**（线性空间），
- * 最后由 OutputPass 做色调映射与 sRGB 编码。
- *
- * AO 与体积雾是参考场景里自己写的 ScaledPass + 合成趟，体量大、依赖深度与法线，
- * 放在下一步单独接（届时插在 RenderPass 之后、辉光之前）。
+ * 顺序照参考场景。三处顺序有物理含义，不能随便调：
+ * - AO 与雾在合成里做，且 **AO 先乘、雾后叠**（转角处不该连着空气一起变黑）
+ * - 辉光与调色都在**色调映射之前**（线性空间），否则是在压缩过的曲线上二次弯折
+ * - 景深放在合成里，这样焦外也能拿到"弥散圆范围内的平均 AO"
  */
 import {
-  DepthTexture, NearestFilter, UnsignedIntType, Vector2,
-  type Camera, type Scene, type WebGLRenderer,
+  Color, DepthTexture, NearestFilter, UnsignedIntType, Vector2, Vector3, Vector4,
+  type Camera, type PerspectiveCamera, type Scene, type WebGLRenderer,
 } from 'three';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
@@ -17,22 +16,62 @@ import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { GradeShader } from './gradeShader.js';
+import { AOShader } from './aoShader.js';
+import { FogShader } from './fogShader.js';
+import { CompositeShader } from './compositeShader.js';
+import { DepthAwarePass, ScaledPass } from './passes.js';
+import type { NormalizedFog } from '../ir/normalize.js';
 
 export interface PipelineParams {
-  /** 辉光强度 / 半径 / 阈值 */
+  /** 辉光：强度 / 半径 / 阈值 */
   bloom: [number, number, number];
-  /** 辉光缓冲的分辨率比例（参考场景用 0.5） */
+  /** 辉光缓冲的分辨率比例（0.5 = 半分辨率起算） */
   bloomScale: number;
+  /** AO 缓冲比例 */
+  aoScale: number;
+  /** AO 采样半径（米） */
+  aoRadius: number;
+  /** AO 强度，0 = 关闭 */
+  aoStrength: number;
+  /** 雾缓冲比例 */
+  fogScale: number;
+  /** 景深光圈与最大弥散圆（像素） */
+  dofAperture: number;
+  dofMaxCoC: number;
+  dofOn: boolean;
 }
 
 export const DEFAULT_PIPELINE: PipelineParams = {
   bloom: [0.26, 0.16, 0.8],
   bloomScale: 0.5,
+  aoScale: 0.5,
+  aoRadius: 0.62,
+  aoStrength: 2.6,
+  fogScale: 0.25,
+  dofAperture: 1.6,
+  dofMaxCoC: 7,
+  dofOn: true,
 };
 
+export interface PipelineContext {
+  scene: Scene;
+  camera: Camera;
+  /** 已归一化的空气参数 */
+  fog: NormalizedFog;
+  /** 场景包围盒：`fog.box` 为空时用它当体积盒 */
+  boxMin: Vector3;
+  boxMax: Vector3;
+  /** 太阳：方向（指向太阳，不是光线传播方向）、颜色、强度 */
+  sun: { dir: Vector3; color: Color; intensity: number } | null;
+  near: number;
+  far: number;
+}
+
 export interface Pipeline {
-  composer: EffectComposer;
+  render(dt: number): void;
   setSize(width: number, height: number): void;
+  /** 最近一帧的统计（composer 逐 pass 会重置 info，所以在末尾取一次） */
+  readonly frame: { calls: number; triangles: number };
   dispose(): void;
 }
 
@@ -43,12 +82,19 @@ function attachDepth(rt: { depthTexture: DepthTexture | null }, w: number, h: nu
   rt.depthTexture = dt;
 }
 
+/** 窗口平面 → (法向, 面内两轴)。u/v 轴序与 IR 文档一致 */
+function apertureAxes(axis: 'x' | 'y' | 'z'): [Vector3, Vector3, Vector3] {
+  if (axis === 'x') return [new Vector3(1, 0, 0), new Vector3(0, 0, 1), new Vector3(0, 1, 0)];
+  if (axis === 'y') return [new Vector3(0, 1, 0), new Vector3(1, 0, 0), new Vector3(0, 0, 1)];
+  return [new Vector3(0, 0, 1), new Vector3(1, 0, 0), new Vector3(0, 1, 0)];
+}
+
 export function createPipeline(
   renderer: WebGLRenderer,
-  scene: Scene,
-  camera: Camera,
+  ctx: PipelineContext,
   params: PipelineParams = DEFAULT_PIPELINE,
 ): Pipeline {
+  const { scene, camera } = ctx;
   const composer = new EffectComposer(renderer);
   const size = renderer.getDrawingBufferSize(new Vector2());
 
@@ -58,11 +104,68 @@ export function createPipeline(
 
   composer.addPass(new RenderPass(scene, camera));
 
+  /* ── AO（半分辨率） ───────────────────────────── */
+  const aoOn = params.aoStrength > 0;
+  const ao = new ScaledPass(AOShader, params.aoScale, camera);
+  ao.uniforms.uRadius!.value = params.aoRadius;
+  ao.uniforms.uStrength!.value = params.aoStrength;
+  if (aoOn) composer.addPass(ao);
+
+  /* ── 雾 / 光轴（¼ 分辨率） ────────────────────── */
+  const fogParams = ctx.fog;
+  const fogOn = fogParams.density > 0;
+  const fog = new ScaledPass(FogShader, params.fogScale, camera);
+  const fu = fog.uniforms;
+  fu.uDensity.value = fogParams.density;
+  fu.uShaftGain.value = fogParams.shaftGain;
+  fu.uUniform.value = fogParams.uniform;
+  fu.uBoxMin.value = (fogParams.box ? new Vector3(...fogParams.box[0]) : ctx.boxMin.clone());
+  fu.uBoxMax.value = (fogParams.box ? new Vector3(...fogParams.box[1]) : ctx.boxMax.clone());
+  if (fogParams.aperture) {
+    const [n, u, v] = apertureAxes(fogParams.aperture.axis);
+    fu.uWinNormal.value = n;
+    fu.uWinU.value = u;
+    fu.uWinV.value = v;
+    fu.uWinAt.value = fogParams.aperture.at;
+    (fu.uWinRect.value as Vector4).fromArray(fogParams.aperture.rect);
+    fu.uWinSoft.value = fogParams.aperture.softness;
+    fu.uHasWin.value = 1;
+  } else {
+    fu.uHasWin.value = 0;
+  }
+  if (fogOn) composer.addPass(fog);
+
+  /* ── 合成（AO × 雾 × 景深） ────────────────────── */
+  const composite = new DepthAwarePass(CompositeShader);
+  const cu = composite.uniforms as typeof CompositeShader.uniforms;
+  cu.tAO.value = ao.rt.texture;
+  cu.tFog.value = fog.rt.texture;
+  cu.uAOStrength.value = aoOn ? 1 : 0;
+  cu.uFogOn.value = fogOn ? 1 : 0;
+  cu.uNear.value = ctx.near;
+  cu.uFar.value = ctx.far;
+  cu.uDofOn.value = params.dofOn ? 1 : 0;
+  cu.uAperture.value = params.dofAperture;
+  cu.uMaxCoC.value = params.dofMaxCoC;
+
+  /* 雾色 = 空气本色 + 太阳染上的 22%；光束色 = 太阳色（亮度跟太阳强度走：
+     黄昏是暖橙的一束，入夜就基本收掉，否则窗户都不亮了空气里还在淌蓝光） */
+  const hazeBase = new Color(fogParams.haze);
+  const sunColor = ctx.sun ? ctx.sun.color.clone() : new Color('#ffffff');
+  const sunK = ctx.sun ? Math.min(1, Math.max(0, ctx.sun.intensity / 2.6)) : 1;
+  (cu.uHaze.value as Color).copy(sunColor).multiplyScalar(0.22).add(hazeBase);
+  (cu.uGlowTint.value as Color).copy(sunColor).multiplyScalar(sunK);
+  if (ctx.sun) {
+    fu.uSunDir.value = ctx.sun.dir.clone().normalize();
+    fu.uSunColor.value = new Vector3(sunColor.r, sunColor.g, sunColor.b);
+  }
+  composer.addPass(composite);
+
+  /* ── 辉光（半分辨率起算） ─────────────────────── */
   const [strength, radius, threshold] = params.bloom;
   const bloom = new UnrealBloomPass(new Vector2(1, 1), strength, radius, threshold);
-  // 参考场景把辉光链整体降到半分辨率：模糊本来就要糊，省一半填充
   const bloomSetSize = UnrealBloomPass.prototype.setSize;
-  bloom.setSize = function (w: number, h: number) {
+  bloom.setSize = function setSize(w: number, h: number) {
     bloomSetSize.call(this, Math.max(1, Math.round(w * params.bloomScale)), Math.max(1, Math.round(h * params.bloomScale)));
   };
   composer.addPass(bloom);
@@ -70,27 +173,76 @@ export function createPipeline(
   const grade = new ShaderPass(GradeShader);
   composer.addPass(grade);
 
-  composer.addPass(new OutputPass());
+  const output = new OutputPass();
+  composer.addPass(output);
 
   composer.setSize(size.x, size.y);
 
+  /* 调试钩子：只有调用者主动设置 globalThis.__H3D_DEBUG 才暴露内部 pass，
+     用来在示例页里把某一张缓冲直接贴到屏幕上（排查 AO/雾/景深用）。 */
+  if ((globalThis as { __H3D_DEBUG?: boolean }).__H3D_DEBUG) {
+    (globalThis as { __h3d?: unknown }).__h3d = { renderer, composer, ao, fog, composite, bloom, grade, camera };
+  }
+
+  const frame = { calls: 0, triangles: 0 };
+  const camPos = new Vector3();
+  const camDir = new Vector3();
+  const center = ctx.boxMin.clone().add(ctx.boxMax).multiplyScalar(0.5);
+  const dbSize = new Vector2();
+
+  const syncDepthSize = (w: number, h: number): void => {
+    for (const rt of [composer.renderTarget1, composer.renderTarget2]) {
+      if (!rt.depthTexture) continue;
+      rt.depthTexture.image.width = w;
+      rt.depthTexture.image.height = h;
+      rt.depthTexture.needsUpdate = true;
+    }
+  };
+
   return {
-    composer,
-    setSize(width, height) {
+    frame,
+    render(dt: number): void {
+      // 每帧更新相机相关量：AO 反投影、景深对焦、雾的时间与反投影矩阵
+      const cam = camera as PerspectiveCamera;
+      const u = ao.uniforms;
+      u.uVP.value.multiplyMatrices(cam.matrixWorld, cam.projectionMatrixInverse);
+      u.uCamPos.value.setFromMatrixPosition(cam.matrixWorld);
+
+      camPos.setFromMatrixPosition(cam.matrixWorld);
+      cam.getWorldDirection(camDir);
+      /* 自动对焦：焦平面压在"相机看向的场景中心"。没有控制器可以问，
+         就取包围盒中心在视线方向上的投影；中心跑到相机背后时退回直线距离。 */
+      const along = center.clone().sub(camPos).dot(camDir);
+      cu.uFocus.value = along > 0.1 ? along : camPos.distanceTo(center);
+      cu.uNear.value = cam.near;
+      cu.uFar.value = cam.far;
+
+      fu.uTime.value += Math.max(0, dt);
+      fu.uProjInv.value.copy(cam.projectionMatrixInverse);
+      fu.uCamWorld.value.copy(cam.matrixWorld);
+
+      renderer.getDrawingBufferSize(dbSize);
+      cu.uRes.value.copy(dbSize);
+      cu.uAOTexel.value.set(1 / Math.max(1, ao.rt.width), 1 / Math.max(1, ao.rt.height));
+      cu.uFogTexel.value.set(1 / Math.max(1, fog.rt.width), 1 / Math.max(1, fog.rt.height));
+
+      renderer.info.reset();   // 一帧一次，否则统计会跨帧累加
+      composer.render(dt);
+      frame.calls = renderer.info.render.calls;
+      frame.triangles = renderer.info.render.triangles;
+    },
+    setSize(width: number, height: number): void {
       composer.setSize(width, height);
       const s = renderer.getDrawingBufferSize(new Vector2());
-      if (composer.renderTarget1.depthTexture) {
-        composer.renderTarget1.depthTexture.image.width = s.x;
-        composer.renderTarget1.depthTexture.image.height = s.y;
-        composer.renderTarget1.depthTexture.needsUpdate = true;
-      }
-      if (composer.renderTarget2.depthTexture) {
-        composer.renderTarget2.depthTexture.image.width = s.x;
-        composer.renderTarget2.depthTexture.image.height = s.y;
-        composer.renderTarget2.depthTexture.needsUpdate = true;
-      }
+      syncDepthSize(s.x, s.y);
     },
-    dispose() {
+    dispose(): void {
+      ao.dispose();
+      fog.dispose();
+      bloom.dispose();
+      grade.dispose();
+      composite.dispose();
+      output.dispose();
       composer.dispose();
     },
   };

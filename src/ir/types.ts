@@ -134,7 +134,49 @@ export interface IREnv {
   intensity?: number;
   rotation?: number;
   exposure?: number;
+  /**
+   * 空场景处的底色（缺省 '#000000'）。
+   * 注意它会被调色的抬阴影抬起来一点：黑色经 ACES + lift 之后输出约 #0e0e0f，
+   * 想要"纯黑"是做不到的，除非关掉调色。
+   */
+  background?: string | number;
 }
+
+/**
+ * 光的入口（窗口矩形）。体积雾要用它判断"这条视线上的雾有没有被阳光照到"——
+ * 本质是一次解析的遮挡测试：从采样点朝太阳走，看是否穿过这个矩形。
+ */
+export interface IRFogAperture {
+  /** 窗口所在平面的法向轴，缺省 'z' */
+  axis?: 'x' | 'y' | 'z';
+  /** 平面在该轴上的坐标 */
+  at?: number;
+  /** 另外两轴的区间 [u0, u1, v0, v1]；u/v 的轴序由 axis 决定（见文档） */
+  rect?: [number, number, number, number];
+  /** 边缘过渡宽度（米），缺省 0.25；就是光锥斜边的"半影" */
+  softness?: number;
+}
+
+/** 空气：体积雾与窗口光轴 */
+export interface IRFog {
+  /** 密度，0 = 关闭（缺省 0.012） */
+  density?: number;
+  /** 光轴增益，0 = 只留均匀雾（缺省 0.16） */
+  shaftGain?: number;
+  /** 均匀度 0~1：0 = 全是雾缕，1 = 实心（缺省 0.45） */
+  uniform?: number;
+  /** 空气本身的颜色，也就是远处糊成的那层灰（缺省 '#20242e'） */
+  haze?: string | number;
+  /** 参与计算的体积盒；缺省用场景包围盒 */
+  box?: [[number, number, number], [number, number, number]] | null;
+  /** 光从哪进来；缺省不投影光轴（等同 shaftGain = 0） */
+  aperture?: IRFogAperture | null;
+}
+
+export interface IRAtmosphere {
+  fog?: IRFog | null;
+}
+
 
 export interface IR {
   version: 1;
@@ -146,4 +188,5 @@ export interface IR {
   items: IRItem[];
   lights?: IRLights;
   env?: IREnv;
+  atmosphere?: IRAtmosphere;
 }
