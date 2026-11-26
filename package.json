@@ -1,0 +1,35 @@
+{
+  "name": "3d-home-renderer",
+  "version": "0.0.0",
+  "description": "家装实时渲染库：把世界画成像素，其余的都归调用者",
+  "type": "module",
+  "sideEffects": false,
+  "license": "AGPL-3.0",
+  "files": [
+    "dist"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test",
+    "clean": "node --input-type=module -e \"import fs from 'node:fs'; fs.rmSync('dist',{recursive:true,force:true})\""
+  },
+  "peerDependencies": {
+    "three": "0.187.0"
+  },
+  "devDependencies": {
+    "three": "0.187.0",
+    "typescript": "^5.7.2"
+  }
+}

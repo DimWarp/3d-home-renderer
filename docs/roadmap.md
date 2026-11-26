@@ -41,13 +41,16 @@
 
 > 升级到 0.187.0 时实测到：**基础渲染几乎没变（+1.6%），差异全部来自 `UnrealBloomPass` 强了约 2.4 倍**（同参数）。这正是"像素基线答不了对不对"的例证——基线只会忠实地把新观感记成标准答案。
 
-### M1-1 工程骨架
+### M1-1 工程骨架 ✅ 已完成
 
-- `package.json`：`"type":"module"`、`sideEffects:false`、`exports`、`peerDependencies.three: "0.187.0"`（**精确版本，不加 `^`**）
-- TS + Vite lib 构建（同时出 ESM 与 `.d.ts`）
-- `src/index.ts` 只做一件事：导出 `HomeRenderer`
+- `package.json`：`type:module`、`sideEffects:false`、`exports`、`peerDependencies.three: "0.187.0"`（**精确版本**）
+- 构建：**纯 `tsc`**，输出 ESM + `.d.ts`（+ sourcemap）。不引入打包器——库没有需要 bundle 的东西，
+  `three` 是外部依赖，少一层工具就少一类问题
+- 类型：three 从 0.187 起**不自带 .d.ts**，用 `@types/three@0.187.0` 精确对齐
+- `src/index.ts` 只导出 `HomeRenderer`；`src/core/HomeRenderer.ts` 目前只保存构造参数
+- `test/import-safety.mjs` 四条断言：import 零副作用、源码不碰 DOM、包元信息、构造与幂等 dispose
 
-**验收**：`import` 之后不建 renderer、不读 DOM、不写全局（对应验收 #1）。
+**验收**：`npm test` 4/4 通过（对应验收 #1）。
 
 ### M1-2 IR 定义与校验
 
