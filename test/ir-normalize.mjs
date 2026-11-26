@@ -258,3 +258,14 @@ test('材质：坏 surface 只降级不抛异常', () => {
   assert.deepEqual(m.surface.params, [1, 3]);
   assert.equal(warnings.length, 0, 'surface 缺失不算错误');
 });
+
+test('三角计数兼容 three 的小写 position 属性', () => {
+  const ir0 = baseIR();
+  ir0.assets.chair.geometry = {
+    attributes: { position: { count: 60 } },
+    groups: [{ start: 0, count: 60 }],
+  };
+  const { ir, warnings } = normalizeIR(ir0);
+  assert.deepEqual(warnings, []);
+  assert.equal(ir.counts.triangles, 20);
+});

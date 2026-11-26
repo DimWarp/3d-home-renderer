@@ -175,7 +175,9 @@ function countTriangles(geometry: IRAsset['geometry'], fallbackSlots: number): {
     attributes?: Record<string, { count: number }>;
     groups?: { start: number; count: number }[];
   };
-  const pos = g?.attributes?.POSITION;
+  /* three 的 BufferGeometry 用小写 position；旧导出里出现过大写 POSITION。
+     只认大写会让所有运行时生成的几何 stats.triangles 变成 0。 */
+  const pos = g?.attributes?.position ?? g?.attributes?.POSITION;
   const count = g?.index?.count ?? pos?.count ?? 0;
   return { tris: Math.floor(count / 3), slots: Math.max(1, g?.groups?.length ?? fallbackSlots) };
 }
