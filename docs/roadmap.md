@@ -52,13 +52,25 @@
 
 **验收**：`npm test` 4/4 通过（对应验收 #1）。
 
-### M1-2 IR 定义与校验
+### M1-2 IR 定义与归一化 ✅ 已完成
 
-- 类型定义（`assets` / `materials` / `textures` / `items` / `lights` / `env`）
-- `normalize(ir)`：`units:'mm'` ×0.001、`up:'z'` 转 Y-up、矩阵归一、缺省字段补默认
-- 校验失败一律写 `warnings`，不抛异常（对应验收 #5）
+- `src/ir/types.ts`：`IR` 全字段类型（assets / materials / textures / items / lights / env），
+  纹理与几何借用 three 的**类型**（`import type`，运行时不引入 three——产物里 three 引用数为 0）
+- `src/ir/normalize.ts`：`normalizeIR(ir) → { ir, warnings }`
+  - `units`：`m | mm | cm`，**逐资产可覆盖**（`asset.units`），换算写进 `asset.fix` 局部矩阵
+  - `up`：`y | z`，Z-up 用绕 X 轴 -90° 的矩阵转成 Y-up，同样进 `fix`
+  - 材质补 glTF 默认值：`roughness 1 / metalness 0 / alpha opaque / doubleSided false`
+  - 物件与灯槽的缺省值、重复 id、未知引用、坏矩阵全部降级 + 写 `warnings`，**不抛异常**
+  - 点光阴影直接关掉；投影灯超过 2 盏告警（预算）
+- `test/ir-normalize.mjs` 9 条：默认值、单位换算、资产级覆盖、Z-up 矩阵、坏数据不抛、
+  灯槽预算、幂等、空场景
 
-**验收**：mm + Z-up 的 IR 与 m + Y-up 的 IR 得到相同内部表示（验收 #21 的前置）。
+**验收**：`npm test` 13/13 通过。Z-up 的 `(0,0,1)` 经 `fix` 后为 `(0,1,0)`；
+mm 场景的 `fix[0] = 0.001` 且平移分量保持 1（验收 #21 的前置）。
+
+> 两个口径（按"最保守"先定，需要可改）：
+> ① 单位以 IR 全局为准，**允许资产级覆盖**并告警——因为素材里确实米/毫米/厘米混着；
+> ② 材质缺省值一律取 glTF 默认，保持"与 glTF 一致"这条原则。
 
 ### M1-3 把参考场景转成 IR
 

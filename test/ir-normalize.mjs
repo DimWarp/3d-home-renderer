@@ -1,0 +1,155 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
+const mod = await import(pathToFileURL(path.join(ROOT, 'dist/ir/normalize.js')).href);
+const { normalizeIR, localFixMatrix } = mod;
+
+/** 最小可用几何：30 个顶点、30 个索引（10 个三角）、1 个 group */
+const geo = () => ({
+  attributes: { POSITION: { count: 30 } },
+  index: { count: 30 },
+  groups: [{ start: 0, count: 30 }],
+});
+
+const identity = () => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+
+const baseIR = () => ({
+  version: 1,
+  assets: { chair: { geometry: geo() } },
+  materials: {},
+  items: [{ id: 'c1', asset: 'chair', matrix: identity() }],
+  lights: { slots: [{ type: 'sun', dir: [30, 45], intensity: 3, shadow: true }] },
+});
+
+const codes = r => r.warnings.map(w => w.code);
+
+test('最小合法 IR：无告警，默认值齐全', () => {
+  const { ir, warnings } = normalizeIR(baseIR());
+
+  assert.deepEqual(warnings, []);
+  assert.equal(ir.units, 'm');
+  assert.equal(ir.up, 'y');
+  assert.equal(ir.items.length, 1);
+  assert.equal(ir.items[0].dynamic, true);
+  assert.deepEqual(
+    [ir.items[0].visible, ir.items[0].castShadow, ir.items[0].receiveShadow],
+    [true, true, true],
+  );
+  assert.equal(ir.lights.slots[0].type, 'sun');
+  assert.equal(ir.env.preset, 'interior-day');
+  assert.equal(ir.env.exposure, 1);
+  assert.equal(ir.counts.triangles, 10);
+  assert.equal(ir.counts.assets, 1);
+});
+
+test('材质缺省值与 glTF 对齐：roughness 1 / metalness 0 / opaque', () => {
+  const ir0 = baseIR();
+  ir0.materials = { blank: {} };
+  ir0.items[0].materials = ['blank'];
+
+  const { ir, warnings } = normalizeIR(ir0);
+  assert.deepEqual(warnings, []);
+  const m = ir.materials.get('blank');
+  assert.equal(m.roughness, 1);
+  assert.equal(m.metalness, 0);
+  assert.equal(m.alpha, 'opaque');
+  assert.equal(m.base, 'generic');
+  assert.equal(m.doubleSided, false);
+  assert.equal(m.emissive.intensity, 0);
+});
+
+test('单位换算：mm / cm 折算成米，并写进固定矩阵', () => {
+  const ir0 = baseIR();
+  ir0.units = 'mm';
+
+  const { ir } = normalizeIR(ir0);
+  const a = ir.assets.get('chair');
+  assert.equal(a.unitScale, 0.001);
+  assert.equal(a.fix[0], 0.001);
+  assert.equal(a.fix[5], 0.001);
+  assert.equal(a.fix[15], 1, '平移分量不能被缩放');
+});
+
+test('资产级单位覆盖：与场景不一致时换算并告警', () => {
+  const ir0 = baseIR();
+  ir0.assets.chair.units = 'cm';
+
+  const { ir, warnings } = normalizeIR(ir0);
+  assert.equal(ir.assets.get('chair').unitScale, 0.01);
+  assert.ok(codes({ warnings }).includes('ASSET_UNIT_OVERRIDE'));
+});
+
+test('Z-up → Y-up：局部修正矩阵把 (0,0,1) 转到 (0,1,0)', () => {
+  const f = localFixMatrix(1, 'z');
+  const apply = (m, v) => [0, 1, 2].map(i => m[i] * v[0] + m[4 + i] * v[1] + m[8 + i] * v[2]);
+
+  assert.deepEqual(apply(f, [0, 0, 1]), [0, 1, 0]);
+  assert.deepEqual(apply(f, [0, 1, 0]), [0, 0, -1]);
+  assert.deepEqual(localFixMatrix(2, 'y').slice(0, 3), [2, 0, 0]);
+});
+
+test('坏数据不抛异常：缺矩阵 / 未知资产 / 未知材质 / 重复 id', () => {
+  const ir0 = baseIR();
+  ir0.items = [
+    { id: 'ok', asset: 'chair', matrix: identity(), materials: ['nope'] },
+    { id: 'noMatrix', asset: 'chair' },
+    { id: 'badAsset', asset: 'ghost', matrix: identity() },
+    { id: 'ok', asset: 'chair', matrix: identity() },
+    { asset: 'chair', matrix: identity() },
+    { id: 'shortMatrix', asset: 'chair', matrix: [1, 2, 3] },
+  ];
+
+  const { ir, warnings } = normalizeIR(ir0);
+  const c = codes({ warnings });
+
+  assert.equal(ir.items.length, 1, '只有第一个 item 合法');
+  assert.equal(ir.items[0].materials[0], null, '未知材质回退 null');
+  for (const code of ['ITEM_BAD_MATRIX', 'ITEM_NO_ASSET', 'ITEM_DUP_ID', 'ITEM_NO_ID', 'ITEM_MAT_MISSING']) {
+    assert.ok(c.includes(code), `缺少告警 ${code}，实际 ${c.join(',')}`);
+  }
+});
+
+test('灯槽：点光不能投影，投影灯超过 2 盏要告警', () => {
+  const ir0 = baseIR();
+  ir0.lights.slots = [
+    { type: 'sun', shadow: true },
+    { type: 'spot', shadow: true },
+    { type: 'spot', shadow: true },
+    { type: 'point', shadow: true },
+    { type: 'nope' },
+    null,
+  ];
+
+  const { ir, warnings } = normalizeIR(ir0);
+  const c = codes({ warnings });
+
+  assert.equal(ir.lights.slots.length, 6);
+  assert.equal(ir.lights.slots[3].shadow, false, '点光阴影应被关掉');
+  assert.equal(ir.lights.slots[4], null, '非法类型留空槽');
+  assert.ok(c.includes('LIGHT_SHADOW_UNSUPPORTED'));
+  assert.ok(c.includes('LIGHTS_SHADOW_BUDGET'));
+});
+
+test('同一输入归一化两次结果相同（无隐藏状态）', () => {
+  const ir0 = baseIR();
+  ir0.materials = { oak: { base: 'oak', pbr: { roughness: 0.6 } } };
+  ir0.items[0].materials = ['oak'];
+
+  const a = normalizeIR(ir0);
+  const b = normalizeIR(ir0);
+
+  assert.deepEqual(a.warnings, b.warnings);
+  assert.equal(a.ir.counts.triangles, b.ir.counts.triangles);
+  assert.deepEqual([...a.ir.materials.keys()], [...b.ir.materials.keys()]);
+  assert.deepEqual(a.ir.items[0].matrix, b.ir.items[0].matrix);
+});
+
+test('空场景也不炸：没有资产、没有物件、没有灯', () => {
+  const { ir, warnings } = normalizeIR({ version: 1, assets: {}, items: [] });
+  assert.equal(ir.items.length, 0);
+  assert.equal(ir.lights.slots.length, 0);
+  assert.ok(codes({ warnings }).includes('LIGHTS_EMPTY'));
+});

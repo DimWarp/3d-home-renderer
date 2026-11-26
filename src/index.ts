@@ -6,3 +6,9 @@
  */
 export { HomeRenderer } from './core/HomeRenderer.js';
 export type { HomeRendererOptions, RenderTarget } from './core/HomeRenderer.js';
+
+/* IR 类型：调用者拼数据时需要，纯类型，运行时零开销 */
+export type {
+  IR, IRAsset, IRItem, IRMaterial, IRTexture, IROverlay, IRLight, IRLights, IREnv,
+  LengthUnit, UpAxis, LightType, SurfaceBase,
+} from './ir/types.js';
