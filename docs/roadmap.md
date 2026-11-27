@@ -230,7 +230,11 @@ mm 场景的 `fix[0] = 0.001` 且平移分量保持 1（验收 #21 的前置）�
 - `BuiltScene` 保存 id→Mesh 与 id→fix，坏 id / 坏矩阵只写 warning，不抛异常
 - `stats.rebuilds` 计数；拖动测试断言前后不变（验收 #10）
 - 示例页自己用隐形盒拾取并算平面拖动，库不知道谁在拖——符合"调用者拥有交互"的边界
-- 剩余：`patch` / `setOverrides` / `setSelection` / `setHover` 与实例化通道
+- `overlay` 挂载点：库把 Group 挂在渲染场景里，调用者往里放自己的对象
+  （选中线框、标注）。库只负责挂载与渲染，不读不改不 dispose；
+  不进 stats.meshes，但会计入 draw call；不参与包围盒与阴影拟合
+- 剩余：`patch` / `setOverrides` / `setSelection` / `setHover` 与实例化通道。
+  `setSelection` 仍是"库自己画描边"的成品能力，和 `overlay` 不冲突
 
 ## 仓库结构约定
 

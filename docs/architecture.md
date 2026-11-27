@@ -217,8 +217,9 @@ setTransforms([{ id, matrix }])  // 高频，只写矩阵，不重建
 
 // ── 编辑态表现 ───────────────────────────────────
 setOverrides([{ id, params }])   // 逐实例参数覆盖，不拆组
-setSelection(ids)                // 只负责画（描边）
-setHover(id | null)              // 只负责画（高亮）
+overlay                          // 已实现：挂在场景里的 Group，调用者往里放线框/标注
+setSelection(ids)                // 计划中：库自己画描边（比 overlay 更成品，但先不做）
+setHover(id | null)              // 计划中：只负责画（高亮）
 
 // ── 缓存提示（语义中立，不是"模式"）──────────────
 beginInteractive() / endInteractive()   // 拖动期冻结：不重建、不重烘
@@ -727,6 +728,11 @@ setLights({
 | **M1** | 骨架 + IR + `setScene`（静态场景，材质先简化） | 用现有房间当样例，跑出**与参考场景 逐像素一致**（≤0.02） |
 | **M2** | 材质系统：`base`/`map`/`overlays`/`pbr` + `describe()` | 场景 A 材质全对；参数面板能由 schema 自动生成 |
 | **M3** | 实例化 + 非实例化通道 + `patch`/`setOverrides`/`setTransforms` + 交互提示 | 拖动零重建、draw call ≤200 |
+> **M3-1 落地情况**：`setTransforms` / `beginInteractive` / `endInteractive` 已实现，
+> 并新增 `overlay` 挂载点 —— 选中框这类必须和场景一起过相机的 UI，由调用者
+> 自己往 overlay 里放对象，库不判断「什么被选中」。
+> `setSelection` / `setHover` 仍在计划里：那是库自己画描边，属于更进一步的成品表现，
+> 与 overlay 不冲突（可以基于它实现）。
 | **M4** | 管线：AO/雾/辉光/调色/抗锯齿 + `setQuality` + 光照（灯槽/IBL） | 浏览态 p95 ≤16.7ms |
 | **M5** | 生命周期 + context lost + `warmup` + `setCachePolicy` | 切换 20 次不涨、恢复不黑 |
 | **M6** | 契约测试套件（34 条） | 全绿 |

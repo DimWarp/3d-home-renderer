@@ -1,5 +1,5 @@
 import {
-  ACESFilmicToneMapping, Box3, Color, Matrix4, PCFShadowMap, PMREMGenerator,
+  ACESFilmicToneMapping, Box3, Color, Group, Matrix4, PCFShadowMap, PMREMGenerator,
   RectAreaLight, SRGBColorSpace, Scene, Vector3, WebGLRenderer,
   type Camera, type Object3D, type Texture,
 } from 'three';
@@ -45,6 +45,8 @@ export class HomeRenderer {
   #renderer: WebGLRenderer | null = null;
   #scene: Scene | null = null;
   #built: BuiltScene | null = null;
+  /* 调用者的叠加层：常驻，换场景时跟着挪过去 */
+  readonly #overlay = new Group();
   #camera: Camera | null = null;
 
   #pipeline: Pipeline | null = null;
@@ -125,6 +127,10 @@ export class HomeRenderer {
 
     const built = buildScene(normalized);
     scene.add(built.root);
+    /* overlay 是常驻对象：add 到新场景会把它从旧场景摘下来。
+       放在 built.root 之后、旧场景 clear 之前，clear 就碰不到它。 */
+    this.#overlay.name = 'h3d-overlay';
+    scene.add(this.#overlay);
 
     this.#applyAreaLights(scene);
     this.#applyEnvironment(renderer, scene, normalized);
@@ -156,6 +162,28 @@ export class HomeRenderer {
   setCamera(camera: Camera): void {
     this.#assertAlive();
     this.#camera = camera;
+  }
+
+  /**
+   * 叠加层：库把它挂在渲染场景里，调用者往里放自己的 three 对象
+   * （选中线框、光标指示、测量标尺……）。
+   *
+   * 为什么需要它：场景是库私有的，调用者没有别的办法把东西塞进渲染树；
+   * 而"选中框"这类东西必须和场景一起过相机、过遮挡，用 DOM 只能画平面框。
+   *
+   * 契约：
+   * - 库只负责**挂载与渲染**，不读、不改、不 dispose 里面的对象。谁放谁清。
+   * - `setScene` 换场景时这个组会整体挪到新场景，内容保留 —— 旧 id 可能已经
+   *   失效，调用者要在 setScene 之后自己清掉过时的东西。
+   * - 不参与包围盒统计与阴影相机拟合，不进 `stats.meshes`。
+   * - 渲染时仍会记进 `stats.drawCalls`（renderer.info 是全局计数），所以
+   *   验收里的 draw call 预算要把它算进去。
+   * - 想让它永远压在其他物体上面，自己给材质设 `depthTest:false` 和
+   *   `renderOrder`；库不替调用者决定层级。
+   */
+  get overlay(): Group {
+    this.#assertAlive();
+    return this.#overlay;
   }
 
   /** 是否处于交互预览。拖动过程里调用者驱动 raf，库只写矩阵 */

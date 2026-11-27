@@ -55,7 +55,10 @@ const CAPABILITIES: Record<string, 0 | 1> = {
   transforms: 1,
   patch: 0,
   overrides: 0,
+  /* 选中态仍然没有：库不替调用者判断"什么被选中"。
+     但已经有 overlay 挂载点，调用者可以自己把线框挂进渲染场景 */
   selection: 0,
+  overlay: 1,
   /* 库自建上下文时 antialias:false；注入 renderer 时由调用者决定 */
   msaa: 0,
   instancing: 0,
