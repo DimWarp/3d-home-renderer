@@ -44,7 +44,7 @@ const isDrawableMesh = (o: Object3D): o is Mesh | InstancedMesh =>
 
 /** 只有这些变化会改变 pass 拓扑或缓冲尺寸，必须重建 composer */
 const topologyKey = (p: PipelineParams): string => [
-  p.bloomOn, p.fogOn, p.aoStrength > 0, p.aoScale, p.fogScale, p.bloomScale,
+  p.bloomOn, p.fogOn, p.aoStrength > 0, p.aoScale, p.fogScale, p.bloomScale, p.msaa,
 ].join('|');
 
 /**
