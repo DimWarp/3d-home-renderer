@@ -378,7 +378,7 @@ setQuality({
 |---|---|---|
 | `msaa` | composer 主缓冲的 `samples`（0/2/4） | 重建 render target（归 pipeline 拓扑键） |
 | `dprCap` | `renderer.setPixelRatio(min(dpr, cap))` | 一次缓冲重分配；高分屏上这是填充率第一杀手 |
-| `shadowSize` | 每盏投影灯的 `mapSize`，取 `min(基准, 这个值)` 且向下取 2 的幂 | 重建阴影贴图 |
+| `shadowSize` | **方向光用这个值**（升降都生效），聚光只做上限 `min(1024, 值)`；向下取 2 的幂 | 重建阴影贴图 |
 | `shadowLights` | 按 IR 顺序保留前 N 盏投影灯（上限 2） | 每盏 = 一趟全场景 pass |
 | `shadowDistance` | 逐帧按相机距离关 `castShadow` | O(物件数)，一次矩阵平移读取 |
 | `castShadowMinHeight` | 低于该高度的物件不投影 | 一次 traverse |
@@ -388,8 +388,11 @@ setQuality({
 
 - `msaa` 不走 `WebGLRenderer({antialias:true})`：那个创建后改不了，而且开了它 three 会**绕过**
   composer 的离屏缓冲，后期链白做。走 composer 的 `samples` 才能既抗锯齿又保住 AO/雾/景深。
-- `shadowSize` 是**上限**不是目标值，且向下取 2 的幂（写 3000 的人要的是"别超过 3000"，
-  round 会抬到 4096，多花 2.3 倍显存）。
+- `shadowSize` 对**方向光**是目标值（升也生效），对聚光只是上限。早先写成"一律取
+  `min(基准, 值)`"，而太阳基准就是 2048 —— 调 4096 完全不生效，面板给了选项却没反应。
+  另外仍向下取 2 的幂（写 3000 的人要的是"别超过 3000"，round 会抬到 4096）。
+  实测 2048 → 4096 只有影子边缘一个像素内的过渡变化（0.165% 像素可见），代价是 4 倍显存：
+  2048 已接近这个尺度的性价比拐点，4096 主要给大户型（阴影相机覆盖 > 25m）。
 - `shadowLights` 默认 **2**（不是架构初稿写的 1）：参考场景是 sun + spot 各一盏，
   默认 1 会直接把室内主光的影子摘掉 —— 那是改画面，不是降档。
 - 值一律 clamp 并**如实告警**（`QUALITY_CLAMPED` / `QUALITY_SNAPPED` / `QUALITY_BAD_VALUE` /

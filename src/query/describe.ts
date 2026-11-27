@@ -129,7 +129,8 @@ function qualityParams(q: QualityParams): ParamSchema[] {
       def: q.shadowSize, min: r('shadowSize')[0], max: r('shadowSize')[1], step: 512,
       options: ['512', '1024', '2048', '4096'],
       scope: 'render', affects: 'uniform', cost: 'medium',
-      note: '取 2 的幂，且只降不升：太阳基准 2048、聚光 1024',
+      note: '方向光用这个值（升降都生效），聚光只做上限（≤1024）；向下取 2 的幂。'
+        + '2048→4096 只在影子边缘有像素级差别，代价是 4 倍显存',
     },
     {
       key: 'quality.shadowLights', label: '投影灯预算', group: '画质', type: 'int',

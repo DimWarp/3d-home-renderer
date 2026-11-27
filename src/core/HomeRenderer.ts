@@ -495,8 +495,14 @@ export class HomeRenderer {
       if (on) budget--;
       l.castShadow = on;
       if (!on) return;
+      /* 方向光的影子铺满整个场景，尺寸就是调用者要的那个值（升降都生效）；
+         聚光照亮范围小，抬它没有意义，只做上限。 */
       const base = typeof l.userData.h3dShadowSize === 'number' ? l.userData.h3dShadowSize : 2048;
-      const size = Math.min(base, q.shadowSize);
+      const isSun = (l as DirectionalLight).isDirectionalLight === true;
+      const target = isSun ? q.shadowSize : Math.min(base, q.shadowSize);
+      /* 超过 GPU 上限时 three 会静默退化（或直接失败）：提前夹住 */
+      const caps = this.#renderer?.capabilities;
+      const size = caps?.maxTextureSize ? Math.min(target, caps.maxTextureSize) : target;
       if (l.shadow.mapSize.x !== size || l.shadow.mapSize.y !== size) {
         l.shadow.mapSize.set(size, size);
         /* 旧 map 必须显式释放并置空：three 只在 map 为 null 时按新尺寸重建 */
