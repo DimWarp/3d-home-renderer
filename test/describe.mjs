@@ -61,4 +61,12 @@ test('describe() 自报的能力与已有基底一致', () => {
   for (const name of ['oak', 'plaster', 'boucle', 'rug']) {
     assert.ok(d.bases.includes(name), `缺基底 ${name}`);
   }
+  /* baseParams：调用者据此生成材质编辑器，不能只有名字没有默认值和语义 */
+  const oak = d.baseParams.oak;
+  assert.ok(oak, 'baseParams 缺 oak');
+  assert.equal(oak.params.length, 4);
+  assert.equal(oak.labels.length, 4, '参数名要和参数一一对应');
+  assert.equal(oak.ranges.length, 4, '每个参数都要有建议范围');
+  assert.deepEqual(oak.colors.length, 3);
+  assert.ok(d.baseParams.walnut, '别名也要有 baseParams，否则下拉里出现空白项');
 });

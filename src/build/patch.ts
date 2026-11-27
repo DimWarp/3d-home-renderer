@@ -43,7 +43,7 @@ export interface MaterialParamsPatch {
 export type PatchOp =
   | { op: 'visible'; id: string; visible: boolean }
   /** 换槽位材质。数组下标对应材质槽；`null` = 库的默认中性材质 */
-  | { op: 'materials'; id: string; slots: readonly (IRMaterial | null)[] }
+  | { op: 'materials'; id: string; slots: readonly (IRMaterial | null | undefined)[] }
   | { op: 'materialParams'; id: string; slot: number; params: MaterialParamsPatch };
 
 type WarnFn = (w: Warning) => void;
@@ -191,7 +191,8 @@ export function applyPatch(built: BuiltScene | null, ops: readonly PatchOp[], wa
         let changed = false;
         for (let i = 0; i < Math.min(op.slots.length, next.length); i++) {
           const raw = op.slots[i];
-          const desc = raw == null
+          if (raw === undefined) continue;          // undefined = 这个槽不动
+          const desc = raw === null
             ? DEFAULT_MATERIAL('__default')
             : normalizeMaterial(raw, `${op.id}.slot${i}`, (code, p, message) => emit({ code, path: p, message }));
           if (raw != null && !desc) continue;      // 描述符坏了：保留原材质

@@ -236,6 +236,19 @@ mm 场景的 `fix[0] = 0.001` 且平移分量保持 1（验收 #21 的前置）�
 - 剩余：`patch` / `setOverrides` / `setSelection` / `setHover` 与实例化通道。
   `setSelection` 仍是"库自己画描边"的成品能力，和 `overlay` 不冲突
 
+### M3-2 patch 通道 ✅ 已完成
+
+- `patch([{op:'materials', id, slots}])`：按槽位换材质，`undefined` = 不动，
+  `null` = 默认中性材质。描述符走 `normalizeMaterial`，与 setScene 同一套校验。
+  按 (物件#槽位#描述符) 缓存，来回切不重复建；旧材质不立即释放（共享），
+  统一在 setScene/dispose 清。
+- `patch([{op:'materialParams', id, slot, params}])`：**只写 uniform**，不换材质、
+  不重编译 —— 材质滑杆能实时拖的前提。
+- `patch([{op:'visible', id, visible}])`。
+- `describe()` 补 `baseParams`：每个基底的默认尺寸/配色/参数/凹凸、参数中文名、
+  建议范围。调用者据此生成材质编辑器，不用自己抄一份表。
+- 测试 38/38。示例侧对应 `tools/material-check.mjs`。
+
 ## 仓库结构约定
 
 ```

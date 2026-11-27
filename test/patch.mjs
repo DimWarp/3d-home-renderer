@@ -54,6 +54,15 @@ test('换槽位材质：只换指定的槽，其余槽不动', () => {
   assert.equal(built.patchMats.size, 1);
 });
 
+test('slots 里的 undefined = 这个槽不动（只改一个槽不用把其他槽重发一遍）', () => {
+  const built = builtFor(2);
+  const mesh = built.objects.get('c1');
+  const before = mesh.material.slice();
+  applyPatch(built, [{ op: 'materials', id: 'c1', slots: [undefined, OAK] }], () => {});
+  assert.equal(mesh.material[0], before[0], '槽 0 不该被动');
+  assert.notEqual(mesh.material[1], before[1], '槽 1 没换');
+});
+
 test('同一描述符再次 patch 命中缓存，不会越建越多', () => {
   const built = builtFor(2);
   applyPatch(built, [{ op: 'materials', id: 'c1', slots: [OAK] }], () => {});
