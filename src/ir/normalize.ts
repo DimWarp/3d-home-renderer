@@ -65,6 +65,8 @@ export interface NormalizedMaterial {
   emissive: { color: string | number; map: string | null; intensity: number };
   alpha: 'opaque' | 'mask' | 'blend';
   alphaCutoff: number;
+  /** 0~1，glTF baseColorFactor[3]；只在 alpha='blend' 时生效 */
+  opacity: number;
   doubleSided: boolean;
   defaultOverlay: IRMaterial['defaultOverlay'];
 }
@@ -200,6 +202,7 @@ export const DEFAULT_MATERIAL = (id: string): NormalizedMaterial => ({
   emissive: { color: '#000000', map: null, intensity: 0 },
   alpha: 'opaque',
   alphaCutoff: 0.5,
+  opacity: 1,
   doubleSided: false,
   defaultOverlay: null,
 });
@@ -294,6 +297,7 @@ export function normalizeMaterial(
   }
   if (p.alpha === 'mask' || p.alpha === 'blend') m.alpha = p.alpha;
   m.alphaCutoff = Math.min(1, Math.max(0, num(p.alphaCutoff, 0.5)));
+  m.opacity = Math.min(1, Math.max(0, num(p.opacity, 1)));
   m.doubleSided = p.doubleSided === true;
   if (isObj(raw.defaultOverlay) && typeof raw.defaultOverlay.kind === 'string') {
     m.defaultOverlay = raw.defaultOverlay as unknown as NormalizedMaterial['defaultOverlay'];

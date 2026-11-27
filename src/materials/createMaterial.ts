@@ -51,6 +51,9 @@ export function createMaterial(
     const map = resolve(m.map);
     if (map) mat.map = map;
   }
+  /* glTF baseColorFactor 的 alpha（磨砂灯罩 0.25 这类）。只有透明混合用得上：
+     opaque 的 alpha 通道本来就不参与混合，写了也只是个没用的数。 */
+  if (mat.transparent) mat.opacity = m.opacity;
 
   const orm = resolve(m.orm?.map);
   if (orm) {

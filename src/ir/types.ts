@@ -116,6 +116,12 @@ export interface IRMaterial {
     emissive?: { color?: string | number; map?: string | null; intensity?: number } | null;
     alpha?: 'opaque' | 'mask' | 'blend';
     alphaCutoff?: number;
+    /**
+     * 不透明度 0~1（glTF `baseColorFactor[3]`，磨砂灯罩 0.25 这类）。
+     * **只在 `alpha:'blend'` 时生效** —— opaque/mask 的 alpha 通道本来就不参与混合。
+     * 没有它，"透明的物件"只剩一个 blend 开关没有强度，会渲染成不透明的固有色。
+     */
+    opacity?: number;
     doubleSided?: boolean;
   };
   /** 叠加层预设（新建物件时拷给物件，不参与渲染） */

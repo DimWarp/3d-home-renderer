@@ -141,6 +141,7 @@
         normal: { map: 'tex-19', scale: 0.8, flipY: false },
         emissive: { color: '#000', map: null, intensity: 0 },
         alpha: 'opaque',                      // opaque | mask | blend
+        opacity: 1,                           // baseColorFactor[3]；只有 blend 用得上（磨砂灯罩 0.25）
         doubleSided: false
       },
       defaultOverlay: { kind:'herringbone', block:0.9, joint:0.002 }  // 仅预设
