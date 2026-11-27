@@ -308,7 +308,12 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
   const buckets = new Map<string, Bucket>();
 
   for (const p of prepared) {
-    const shareable = p.item.visible && !p.matIds.some((id) => descFor(id).alpha === 'blend');
+    /* 玻璃也不进组：它是 transparent，必须按距离远→近单独排序；
+       而实例组只能整组一次画，组内排不了。 */
+    const shareable = p.item.visible && !p.matIds.some((id) => {
+      const d = descFor(id);
+      return d.alpha === 'blend' || d.base === 'glass';
+    });
     if (shareable) {
       /* 不能走属性的维度，数值写进键里 —— 否则"同款不同粗糙度"的两件会被并进一组 */
       const dim = (id: string | null, on: boolean, pick: (d: ReturnType<typeof descFor>) => string) =>
@@ -343,12 +348,16 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
     mesh.matrix.copy(p.world);
     mesh.matrixWorldNeedsUpdate = true;
     mesh.visible = p.item.visible;
-    mesh.castShadow = p.item.castShadow;
+    /* 三件事要分开记，否则互相覆盖：
+       - h3dCastShadow：IR 的意愿（item.castShadow），setQuality 换档时按它恢复；
+       - h3dMatNoShadow：材质的否决（玻璃）—— 薄玻璃投影会在地板上压出一块实心黑影；
+       - castShadow：两者相与的最终结果。 */
+    const vetoShadow = mats.some((mm) => mm.userData?.h3dNoShadow === true);
+    mesh.castShadow = p.item.castShadow && !vetoShadow;
     mesh.receiveShadow = p.item.receiveShadow;
     mesh.userData.dynamic = p.item.dynamic;
-    /* 画质预算用："原本想不想投影"与"有多高"。切档位时只改这一份标记，
-       不回读 IR —— endInteractive / setQuality / patch 都不会把意愿弄丢。 */
     mesh.userData.h3dCastShadow = p.item.castShadow;
+    mesh.userData.h3dMatNoShadow = vetoShadow;
     mesh.userData.h3dHeight = worldHeightOf(p.geometry, p.world);
     root.add(mesh);
     objects.set(p.id, mesh);

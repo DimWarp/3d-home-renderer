@@ -386,7 +386,14 @@ export function applyPatch(built: BuiltScene | null, ops: readonly PatchOp[], wa
             changed = true;
           }
         }
-        if (changed) mesh.material = next.length === 1 ? next[0]! : next;
+        if (changed) {
+          mesh.material = next.length === 1 ? next[0]! : next;
+          /* 材质可能否决投影（玻璃）。换掉之后要重记一次，并立刻把 castShadow 关掉；
+             想重新打开的人调一次 setQuality（它会按 h3dCastShadow 全量重算）。 */
+          const veto = next.some((m) => m.userData?.h3dNoShadow === true);
+          mesh.userData.h3dMatNoShadow = veto;
+          if (veto && mesh.castShadow) mesh.castShadow = false;
+        }
         break;
       }
 

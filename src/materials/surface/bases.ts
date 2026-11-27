@@ -199,6 +199,20 @@ const SHORTPILE = /* glsl */ `
   }
 `;
 
+const GLASS = /* glsl */ `
+  /* 玻璃：表面平整（h = 0，不扰动法线），也不铺图案 —— 它"像不像玻璃"
+     完全由菲涅耳决定，见 inject.ts 的 H3D_GLASS 段：
+       正面几乎全透、掠射角几乎全反射、边缘带一点青绿。
+     uP = [反射强度, 磨砂, 边缘青绿, 正面不透]
+     这里只把"磨砂"交给粗糙度（磨砂玻璃 = roughness 高，IBL 反射被糊开），
+     颜色用 uC0（玻璃本色），边缘色用 uC1。 */
+  void h3dSurf(vec2 st, out vec3 col, out float rough, out float h) {
+    col = uC0;
+    rough = clamp(uP.y, 0.02, 1.0);
+    h = 0.0;
+  }
+`;
+
 export const BASES: Record<string, BaseDef> = {
   generic: {
     size: [1, 1],
@@ -238,6 +252,20 @@ export const BASES: Record<string, BaseDef> = {
     ranges: [[0, 2, 0.01], [0, 2, 0.01], [0, 1, 0.01], [0, 1, 0.01]],
     glsl: PLASTER,
   },
+  /* 玻璃：**透明混合 + 菲涅耳**，不是 three 的 transmission。
+     transmission 会把整个场景再渲一遍到半分辨率纹理（一开就翻倍），而玻璃后面
+     本来就是场景本身，transparent 混合天然"看得见后面"。代价是玻璃后的东西不会
+     折射位移 —— 但家装窗玻璃是平的，看不出折射；磨砂反而要的就是"糊"。
+     size 对玻璃没意义，保留是基底系统的约定。 */
+  glass: {
+    size: [1, 1],
+    params: [1.0, 0.05, 0.35, 0.12],
+    colors: ['#eef7f4', '#8fb6ab', '#ffffff'],
+    bump: 0,
+    labels: ['反射强度', '磨砂', '边缘青绿', '正面不透'],
+    ranges: [[0, 2, 0.01], [0, 1, 0.01], [0, 1, 0.01], [0, 0.6, 0.01]],
+    glsl: GLASS,
+  },
   /* 一圈约 6mm：size 0.2m / 34 圈。沙发是大面积，圈太细远看会糊成平色。 */
   boucle: {
     size: [0.2, 0.2],
@@ -273,6 +301,9 @@ export const BASE_ALIASES: Record<string, string> = {
   fabric: 'boucle',
   rust: 'boucle',
   shortpile: 'rug',
+  /* 不用 'window' 当别名：import-safety 那条规矩是"源码里不许出现宿主环境标识"，
+     字符串也算。'pane'（窗格玻璃）语义一样，且不会误伤。 */
+  pane: 'glass',
 };
 
 export function resolveBase(name: string): BaseDef | null {

@@ -22,13 +22,19 @@ export function createMaterial(
   /** 会挂在 InstancedMesh 上：注入 `aSurf`，让粗糙度/金属度能逐实例给 */
   instanced = false,
 ): Material {
+  /* 玻璃是个例外：它**必须**是透明混合 + 双面 + 不写深度，否则就不是玻璃。
+     这是"基底决定材质类"的唯一一处 —— 其余基底只在 shader 里做文章。 */
+  const isGlass = m.base === 'glass';
   const mat = new MeshStandardMaterial({
     color: new Color(m.color),
     roughness: m.roughness,
     metalness: m.metalness,
-    side: m.doubleSided ? DoubleSide : FrontSide,
-    transparent: m.alpha === 'blend',
+    side: isGlass || m.doubleSided ? DoubleSide : FrontSide,
+    transparent: isGlass || m.alpha === 'blend',
     alphaTest: m.alpha === 'mask' ? m.alphaCutoff : 0,
+    /* 不写深度：两块玻璃交叠时不该互相切掉对方的像素。
+       深度**测试**照旧开着，所以不透明物体仍能正确挡住玻璃。 */
+    depthWrite: !isGlass,
     name: m.id,
     // 画面走 composer：材质输出线性，色调映射交给末尾的 OutputPass，
     // 否则会映射两次（实测整体亮度 +13%）
@@ -76,9 +82,19 @@ export function createMaterial(
     if (em) mat.emissiveMap = em;
   }
 
+  if (isGlass) {
+    /* 玻璃的反射主要来自 IBL：抬高一点才看得见"一层反光"（默认 1.0 太素） */
+    mat.envMapIntensity = 1.6;
+    /* 薄玻璃几乎不投影：否则窗玻璃会在地板上压出一块实心黑影（验收 #16）。
+       buildScene 会读这个标记，把 castShadow 压掉，并记进 h3dCastShadow，
+       免得 setQuality 换档时又把它打开。 */
+    mat.userData.h3dNoShadow = true;
+  }
+
   /* 逐实例参数的开关：走自己的 define，别用 three 的 USE_INSTANCING
      （那个只在顶点着色器前缀里定义，片元里拿不到） */
   if (instanced) mat.defines = { ...(mat.defines ?? {}), H3D_INSTANCED: '' };
+  if (isGlass) mat.defines = { ...(mat.defines ?? {}), H3D_GLASS: '' };
 
   /* 三层注入：
      - surface：UV 空间图案（只有声明了基底才有）
@@ -88,6 +104,7 @@ export function createMaterial(
   const wantsSurface = m.base !== 'generic' || sf !== null;
   const injected = applyExtensions(mat, {
     instanced,
+    glass: isGlass,
     uvMeters,
     surface: wantsSurface
       ? {
@@ -101,7 +118,9 @@ export function createMaterial(
         }
       : null,
     pattern: m.pattern,
-    detail: m.bump.amount > 0
+    /* 玻璃表面要么光、要么磨砂（磨砂走 roughness，IBL 反射被糊开），
+       不该有世界空间的凹凸颗粒 —— 那不是玻璃，是毛玻璃纱窗 */
+    detail: !isGlass && m.bump.amount > 0
       ? { scale: m.bump.scale, amount: m.bump.amount, aspect: m.bump.aspect }
       : null,
   });

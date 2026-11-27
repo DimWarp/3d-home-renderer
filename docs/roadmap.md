@@ -13,7 +13,7 @@
 | 里程碑 | 内容 | 验收 |
 |---|---|---|
 | **M1** ✅ | 骨架 + IR + `setScene` | 人审并排图无可见差异 |
-| **M2** 主体 ✅ | 材质系统：`base` / `map` / `overlays` / `pbr` + `describe()` | 缺：剩余基底、石材、玻璃、三平面 |
+| **M2** 主体 ✅ | 材质系统：`base` / `map` / `overlays` / `pbr` + `describe()` + **玻璃** | 缺：剩余基底、石材、三平面 |
 | **M3** ✅ | 实例化 + 非实例化通道 + `patch` / `setOverrides` / `setTransforms` | 拖动零重建、draw call 61（≤200） |
 | **M4** 主体 ✅ | 管线 + `setQuality` + 帧统计；**缺**灯调光通道与 emissive 覆盖 | p95 已达标（16.9ms） |
 | **M5** | 生命周期 + context lost + `warmup` + `setCachePolicy` | 切换 20 个户型不涨、context 恢复不黑 |
@@ -274,6 +274,38 @@ tint 分支）、`normalize.ts`（贴图字段校验 + 材质引用查表，未�
 - **`setSelection` / `setHover` 不做**（用户 2026-11-27 拍板，长期有效）：描边、悬停高亮
   全部由调用者经 `overlay` 自绘。库只提供挂载点与渲染，不判断"什么被选中"，也不提供
   描边形状/粗细/颜色的配置面 —— 一旦做了，就要跟着业务语义（单选/多选/框选）一起长
+
+### M2-6 程序化玻璃 ✅ 已完成
+
+`base: 'glass'`（别名 `pane`，不用 `window` —— 会撞 import-safety 里"源码不许出现宿主标识"那条）。
+
+**不是** three 的 `transmission`，两条路的区别写在架构 §8.6.1：
+
+| | transmission | 程序化（本库） |
+|---|---|---|
+| 实现 | three 把整个场景再渲一遍到半分辨率纹理，按 IOR 偏移采样 | `transparent` 混合 + 菲涅耳 alpha + IBL 反射 |
+| 代价 | 固定 +1 遍全场景，只要有一块玻璃就付 | 只有该物件自身的填充 |
+| 折射位移 | 有 | 无（平窗玻璃看不出；磨砂反而要"糊"） |
+| 彩色阴影 / 叠层 | 不支持 / 互相看不见 | 同样不支持（玻璃不投影） |
+
+四个参数走基底通道（`patch({op:'materialParams'})` 与换 colors 一样生效）：
+**反射强度 / 磨砂 / 边缘青绿 / 正面不透**。
+
+实现要点：
+
+- 材质：`transparent` + `depthWrite:false` + `DoubleSide` + `envMapIntensity 1.6`。
+  这是"基底决定材质类"的**唯一一处**，其余基底都只在 shader 里做文章。
+- shader：在 `normal_fragment_maps` 之后按 Schlick 算菲涅耳，且**带 F0 = 0.04**
+  （真实玻璃正面的反射率；少了这 4%，正视角下玻璃会彻底"消失"）；
+  背面 alpha 减半（双面不该把两个界面叠两次）；漫反射压到 0.55
+  （不压的话 IBL 环境漫反射会把它糊成一块白塑料）。
+- **不投影**：材质打 `userData.h3dNoShadow`，buildScene 与 patch 都会把 castShadow 关掉；
+  同时把"IR 意愿"（`h3dCastShadow`）与"材质否决"（`h3dMatNoShadow`）分开记，
+  换回木头能恢复投影。
+- **不进实例组**：transparent 必须按距离排序，组内排不了。
+
+已知限制（写进调用者文档）：屏幕空间 AO 不区分透明，玻璃下方会轻微压暗；
+两块同深度的玻璃之间没有稳定排序保证。
 
 ### M2-5 管线默认值调整 ✅ 已完成
 

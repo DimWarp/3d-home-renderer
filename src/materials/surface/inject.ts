@@ -52,7 +52,44 @@ export interface Extensions {
   uvMeters?: [number, number];
   /** 这个材质会挂在 InstancedMesh 上：注入 `aSurf`（逐实例粗糙度/金属度乘数） */
   instanced?: boolean;
+  /**
+   * 玻璃：在片元里按菲涅耳改写 alpha 与颜色。
+   *
+   * 参数全部复用基底通道（`uP` / `uC0` / `uC1`），不另开 uniform —— 这样
+   * `patch({op:'materialParams', params})` 与换 colors 对玻璃一样生效，
+   * 不需要为"玻璃"再长一条参数通道。
+   */
+  glass?: boolean;
 }
+
+/* 玻璃的菲涅耳段。注入点在 `#include <normal_fragment_maps>` 之后：那里 `normal`
+   （视图空间）与 `vViewPosition` 都已就绪，而 `diffuseColor.a` 要到
+   `opaque_fragment` 才被用掉。
+   用自有 define `H3D_GLASS`，理由同 `H3D_INSTANCED`：别赌 three 的宏在片元前缀里存在。 */
+const GLASS_FRAG_PARS = '\n#ifdef H3D_GLASS\n  /* 玻璃用基底通道：uP.x 反射强度 / uP.z 边缘青绿 / uP.w 正面不透，uC1 边缘色 */\n#endif';
+const GLASS_FRAG_USE = `
+#ifdef H3D_GLASS
+  {
+    /* 菲涅耳：正面（N·V≈1）几乎全透，掠射角（N·V≈0）几乎全反射。
+       五次方是 Schlick 近似，玻璃的反射曲线恰好贴着它。
+       但 Schlick 在 N·V=1 时给 0，而真实玻璃正面的反射率是 **4%**（n≈1.5 的 F0）——
+       缺了这 4%，玻璃在正视角下会彻底"消失"，只剩桌腿提醒你这里有块板。 */
+    float h3dNv = clamp(dot(normal, normalize(vViewPosition)), 0.0, 1.0);
+    float h3dF = 0.04 + 0.96 * pow(1.0 - h3dNv, 5.0);
+    h3dF = clamp(h3dF * uP.x, 0.0, 1.0);
+    /* uP.w = 正面基础不透明度（0 = 全透，0.05 是"有一点玻璃感"）；掠射角补到 1 */
+    diffuseColor.a = clamp(mix(uP.w, 1.0, h3dF), 0.0, 1.0);
+    /* 双面渲染时背面又叠一层，等于"两个界面各挡一次"，清玻璃会被叠成磨砂。
+       真实玻璃两个界面的反射并不相加，所以背面只保留一半。 */
+    if (!gl_FrontFacing) diffuseColor.a *= 0.5;
+    /* 边缘青绿：真实玻璃厚处的光程更长，会偏绿 */
+    diffuseColor.rgb = mix(diffuseColor.rgb, uC1, h3dF * clamp(uP.z, 0.0, 1.0));
+    /* 压掉漫反射：玻璃里几乎没有体积散射，光都透过去了。
+       不压的话 IBL 的环境漫反射会把它糊成一块"白塑料"——这正是清玻璃
+       和磨砂塑料的分界。剩下的亮度来自菲涅耳反射与背景透过。 */
+    diffuseColor.rgb *= 0.55;
+  }
+#endif`;
 
 /* 逐实例参数（M3-4）：`aSurf` = (粗糙度乘数, 金属度乘数, 预留)。
    只在实例化材质上生效，用**自己的** define `H3D_INSTANCED` 挡住，
@@ -95,6 +132,7 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
   const detail = ext.detail && ext.detail.amount > 0 && ext.detail.scale > 0 ? ext.detail : null;
   const pattern = ext.pattern ?? null;
   const instanced = ext.instanced === true;
+  const glass = ext.glass === true;
   if (!surface && !detail && !pattern) return false;
 
   const def = surface ? resolveBase(surface.base) : null;
@@ -163,7 +201,8 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
     let fs = shader.fragmentShader.replace(
       '#include <common>',
       `#include <common>\n  varying vec3 vH3dWPos;\n  uniform float uSeed;\n  uniform float uDetScale;\n  uniform float uDetAmount;\n  uniform vec4 uDetAspect;\n${head}`
-        + (instanced ? INST_FRAG_PARS : ''),
+        + (instanced ? INST_FRAG_PARS : '')
+        + (glass ? GLASS_FRAG_PARS : ''),
     );
 
     /* ① 基底 + 拼缝：颜色、粗糙度、高度一次算完，后两处复用。
@@ -285,12 +324,19 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
       fs = fs.replace('#include <metalnessmap_fragment>', '#include <metalnessmap_fragment>' + INST_FRAG_USE);
     }
 
+    /* 玻璃放在最后：它要读**已经被基底/细节扰动过**的 normal —— 磨砂玻璃的法线
+       起伏应当参与菲涅耳，而不是拿一个几何法线算一遍就完。 */
+    if (glass) {
+      fs = fs.replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>' + GLASS_FRAG_USE);
+    }
+
     shader.fragmentShader = fs;
   };
 
   /* 同一套注入代码共用同一个编译产物；参数走 uniform，改参数不触发重编译 */
   mat.customProgramCacheKey = () =>
-    `h3d:${surface ? surface.base : 'none'}:${detail ? 'd' : '-'}:${pattern ? 'p' : '-'}`;
+    `h3d:${surface ? surface.base : 'none'}:${detail ? 'd' : '-'}:${pattern ? 'p' : '-'}`
+    + `${glass ? ':g' : ''}${instanced ? ':i' : ''}`;
   mat.needsUpdate = true;
   return true;
 }

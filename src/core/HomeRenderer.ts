@@ -516,8 +516,9 @@ export class HomeRenderer {
       if (!isDrawableMesh(o)) return;
       const mesh = o;
       const wants = mesh.userData.h3dCastShadow === true;
+      const veto = mesh.userData.h3dMatNoShadow === true;
       const h = typeof mesh.userData.h3dHeight === 'number' ? mesh.userData.h3dHeight : 0;
-      const on = wants && h >= q.castShadowMinHeight;
+      const on = wants && !veto && h >= q.castShadowMinHeight;
       if (mesh.castShadow !== on) mesh.castShadow = on;
     });
 
@@ -541,6 +542,8 @@ export class HomeRenderer {
       if (!isDrawableMesh(o)) return;
       const mesh = o;
       if (mesh.userData.h3dCastShadow !== true) return;
+      /* 材质否决（玻璃）与距离无关：一旦否决就永不投 */
+      if (mesh.userData.h3dMatNoShadow === true) return;
       const h = typeof mesh.userData.h3dHeight === 'number' ? mesh.userData.h3dHeight : 0;
       const m = mesh.matrixWorld.elements;
       const dist = Math.hypot(m[12]! - cx, m[13]! - cy, m[14]! - cz);
