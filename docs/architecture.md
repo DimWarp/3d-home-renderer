@@ -623,6 +623,31 @@ setLights({ slots: [
 
 ---
 
+### 8.7 帧耗时分段（M4-4）
+
+`stats.frame` 只有"库这一帧总共多少毫秒"，查不出钱花在哪。`stats.segments` 把它拆开：
+
+| 段 | 是什么 |
+|---|---|
+| `shadow` | 阴影 pass 提交（CPU 单独包 `shadowMap.render`；GPU 时间计在 `scene`，查询不许嵌套） |
+| `scene` / `ao` / `fog` / `composite` / `bloom` / `grade` / `output` | 各 pass |
+| `resize` | 真的换画布尺寸那帧才有值 |
+
+每段 `{ last, p50, p95, max, samples }`，同一个 120 帧滚动窗口；`passes` 的键集随当时
+pass 链走（关 bloom 就没有 bloom 段）。GPU 列需要 `EXT_disjoint_timer_query_webgl2`
+（结果晚 1~2 帧；不支持时恒为 null），**整帧 GPU 不做查询** —— TIME_ELAPSED 不许嵌套，
+改为把各段的按帧结果记进台账，一帧全部到账后求和（缺段的帧作废）。
+
+**三条读数纪律**（最容易读错的地方）：
+
+1. **分段之和 ≠ raf 间隔**。分段之和是库内提交（~3ms）；raf 16.7ms 里剩下的是 GPU
+   执行、等 vsync、调用者自己的代码 —— 不是"哪里藏着没统计的时间"。
+2. **p50 不能相加**。shadow 节流帧根本不进窗口（各段窗口是不同的帧子集），
+   "各段之和 ≈ 总提交"只在 `last`（同一帧的原始值）上成立；验收断言也只写在 last 上。
+3. **quad pass 也会进 `shadowMap.render`**。每帧 `renderer.render` 被调用 ~19 次
+   （主场景 + 各全屏 pass），全屏 quad 的场景没有投影灯，three 立即早退 ——
+   库按 `lights.length` 过滤，否则 18 个 0 会把真实值淹成 p50=0。
+
 ## 9. 资源生命周期
 
 ### 9.1 所有权契约

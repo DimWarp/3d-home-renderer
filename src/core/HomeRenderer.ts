@@ -13,6 +13,7 @@ import { applyLights, type LightsPatch } from '../build/lights.js';
 import { applyOverrides, applyPatch, type OverrideParams, type PatchOp } from '../build/patch.js';
 import { createEnvTexture } from '../env/preset.js';
 import { createPipeline, DEFAULT_PIPELINE, type Pipeline, type PipelineParams } from '../pipeline/createPipeline.js';
+import { RollWindow, type TimingSnapshot } from '../pipeline/timing.js';
 import {
   DEFAULT_QUALITY, splitQuality, type QualityInput, type QualityParams,
 } from './quality.js';
@@ -75,6 +76,10 @@ export class HomeRenderer {
   #frameMs = new Float32Array(120);
   #frameAt = 0;
   #frameCount = 0;
+  /* 分段统计里"不是 pass"的两段（M4-4）。shadow 在包住的 shadowMap.render 里记；
+     resize 只在真的换尺寸那帧才有值，平时是空窗口 */
+  readonly #shadowWin = new RollWindow();
+  readonly #resizeWin = new RollWindow();
 
   #normalized: NormalizedIR | null = null;
   #boxMin = new Vector3();
@@ -128,6 +133,7 @@ export class HomeRenderer {
     textures: number; instances: number; groups: number;
     drawCalls: number; rebuilds: number;
     frame: { last: number; p50: number; p95: number; max: number; samples: number };
+    segments: TimingSnapshot | null;
   } {
     return {
       items: this.#built?.counts.items ?? 0,
@@ -141,6 +147,27 @@ export class HomeRenderer {
       drawCalls: this.#pipeline?.frame.calls ?? 0,
       rebuilds: this.#rebuilds,
       frame: this.#frameStats(),
+      segments: this.#segments(),
+    };
+  }
+
+  /**
+   * 帧耗时分段（M4-4）。键集随当时的 pass 链走，另有 shadow / resize 两个非 pass 段。
+   * **分段之和是"库内提交"，不是 raf 间隔** —— 差的是 GPU 执行、等 vsync 和调用者
+ * 自己的代码。GPU 列需要 EXT_disjoint_timer_query_webgl2（结果晚 1~2 帧）。
+   */
+  #segments(): TimingSnapshot | null {
+    const t = this.#pipeline?.timing;
+    if (!t) return null;
+    return {
+      gpu: t.gpu,
+      frame: t.frame,
+      passes: {
+        shadow: { cpu: this.#shadowWin.snapshot(), gpu: null },
+        resize: { cpu: this.#resizeWin.snapshot(), gpu: null },
+        ...t.passes,
+      },
+      last: { segments: t.last.segments, submit: t.last.submit },
     };
   }
 
@@ -403,7 +430,11 @@ export class HomeRenderer {
     const dpr = renderer.getPixelRatio();
     const resized = w > 0 && h > 0
       && (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr));
-    if (resized) renderer.setSize(w, h, false);
+    if (resized) {
+      const r0 = performance.now();
+      renderer.setSize(w, h, false);
+      this.#resizeWin.push(performance.now() - r0);
+    }
 
     // 场景或相机换了要重建管线（RenderPass 持有它们的引用）
     const key = `${(scene as unknown as { uuid: string }).uuid}|${(camera as unknown as { uuid: string }).uuid}`;
@@ -625,6 +656,29 @@ export class HomeRenderer {
     };
     r.setClearColor(new Color('#000000'), 1);
     this.#renderer = r;
+
+    /* 阴影 CPU 段（M4-4）：包住 shadowMap.render，直写 #shadowWin（stats.segments 合并它）。
+       节流跳过的帧（autoUpdate=false 且 needsUpdate=false）不记 —— three 的早退
+       发生在包装器里面，从外面先判一次。GPU 侧拆不出来（TIME_ELAPSED 查询不许嵌套），
+       阴影的 GPU 时间在 scene 段里。 */
+    const shadowMap = r.shadowMap as unknown as {
+      render: (lights: { length?: number }, scene: unknown, camera: unknown) => void;
+      __h3dShadowTimed?: boolean;
+    };
+    if (!shadowMap.__h3dShadowTimed) {
+      shadowMap.__h3dShadowTimed = true;
+      const origRender = shadowMap.render.bind(shadowMap);
+      shadowMap.render = (lights, scene, camera) => {
+        /* 每帧 renderer.render 会被调用 ~19 次（主场景 + 各全屏 quad pass），每次都进这里；
+           quad 场景没有投影灯，three 早退 —— lights 空的调用不计样本，
+           否则一帧里 18 个 0 会把唯一的真实值（主场景那次）淹成 p50=0。 */
+        if (!lights?.length) return origRender(lights, scene, camera);
+        const skipped = !r.shadowMap.autoUpdate && !r.shadowMap.needsUpdate;
+        const t0 = performance.now();
+        origRender(lights, scene, camera);
+        if (!skipped) this.#shadowWin.push(performance.now() - t0);
+      };
+    }
     return r;
   }
 

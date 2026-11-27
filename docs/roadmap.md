@@ -3,7 +3,7 @@
 ## 当前状态（2026-11-27）
 
 - 架构方案 **v1.2 已闭合**（见 [`architecture.md`](architecture.md)）
-- 代码：**M1 / M2 / M3 完成，M4 完成**（库 88 条测试全绿；示例 drag / material / perf 三脚本全绿）
+- 代码：**M1 / M2 / M3 完成，M4 完成**（库 99 条测试全绿；示例 drag / material / perf 三脚本全绿）
 - 下一步：**M5 生命周期（warmup / context lost / 不泄漏）→ M2 材质补遗 → M6 验收套件**
 - 34 条验收里已有脚本覆盖的：#1 #2 #3 #4 #5 #8 #9 #10 #12 #15 #20 #24 #25 #27 #28(部分)；
   待做的集中在 D 组（资源与稳定性）、G 组（光照）、E 组（数据健壮性）
@@ -475,6 +475,16 @@ setQuality({
 两档都贴住 60Hz 的 vsync 周期（max 17.9 / 19.4ms，**没有一帧掉到 33ms**），
 即"浏览态 p95 ≤ 16.7ms"这条达标。低档在这台机器上没换来帧率（本来就满帧），
 换来的是 draw call 与显存 —— 这正是"档位不是给这台机器用的"。
+
+### M4-4 帧耗时分段 + FPS ✅ 已完成
+
+`stats.segments`：库内提交按 pass 分段（shadow/scene/ao/fog/composite/bloom/grade/output/resize），
+每段 last/p50/p95/max/samples；GPU 列走 `EXT_disjoint_timer_query_webgl2`（能力探测），
+整帧 GPU 由"按帧台账"求和（查询不许嵌套）。示例页 HUD 加 fps（即时/均值/p95/掉帧），
+左面板加「性能分段」占比条；`perf:check` 加**同帧守恒**断言（last 上各段之和 ≈ 外框）。
+
+三个实测教训（都进了 architecture.md §8.7）：分段之和 ≠ raf 间隔；p50 不能相加（帧子集不同）；
+quad pass 会进 shadowMap.render，必须按 `lights.length` 过滤，否则 18 个 0 淹掉真实值。
 
 ## 仓库结构约定
 

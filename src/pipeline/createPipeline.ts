@@ -20,6 +20,7 @@ import { AOShader } from './aoShader.js';
 import { FogShader } from './fogShader.js';
 import { CompositeShader } from './compositeShader.js';
 import { DepthAwarePass, ScaledPass } from './passes.js';
+import { FrameTiming, type TimingSnapshot } from './timing.js';
 import type { NormalizedFog } from '../ir/normalize.js';
 
 export interface PipelineParams {
@@ -134,6 +135,12 @@ export interface Pipeline {
   setSun(sun: PipelineContext['sun']): void;
   /** 最近一帧的统计（composer 逐 pass 会重置 info，所以在末尾取一次） */
   readonly frame: { calls: number; triangles: number };
+  /**
+   * 帧耗时分段统计（M4-4）。`passes` 的键集随当时的 pass 链走
+   * （关 bloom 就没有 bloom 段）；shadow / resize 由 HomeRenderer 在外面量好合并。
+   * GPU 列需要 `EXT_disjoint_timer_query_webgl2`，不支持时恒为 null。
+   */
+  readonly timing: TimingSnapshot;
   dispose(): void;
 }
 
@@ -170,14 +177,35 @@ export function createPipeline(
   attachDepth(composer.renderTarget1, size.x, size.y);
   attachDepth(composer.renderTarget2, size.x, size.y);
 
-  composer.addPass(new RenderPass(scene, camera));
+  const scenePass = new RenderPass(scene, camera);
+  composer.addPass(scenePass);
+
+  /* ── 分段计时（M4-4）：包住每个 pass 的 render，顺手排 GPU 查询 ──
+     键集随拓扑走：关掉的 pass 不在 segmentNames 里，snapshot 就没有这个键。
+     主渲染的 GPU 时间里含阴影 pass（阴影发生在 renderer.render 内部，
+     TIME_ELAPSED 查询不许嵌套，拆不出来）；CPU 侧阴影由 HomeRenderer 单独包。 */
+  const timing = new FrameTiming(renderer.getContext());
+  const timed = (name: string, pass: { render: (...args: never[]) => void }): void => {
+    const orig = pass.render.bind(pass);
+    pass.render = (...args: never[]) => {
+      timing.cpuBegin(name);
+      orig(...args);
+      timing.cpuEnd(name);
+    };
+  };
+  timed('scene', scenePass);
+  const segmentNames: string[] = ['scene'];
 
   /* ── AO（半分辨率） ───────────────────────────── */
   const aoOn = params.aoStrength > 0;
   const ao = new ScaledPass(AOShader, params.aoScale, camera);
   ao.uniforms.uRadius!.value = params.aoRadius;
   ao.uniforms.uStrength!.value = params.aoStrength;
-  if (aoOn) composer.addPass(ao);
+  if (aoOn) {
+    timed('ao', ao);
+    segmentNames.push('ao');
+    composer.addPass(ao);
+  }
 
   /* ── 雾 / 光轴（¼ 分辨率） ────────────────────── */
   const fogParams = ctx.fog;
@@ -201,7 +229,11 @@ export function createPipeline(
   } else {
     fu.uHasWin.value = 0;
   }
-  if (fogOn) composer.addPass(fog);
+  if (fogOn) {
+    timed('fog', fog);
+    segmentNames.push('fog');
+    composer.addPass(fog);
+  }
 
   /* ── 合成（AO × 雾 × 景深） ────────────────────── */
   const composite = new DepthAwarePass(CompositeShader);
@@ -230,6 +262,8 @@ export function createPipeline(
     }
   };
   paintSun(ctx.sun);
+  timed('composite', composite);
+  segmentNames.push('composite');
   composer.addPass(composite);
 
   /* ── 辉光（半分辨率起算） ─────────────────────── */
@@ -240,14 +274,20 @@ export function createPipeline(
     bloom.setSize = function setSize(w: number, h: number) {
       bloomSetSize.call(this, Math.max(1, Math.round(w * params.bloomScale)), Math.max(1, Math.round(h * params.bloomScale)));
     };
+    timed('bloom', bloom);
+    segmentNames.push('bloom');
     composer.addPass(bloom);
   }
 
   const grade = new ShaderPass(GradeShader);
   grade.uniforms.uOn!.value = params.gradeOn ? 1 : 0;
+  timed('grade', grade);
+  segmentNames.push('grade');
   composer.addPass(grade);
 
   const output = new OutputPass();
+  timed('output', output);
+  segmentNames.push('output');
   composer.addPass(output);
 
   /* 传 **CSS 尺寸**：composer.setSize 内部会乘 pixelRatio。早先这里传的是像素尺寸，
@@ -278,6 +318,9 @@ export function createPipeline(
 
   return {
     frame,
+    get timing(): TimingSnapshot {
+      return timing.snapshot(segmentNames);
+    },
     render(dt: number): void {
       // 每帧更新相机相关量：AO 反投影、景深对焦、雾的时间与反投影矩阵
       const cam = camera as PerspectiveCamera;
@@ -306,8 +349,14 @@ export function createPipeline(
       cu.uAOTexel.value.set(1 / Math.max(1, ao.rt.width), 1 / Math.max(1, ao.rt.height));
       cu.uFogTexel.value.set(1 / Math.max(1, fog.rt.width), 1 / Math.max(1, fog.rt.height));
 
+      timing.poll();           // 收上一帧排下的 GPU 查询结果（结果晚 1~2 帧）
+
       renderer.info.reset();   // 一帧一次，否则统计会跨帧累加
+      timing.submitBegin();
+      timing.gpuFrameBegin();
       composer.render(dt);
+      timing.gpuFrameEnd();
+      timing.submitEnd();
       frame.calls = renderer.info.render.calls;
       frame.triangles = renderer.info.render.triangles;
     },
