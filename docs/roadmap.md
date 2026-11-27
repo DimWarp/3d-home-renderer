@@ -239,12 +239,24 @@ mm 场景的 `fix[0] = 0.001` 且平移分量保持 1（验收 #21 的前置）�
   （GLTFLoader 已经设对）；`wrap` / `aniso` 同理；**`flipY` 一律不碰**。
 - `normal.flipY` 落到 `normalScale.y *= -1`（three 没有贴图级 flipY 开关）。
 
-**仍需拍板的两条**：
+**另外两条（同日拍板）**：
 
-1. `pbr.tint: 'replace'` 的语义 —— ① 完全压平（纯色，丢掉贴图全部明暗）／② 保留明暗（`color × luminance(map)`）。
-   现状：`tint` 已被标准化但没实现，只有隐式 multiply。
-2. 贴图所有权 —— 建议照 §9.1 严格执行（调用者移交，库在 `setScene`/`dispose` 释放，
-   含 KTX2 的 `image.close()`）。代价：**同一张 `Texture` 对象不能跨场景复用**，否则黑图。
+1. `pbr.tint: 'replace'` 走 **A：完全压平** —— 纯色盖掉贴图，丢掉全部明暗（"把这张椅子刷成纯白"）。
+   与 `multiply`（默认，保留贴图明暗、只调色）是同一段 shader 的两个分支。
+2. **贴图不复用，严格跟随物件**：调用者把 `Texture` 交给 `setScene` 即移交所有权；
+   从文件加载的材质只跟着它那件物件走，**引用全部释放后贴图立刻释放**（含 KTX2 的 `image.close()`）。
+   库不维护跨场景的贴图池，也不得缓存同一张 `Texture` 给第二个场景用。
+   代价：**同一个 `Texture` 对象不能跨 `setScene` 复用**，否则黑图 —— 调用者要换场景就重新加载。
+   `stats.textures` 要能反映"当前持有几张"，M5 的"切 20 个户型不涨"靠这条守住。
+
+`orm`（可选槽，见"待定"）：素材普遍是 glTF 打包的 **metallicRoughness + occlusion 同图**
+（R=AO / G=粗糙 / B=金属），三通道落在 three 的 `aoMap.r` / `roughnessMap.g` / `metalnessMap.b` 上，
+一张图能同时喂三个槽。
+
+**待定（需调用者口径）**：IR 目前只有 `map` / `normal` / `ao` / `emissive.map`，
+**没有 metallicRoughness**。示例素材（如沙发）是完整 PBR 套，缺这一槽就只剩一个标量粗糙度。
+两个选法：① 加 `pbr.orm: { map, aoStrength }`，一张图喂三个槽（省带宽，与 glTF 一致）；
+② 拆成 `roughnessMap` / `metalnessMap` 两个独立槽（更通用，但和 ao 重复绑定）。
 
 **已预见的坑**：
 
