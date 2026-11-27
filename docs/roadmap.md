@@ -486,8 +486,8 @@ setQuality({
 三个实测教训（都进了 architecture.md §8.7）：分段之和 ≠ raf 间隔；p50 不能相加（帧子集不同）；
 quad pass 会进 shadowMap.render，必须按 `lights.length` 过滤，否则 18 个 0 淹掉真实值。
 
-**开关**：`setStats({ enabled, gpu })` —— enabled 关 CPU 全套（窗口清空、segments 回 null），
-gpu 只停 GPU 查询（驱动开销归零）；期望值活过管线重建。
+**开关**：`setStats({ enabled, gpu })` —— **统计默认关闭**（enabled 开 CPU 全套；
+gpu=false 只停 GPU 查询）；期望值活过管线重建。
 
 ## 仓库结构约定
 

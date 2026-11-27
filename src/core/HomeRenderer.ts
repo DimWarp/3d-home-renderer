@@ -80,10 +80,11 @@ export class HomeRenderer {
      resize 只在真的换尺寸那帧才有值，平时是空窗口 */
   readonly #shadowWin = new RollWindow();
   readonly #resizeWin = new RollWindow();
-  /* 统计开关（M4-5）。默认全开；关掉时窗口清空、stats 里读到的都是空值。
+  /* 统计开关（M4-5）。**默认全关**：测量本身是调用者的选择，库不替他花这几十
+     微秒（GPU 查询还有驱动开销）。关掉时窗口清空、stats 里读到的都是空值。
      期望值存这里，管线（重）建好后立刻同步给它 —— 开关要活过管线重建 */
-  #statsOn = true;
-  #statsGpu = true;
+  #statsOn = false;
+  #statsGpu = false;
 
   #normalized: NormalizedIR | null = null;
   #boxMin = new Vector3();
@@ -129,6 +130,7 @@ export class HomeRenderer {
    * 只读统计，供调用者决定要不要降档。
    *
    * `frame` 是**库自己这帧花了多少毫秒**（`render()` 的壁钟，窗口 120 帧）。
+   * **默认统计关闭** —— 读到的 frame 全零、segments 为 null，先 `setStats({enabled:true})`。
    * 它不含"等垂直同步"和 GPU 真正画完的时间 —— 那是调用者 raf 间隔的事，
    * 库没有 raf，也不该假装有。要看端到端帧率就量自己 raf 的间隔。
    */
@@ -418,12 +420,12 @@ export class HomeRenderer {
   }
 
   /**
-   * 性能统计开关（M4-5）。统计本身每帧只花几十微秒，但 GPU 查询有驱动侧
-   * 开销，低配设备或极限压测时调用者可以关：
+   * 性能统计开关（M4-5）。**统计默认关闭**——测量是调用者的选择，库不替他花
+   * CPU/GPU（GPU 查询有驱动侧开销）。要分段数据先 `setStats({ enabled: true })`：
    *
-   * - `enabled:false` —— CPU 全套停（`stats.frame` 归零、`stats.segments` 回 null，
-   *   所有窗口清空；重新打开后从零开始积累，不带旧样本）
-   * - `gpu:false` —— 只停 GPU 计时查询（驱动开销归零），CPU 分段照常出数
+   * - `enabled:true/false` —— CPU 全套开/停（停：`stats.frame` 归零、
+   *   `stats.segments` 回 null，所有窗口清空；重开后从零开始积累）
+   * - `gpu:true/false` —— GPU 计时查询开/停（停：驱动开销归零，CPU 分段照常）
    *
    * 开关是期望值：管线重建（换场景/换相机）后仍生效。
    */

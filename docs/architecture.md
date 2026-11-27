@@ -638,10 +638,11 @@ pass 链走（关 bloom 就没有 bloom 段）。GPU 列需要 `EXT_disjoint_tim
 （结果晚 1~2 帧；不支持时恒为 null），**整帧 GPU 不做查询** —— TIME_ELAPSED 不许嵌套，
 改为把各段的按帧结果记进台账，一帧全部到账后求和（缺段的帧作废）。
 
-**开关（M4-5）**：`setStats({ enabled, gpu })`。`enabled:false` 停 CPU 全套
-（`stats.frame` 归零、`stats.segments` 回 null，全部窗口清空，重开后从零积累）；
-`gpu:false` 只停 GPU 计时查询（驱动开销归零），CPU 分段照常出数。统计每帧 CPU
-成本 ~20µs，但 GPU 查询走驱动，低配设备可关。开关是期望值：管线重建后仍生效。
+**开关与默认值（M4-5）**：统计**默认关闭**（测量是调用者的选择，库不替他花
+CPU/GPU——GPU 查询还有驱动开销），`stats.frame` 读到全零、`stats.segments` 为 null。
+`setStats({ enabled, gpu })` 打开：`enabled:true` 开 CPU 全套（窗口从零积累）；
+`gpu:false` 只停 GPU 计时查询（驱动开销归零），CPU 分段照常出数。CPU 侧每帧
+成本 ~20µs。开关是期望值：管线重建后仍生效。
 
 **三条读数纪律**（最容易读错的地方）：
 
