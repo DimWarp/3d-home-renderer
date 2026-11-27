@@ -19,6 +19,12 @@ export interface BuiltScene {
   objects: Map<string, Mesh>;
   /** 每个资产的单位/轴向修正，setTransforms 要把 item.matrix × fix 写回 mesh */
   fixes: Map<string, Matrix4>;
+  /** patch 用：每个物件的 uvMeters（换材质时要按同样的物理尺度铺） */
+  uvByItem: Map<string, [number, number]>;
+  /** patch 建出来的材质：按 (物件#槽位#描述符) 缓存，dispose 时统一释放 */
+  patchMats: Map<string, Material>;
+  /** 当前材质总数（含 patch 新建的） */
+  materialCount(): number;
   dispose(): void;
   counts: { meshes: number; materials: number; lights: number; triangles: number };
 }
@@ -89,6 +95,8 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
   const fix = new Matrix4();
   const objects = new Map<string, Mesh>();
   const fixes = new Map<string, Matrix4>();
+  const uvByItem = new Map<string, [number, number]>();
+  const patchMats = new Map<string, Material>();
   let meshes = 0;
   let triangles = 0;
 
@@ -104,6 +112,7 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
     const mesh = new Mesh(asset.geometry, mats.length === 1 ? mats[0]! : mats);
     mesh.name = item.id;
     objects.set(item.id, mesh);
+    uvByItem.set(item.id, uvMeters);
 
     // 世界矩阵 = item.matrix × 单位/轴向修正
     fix.fromArray(asset.fix as number[]);
@@ -193,12 +202,18 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
     sun: sunInfo,
     objects,
     fixes,
+    uvByItem,
+    patchMats,
+    materialCount: () => matCache.size + patchMats.size,
     counts: { meshes, materials: matCache.size, lights: lights.children.length, triangles },
     dispose() {
       for (const m of matCache.values()) m.dispose();
       matCache.clear();
+      for (const m of patchMats.values()) m.dispose();
+      patchMats.clear();
       objects.clear();
       fixes.clear();
+      uvByItem.clear();
       root.clear();
     },
   };

@@ -10,6 +10,7 @@ export type {
   PipelineParams,
 } from './pipeline/createPipeline.js';
 export type { TransformPatch } from './build/buildScene.js';
+export type { PatchOp, MaterialParamsPatch } from './build/patch.js';
 export type {
   DescribeResult, ParamSchema, ParamScope, ParamAffects, ParamType,
 } from './query/describe.js';

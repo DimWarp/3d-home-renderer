@@ -8,7 +8,7 @@
 import {
   DEFAULT_PIPELINE, type PipelineParams,
 } from '../pipeline/createPipeline.js';
-import { BASES, BASE_ALIASES, resolveBase } from '../materials/surface/bases.js';
+import { BASES, BASE_ALIASES, resolveBase, type BaseDef } from '../materials/surface/bases.js';
 
 export type ParamScope = 'material' | 'instance' | 'overlay' | 'render' | 'scene';
 export type ParamAffects = 'uniform' | 'regroup' | 'geometry' | 'recompile';
@@ -41,6 +41,17 @@ export interface DescribeResult {
   params: ParamSchema[];
   /** 可写进 IR.material.base 的名字（含别名） */
   bases: string[];
+  /** 每个基底的默认值与参数语义：调用者据此生成材质编辑器，不用自己抄一份 */
+  baseParams: Record<string, BaseParams>;
+}
+
+export interface BaseParams {
+  size: [number, number];
+  colors: string[];
+  params: number[];
+  bump: number;
+  labels: string[];
+  ranges: [number, number, number][];
 }
 
 /** 当前实现的能力。0 不表示"以后不做"，只表示现在没有，调用者别生成控件 */
@@ -53,7 +64,8 @@ const CAPABILITIES: Record<string, 0 | 1> = {
   shadows: 1,
   /* M3-1：只写矩阵的高频通道已经可用；结构 patch / 逐实例覆写还没做 */
   transforms: 1,
-  patch: 0,
+  /* M3-2：换槽位材质 / 改材质参数（只写 uniform）/ 显隐 */
+  patch: 1,
   overrides: 0,
   /* 选中态仍然没有：库不替调用者判断"什么被选中"。
      但已经有 overlay 挂载点，调用者可以自己把线框挂进渲染场景 */
@@ -74,7 +86,7 @@ function materialParams(bases: string[]): ParamSchema[] {
     {
       key: 'material.base', label: '材质基底', group: '材质', type: 'enum',
       def: 'generic', options: bases, scope: 'material', affects: 'recompile', cost: 'medium',
-      note: '改 IR 后重新 setScene；不是即时滑杆',
+      note: "用 patch({op:'materials'}) 换槽位材质；换基底会新建材质实例（着色器有缓存）",
     },
     {
       key: 'material.surface.size', label: '一块料多大', group: '材质', type: 'vec2',
@@ -89,8 +101,8 @@ function materialParams(bases: string[]): ParamSchema[] {
     {
       key: 'material.pattern.seam', label: '拼缝宽度', group: '叠加层', type: 'float',
       def: 0, min: 0, max: 0.02, step: 0.0005, unit: 'm', scope: 'overlay',
-      affects: 'recompile', cost: 'medium',
-      note: '只列 schema；运行时 patch 属于 M3',
+      affects: 'uniform', cost: 'cheap',
+      note: "patch({op:'materialParams', params:{seam}})：只写 uPatP.z，即时生效",
     },
   ];
 }
@@ -172,5 +184,20 @@ export function describeRenderer(current: PipelineParams = DEFAULT_PIPELINE): De
     ...materialParams(bases),
   ];
 
-  return { version: 1, capabilities: { ...CAPABILITIES }, params, bases };
+  const baseParams: Record<string, BaseParams> = {};
+  const fromDef = (def: BaseDef): BaseParams => ({
+    size: [...def.size] as [number, number],
+    colors: [...def.colors],
+    params: [...def.params],
+    bump: def.bump,
+    labels: [...def.labels],
+    ranges: def.ranges.map((r) => [...r] as [number, number, number]),
+  });
+  for (const [name, def] of Object.entries(BASES)) baseParams[name] = fromDef(def);
+  for (const alias of Object.keys(BASE_ALIASES)) {
+    const def = resolveBase(alias);
+    if (def) baseParams[alias] = fromDef(def);
+  }
+
+  return { version: 1, capabilities: { ...CAPABILITIES }, params, bases, baseParams };
 }

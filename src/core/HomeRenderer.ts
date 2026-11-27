@@ -9,6 +9,7 @@ import type { IR } from '../ir/types.js';
 import {
   applyTransforms, buildScene, fitShadowToScene, type BuiltScene, type TransformPatch,
 } from '../build/buildScene.js';
+import { applyPatch, type PatchOp } from '../build/patch.js';
 import { createEnvTexture } from '../env/preset.js';
 import { createPipeline, DEFAULT_PIPELINE, type Pipeline, type PipelineParams } from '../pipeline/createPipeline.js';
 import { describeRenderer, type DescribeResult } from '../query/describe.js';
@@ -97,7 +98,7 @@ export class HomeRenderer {
   } {
     return {
       meshes: this.#built?.counts.meshes ?? 0,
-      materials: this.#built?.counts.materials ?? 0,
+      materials: this.#built?.materialCount() ?? 0,
       lights: this.#built?.counts.lights ?? 0,
       triangles: this.#built?.counts.triangles ?? 0,
       drawCalls: this.#pipeline?.frame.calls ?? 0,
@@ -201,6 +202,26 @@ export class HomeRenderer {
     this.#assertAlive();
     const warnings = applyTransforms(this.#built, patches);
     if (warnings.length) this.#warnings.push(...warnings);
+    return warnings;
+  }
+
+  /**
+   * 低频结构变更：换槽位材质、改材质参数、显隐。**不重建场景**。
+   *
+   * 和另外两条通道的分工：
+   *   `setScene`      换一整个场景（几何、灯光、管线全部重来）
+   *   `patch`         改材质 / 显隐（结构性，但只动受影响的 Mesh）
+   *   `setTransforms` 只写矩阵（高频，拖动时每帧调）
+   *
+   * 材质参数只写 uniform，不重建材质、不重编译着色器 —— 滑杆可以实时拖。
+   * 换槽位材质会新建材质实例，按 (物件, 槽位, 描述符) 缓存，来回切不重复建；
+   * 被换下来的旧材质不立即释放（可能还被别的物件共享），统一在 setScene/dispose 时清。
+   *
+   * 未知 id / 不认识的 op / 基底没有的参数只写 warning，不抛异常。
+   */
+  patch(ops: readonly PatchOp[]): readonly Warning[] {
+    this.#assertAlive();
+    const warnings = applyPatch(this.#built, ops, (w) => this.#warnings.push(w));
     return warnings;
   }
 

@@ -96,6 +96,19 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
 
   mat.defines = { ...(mat.defines ?? {}), H3D_SURFACE: '' };
 
+  /* 运行时调参句柄：patch 的 materialParams 靠它只写 uniform，
+     不重建材质、不重编译着色器。基底参数含义随基底不同（uP 四个分量），
+     所以把基底名和默认量一起带出去，调用者才知道自己在调什么。 */
+  mat.userData.h3d = {
+    uniforms,
+    base: surface?.base ?? null,
+    baseBump: def?.bump ?? 0.01,
+    uvMeters: uvMet,
+    size,
+    colors,
+    params,
+  };
+
   mat.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, uniforms);
 

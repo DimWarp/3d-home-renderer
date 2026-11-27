@@ -52,5 +52,4 @@ export function createMaterial(m: NormalizedMaterial, uvMeters: [number, number]
       : null,
   });
   return mat;
-  return mat;
 }

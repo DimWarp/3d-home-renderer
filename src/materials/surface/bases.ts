@@ -18,6 +18,10 @@ export interface BaseDef {
   colors: string[];
   /** 凹凸强度基准（法线扰动系数） */
   bump: number;
+  /** 四个专属参数的名字（给调用者生成滑杆用，语义与 params 一一对应） */
+  labels: string[];
+  /** 每个参数的建议范围 [min, max, step] */
+  ranges: [number, number, number][];
   glsl: string;
 }
 
@@ -201,6 +205,8 @@ export const BASES: Record<string, BaseDef> = {
     params: [0.85, 0.12],
     colors: ['#ffffff'],
     bump: 0.006,
+    labels: ['基准粗糙', '颗粒起伏'],
+    ranges: [[0, 1, 0.01], [0, 1, 0.01]],
     glsl: GENERIC,
   },
   oak: {
@@ -208,6 +214,8 @@ export const BASES: Record<string, BaseDef> = {
     params: [14, 0.9, 0.12, 0.46],
     colors: ['#c99a62', '#93612e', '#6a431f'],
     bump: 0.020,
+    labels: ['年轮数', '扭曲', '导管孔', '基准粗糙'],
+    ranges: [[2, 40, 0.5], [0, 2, 0.01], [0, 1, 0.01], [0, 1, 0.01]],
     glsl: OAK,
   },
   /* 墙面：一块料 2.4~2.6m。repeat 不到两次才看不出重复，
@@ -217,6 +225,8 @@ export const BASES: Record<string, BaseDef> = {
     params: [1.0, 1.0, 0.30, 0.93],
     colors: ['#d4bf9e', '#bfa681', '#e3d2b6'],
     bump: 0.004,
+    labels: ['斑驳强度', '刷痕颗粒', '暗部占比', '基准粗糙'],
+    ranges: [[0, 2, 0.01], [0, 2, 0.01], [0, 1, 0.01], [0, 1, 0.01]],
     glsl: PLASTER,
   },
   plaster: {
@@ -224,6 +234,8 @@ export const BASES: Record<string, BaseDef> = {
     params: [1.0, 1.0, 0.30, 0.94],
     colors: ['#d8d2c8', '#c4beb3', '#e6e0d6'],
     bump: 0.004,
+    labels: ['斑驳强度', '刷痕颗粒', '暗部占比', '基准粗糙'],
+    ranges: [[0, 2, 0.01], [0, 2, 0.01], [0, 1, 0.01], [0, 1, 0.01]],
     glsl: PLASTER,
   },
   /* 一圈约 6mm：size 0.2m / 34 圈。沙发是大面积，圈太细远看会糊成平色。 */
@@ -232,6 +244,8 @@ export const BASES: Record<string, BaseDef> = {
     params: [34, 1.0, 0.95, 1.0],
     colors: ['#ede7dc', '#c9bfae', '#fbf8f1'],
     bump: 0.010,
+    labels: ['每米圈数', '圈高', '基准粗糙', '覆盖'],
+    ranges: [[4, 80, 1], [0, 1.5, 0.01], [0, 1, 0.01], [0, 1, 0.01]],
     glsl: BOUCLE,
   },
   /* 一块料 1m / 96 簇 → 绒头约 1cm；纤维 460 周期约 2mm。
@@ -241,6 +255,8 @@ export const BASES: Record<string, BaseDef> = {
     params: [96, 14, 460, 0.97],
     colors: ['#b9ab96', '#93856f', '#d8cdb9'],
     bump: 0.008,
+    labels: ['每米簇数', '团簇频率', '纤维频率', '基准粗糙'],
+    ranges: [[8, 200, 1], [2, 60, 1], [40, 900, 10], [0, 1, 0.01]],
     glsl: SHORTPILE,
   },
 };

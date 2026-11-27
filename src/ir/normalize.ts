@@ -182,7 +182,7 @@ function countTriangles(geometry: IRAsset['geometry'], fallbackSlots: number): {
   return { tris: Math.floor(count / 3), slots: Math.max(1, g?.groups?.length ?? fallbackSlots) };
 }
 
-const DEFAULT_MATERIAL = (id: string): NormalizedMaterial => ({
+export const DEFAULT_MATERIAL = (id: string): NormalizedMaterial => ({
   id,
   base: 'generic',
   bump: { scale: 22, amount: 0, aspect: [1, 1, 1] },
@@ -202,6 +202,100 @@ const DEFAULT_MATERIAL = (id: string): NormalizedMaterial => ({
   defaultOverlay: null,
 });
 
+/**
+ * 单个材质描述符 → 归一化材质。
+ *
+ * 抽出来是为了 `patch`：运行时换槽位材质时拿到的是一段描述符（不是 IR 里的 id），
+ * 必须走同一套校验与默认值，否则 patch 出来的材质和 setScene 出来的不是一回事。
+ */
+export function normalizeMaterial(
+  raw: unknown,
+  id: string,
+  warn: (code: string, path: string, message: string) => void = () => {},
+): NormalizedMaterial | null {
+  if (!isObj(raw)) {
+    warn('MAT_BAD', `materials.${id}`, '材质不是对象，已跳过');
+    return null;
+  }
+  const p = isObj(raw.pbr) ? raw.pbr : {};
+  const m = DEFAULT_MATERIAL(id);
+  m.base = typeof raw.base === 'string' ? raw.base : 'generic';
+  if (isObj(raw.bump)) {
+    const asp = Array.isArray(raw.bump.aspect) ? num3(raw.bump.aspect) : null;
+    m.bump = {
+      scale: Math.max(0, num(raw.bump.scale, 22)),
+      amount: Math.min(1, Math.max(0, num(raw.bump.amount, 0.15))),
+      aspect: asp ? [Math.max(asp[0], 0.01), Math.max(asp[1], 0.01), Math.max(asp[2], 0.01)] : [1, 1, 1],
+    };
+  }
+  if (isObj(raw.surface)) {
+    const sf = raw.surface;
+    const sizeRaw = Array.isArray(sf.size) ? num2(sf.size) : null;
+    const colors = Array.isArray(sf.colors)
+      ? sf.colors.filter((c): c is string | number => typeof c === 'string' || typeof c === 'number').slice(0, 3)
+      : [];
+    const params = Array.isArray(sf.params)
+      ? sf.params.filter((x): x is number => typeof x === 'number' && Number.isFinite(x)).slice(0, 4)
+      : [];
+    m.surface = {
+      size: sizeRaw && sizeRaw[0] > 0 && sizeRaw[1] > 0 ? sizeRaw : null,
+      colors,
+      params,
+      seed: num(sf.seed, 0),
+    };
+  }
+  if (isObj(raw.pattern)) {
+    const pt = raw.pattern;
+    const kind = pt.kind === 'tile' ? 'tile' : 'plank';
+    const cellRaw = Array.isArray(pt.cell) ? num2(pt.cell) : null;
+    if (!cellRaw) {
+      warn('PAT_BAD_CELL', `materials.${id}.pattern.cell`, '拼缝层缺 cell，已忽略这一层');
+    } else if (cellRaw[0] <= 0 || cellRaw[1] <= 0) {
+      warn('PAT_BAD_CELL', `materials.${id}.pattern.cell`, 'cell 必须为正，已忽略这一层');
+    } else {
+      m.pattern = {
+        kind,
+        cell: cellRaw,
+        offset: clamp01(num(pt.offset, kind === 'tile' ? 0 : 0.5)),
+        jitter: clamp01(num(pt.jitter, kind === 'tile' ? 0 : 0.34)),
+        seam: Math.max(0, num(pt.seam, 0.0055)),
+        depth: Math.max(0, Math.min(1, num(pt.depth, 0.58))),
+        tint: clamp01(num(pt.tint, 0)),
+        color: typeof pt.color === 'string' || typeof pt.color === 'number' ? pt.color : '#2a1a0e',
+      };
+    }
+  }
+  if (typeof raw.map === 'string') m.map = raw.map;
+  if (typeof p.color === 'string' || typeof p.color === 'number') m.color = p.color;
+  if (p.tint === 'replace') m.tint = 'replace';
+  m.roughness = Math.min(1, Math.max(0, num(p.roughness, 1)));
+  m.metalness = Math.min(1, Math.max(0, num(p.metalness, 0)));
+  if (isObj(p.normal) && typeof p.normal.map === 'string') {
+    m.normal = {
+      map: p.normal.map,
+      scale: num(p.normal.scale, 1),
+      flipY: p.normal.flipY === true,
+    };
+  }
+  if (isObj(p.ao) && typeof p.ao.map === 'string') {
+    m.ao = { map: p.ao.map, strength: num(p.ao.strength, 1) };
+  }
+  if (isObj(p.emissive)) {
+    m.emissive = {
+      color: typeof p.emissive.color === 'string' || typeof p.emissive.color === 'number' ? p.emissive.color : '#000000',
+      map: typeof p.emissive.map === 'string' ? p.emissive.map : null,
+      intensity: num(p.emissive.intensity, 0),
+    };
+  }
+  if (p.alpha === 'mask' || p.alpha === 'blend') m.alpha = p.alpha;
+  m.alphaCutoff = Math.min(1, Math.max(0, num(p.alphaCutoff, 0.5)));
+  m.doubleSided = p.doubleSided === true;
+  if (isObj(raw.defaultOverlay) && typeof raw.defaultOverlay.kind === 'string') {
+    m.defaultOverlay = raw.defaultOverlay as unknown as NormalizedMaterial['defaultOverlay'];
+  }
+  return m;
+}
+
 export function normalizeIR(ir: IR): { ir: NormalizedIR; warnings: Warning[] } {
   const warnings: Warning[] = [];
   const warn = (code: string, path: string, message: string) => warnings.push({ code, path, message });
@@ -216,84 +310,8 @@ export function normalizeIR(ir: IR): { ir: NormalizedIR; warnings: Warning[] } {
   /* ── 材质 ───────────────────────────────────────────── */
   const materials = new Map<string, NormalizedMaterial>();
   for (const [id, raw] of Object.entries(ir.materials ?? {})) {
-    if (!isObj(raw)) { warn('MAT_BAD', `materials.${id}`, '材质不是对象，已跳过'); continue; }
-    const p = isObj(raw.pbr) ? raw.pbr : {};
-    const m = DEFAULT_MATERIAL(id);
-    m.base = typeof raw.base === 'string' ? raw.base : 'generic';
-    if (isObj(raw.bump)) {
-      const asp = Array.isArray(raw.bump.aspect) ? num3(raw.bump.aspect) : null;
-      m.bump = {
-        scale: Math.max(0, num(raw.bump.scale, 22)),
-        amount: Math.min(1, Math.max(0, num(raw.bump.amount, 0.15))),
-        aspect: asp ? [Math.max(asp[0], 0.01), Math.max(asp[1], 0.01), Math.max(asp[2], 0.01)] : [1, 1, 1],
-      };
-    }
-    if (isObj(raw.surface)) {
-      const sf = raw.surface;
-      const sizeRaw = Array.isArray(sf.size) ? num2(sf.size) : null;
-      const colors = Array.isArray(sf.colors)
-        ? sf.colors.filter((c): c is string | number => typeof c === 'string' || typeof c === 'number').slice(0, 3)
-        : [];
-      const params = Array.isArray(sf.params)
-        ? sf.params.filter((x): x is number => typeof x === 'number' && Number.isFinite(x)).slice(0, 4)
-        : [];
-      m.surface = {
-        size: sizeRaw && sizeRaw[0] > 0 && sizeRaw[1] > 0 ? sizeRaw : null,
-        colors,
-        params,
-        seed: num(sf.seed, 0),
-      };
-    }
-    if (isObj(raw.pattern)) {
-      const pt = raw.pattern;
-      const kind = pt.kind === 'tile' ? 'tile' : 'plank';
-      const cellRaw = Array.isArray(pt.cell) ? num2(pt.cell) : null;
-      if (!cellRaw) {
-        warn('PAT_BAD_CELL', `materials.${id}.pattern.cell`, '拼缝层缺 cell，已忽略这一层');
-      } else if (cellRaw[0] <= 0 || cellRaw[1] <= 0) {
-        warn('PAT_BAD_CELL', `materials.${id}.pattern.cell`, 'cell 必须为正，已忽略这一层');
-      } else {
-        m.pattern = {
-          kind,
-          cell: cellRaw,
-          offset: clamp01(num(pt.offset, kind === 'tile' ? 0 : 0.5)),
-          jitter: clamp01(num(pt.jitter, kind === 'tile' ? 0 : 0.34)),
-          seam: Math.max(0, num(pt.seam, 0.0055)),
-          depth: Math.max(0, Math.min(1, num(pt.depth, 0.58))),
-          tint: clamp01(num(pt.tint, 0)),
-          color: typeof pt.color === 'string' || typeof pt.color === 'number' ? pt.color : '#2a1a0e',
-        };
-      }
-    }
-    if (typeof raw.map === 'string') m.map = raw.map;
-    if (typeof p.color === 'string' || typeof p.color === 'number') m.color = p.color;
-    if (p.tint === 'replace') m.tint = 'replace';
-    m.roughness = Math.min(1, Math.max(0, num(p.roughness, 1)));
-    m.metalness = Math.min(1, Math.max(0, num(p.metalness, 0)));
-    if (isObj(p.normal) && typeof p.normal.map === 'string') {
-      m.normal = {
-        map: p.normal.map,
-        scale: num(p.normal.scale, 1),
-        flipY: p.normal.flipY === true,
-      };
-    }
-    if (isObj(p.ao) && typeof p.ao.map === 'string') {
-      m.ao = { map: p.ao.map, strength: num(p.ao.strength, 1) };
-    }
-    if (isObj(p.emissive)) {
-      m.emissive = {
-        color: typeof p.emissive.color === 'string' || typeof p.emissive.color === 'number' ? p.emissive.color : '#000000',
-        map: typeof p.emissive.map === 'string' ? p.emissive.map : null,
-        intensity: num(p.emissive.intensity, 0),
-      };
-    }
-    if (p.alpha === 'mask' || p.alpha === 'blend') m.alpha = p.alpha;
-    m.alphaCutoff = Math.min(1, Math.max(0, num(p.alphaCutoff, 0.5)));
-    m.doubleSided = p.doubleSided === true;
-    if (isObj(raw.defaultOverlay) && typeof raw.defaultOverlay.kind === 'string') {
-      m.defaultOverlay = raw.defaultOverlay as unknown as NormalizedMaterial['defaultOverlay'];
-    }
-    materials.set(id, m);
+    const m = normalizeMaterial(raw, id, warn);
+    if (m) materials.set(id, m);
   }
 
   /* ── 贴图（原样托管，所有权在 setScene 时移交） ───────── */
