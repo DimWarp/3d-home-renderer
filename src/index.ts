@@ -11,6 +11,7 @@ export type {
 } from './pipeline/createPipeline.js';
 export type { QualityParams, QualityInput } from './core/quality.js';
 export { DEFAULT_QUALITY, QUALITY_RANGES, splitQuality } from './core/quality.js';
+export type { StatsOptions, TimingSnapshot, WindowStats } from './pipeline/timing.js';
 export type { TransformPatch } from './build/buildScene.js';
 export type { PatchOp, MaterialParamsPatch, OverrideParams } from './build/patch.js';
 export type { LightsPatch, LightSlotPatch } from './build/lights.js';

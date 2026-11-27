@@ -13,7 +13,7 @@ import { applyLights, type LightsPatch } from '../build/lights.js';
 import { applyOverrides, applyPatch, type OverrideParams, type PatchOp } from '../build/patch.js';
 import { createEnvTexture } from '../env/preset.js';
 import { createPipeline, DEFAULT_PIPELINE, type Pipeline, type PipelineParams } from '../pipeline/createPipeline.js';
-import { RollWindow, type TimingSnapshot } from '../pipeline/timing.js';
+import { RollWindow, type StatsOptions, type TimingSnapshot } from '../pipeline/timing.js';
 import {
   DEFAULT_QUALITY, splitQuality, type QualityInput, type QualityParams,
 } from './quality.js';
@@ -80,6 +80,10 @@ export class HomeRenderer {
      resize 只在真的换尺寸那帧才有值，平时是空窗口 */
   readonly #shadowWin = new RollWindow();
   readonly #resizeWin = new RollWindow();
+  /* 统计开关（M4-5）。默认全开；关掉时窗口清空、stats 里读到的都是空值。
+     期望值存这里，管线（重）建好后立刻同步给它 —— 开关要活过管线重建 */
+  #statsOn = true;
+  #statsGpu = true;
 
   #normalized: NormalizedIR | null = null;
   #boxMin = new Vector3();
@@ -146,8 +150,8 @@ export class HomeRenderer {
       groups: this.#built?.counts.groups ?? 0,
       drawCalls: this.#pipeline?.frame.calls ?? 0,
       rebuilds: this.#rebuilds,
-      frame: this.#frameStats(),
-      segments: this.#segments(),
+      frame: this.#statsOn ? this.#frameStats() : { last: 0, p50: 0, p95: 0, max: 0, samples: 0 },
+      segments: this.#statsOn ? this.#segments() : null,
     };
   }
 
@@ -155,6 +159,7 @@ export class HomeRenderer {
    * 帧耗时分段（M4-4）。键集随当时的 pass 链走，另有 shadow / resize 两个非 pass 段。
    * **分段之和是"库内提交"，不是 raf 间隔** —— 差的是 GPU 执行、等 vsync 和调用者
  * 自己的代码。GPU 列需要 EXT_disjoint_timer_query_webgl2（结果晚 1~2 帧）。
+   * 统计关掉（`setStats({enabled:false})`）时这里不会走到 —— stats.segments 恒 null。
    */
   #segments(): TimingSnapshot | null {
     const t = this.#pipeline?.timing;
@@ -412,6 +417,31 @@ export class HomeRenderer {
     return warnings;
   }
 
+  /**
+   * 性能统计开关（M4-5）。统计本身每帧只花几十微秒，但 GPU 查询有驱动侧
+   * 开销，低配设备或极限压测时调用者可以关：
+   *
+   * - `enabled:false` —— CPU 全套停（`stats.frame` 归零、`stats.segments` 回 null，
+   *   所有窗口清空；重新打开后从零开始积累，不带旧样本）
+   * - `gpu:false` —— 只停 GPU 计时查询（驱动开销归零），CPU 分段照常出数
+   *
+   * 开关是期望值：管线重建（换场景/换相机）后仍生效。
+   */
+  setStats(opts: StatsOptions): void {
+    this.#assertAlive();
+    if (opts.enabled !== undefined && opts.enabled !== this.#statsOn) {
+      this.#statsOn = opts.enabled;
+      if (!opts.enabled) {
+        /* 清空：关着的时候窗口必须是空的，重开不给旧样本污染分位数 */
+        this.#frameCount = 0;
+        this.#shadowWin.reset();
+        this.#resizeWin.reset();
+      }
+    }
+    if (opts.gpu !== undefined) this.#statsGpu = opts.gpu;
+    this.#pipeline?.setStats(opts);
+  }
+
   /** 由调用者的 raf 驱动。dt 单位秒（M1 暂未消费，留给内部微动） */
   render(dt = 0): void {
     if (this.#disposed) return;
@@ -433,7 +463,7 @@ export class HomeRenderer {
     if (resized) {
       const r0 = performance.now();
       renderer.setSize(w, h, false);
-      this.#resizeWin.push(performance.now() - r0);
+      if (this.#statsOn) this.#resizeWin.push(performance.now() - r0);
     }
 
     // 场景或相机换了要重建管线（RenderPass 持有它们的引用）
@@ -456,6 +486,8 @@ export class HomeRenderer {
         near: (camera as unknown as { near?: number }).near ?? 0.1,
         far: (camera as unknown as { far?: number }).far ?? 200,
       }, this.#pipelineParams);
+      /* 开关期望值同步给新管线（管线重建后窗口本来就是空的，这里只同步开关位） */
+      this.#pipeline.setStats({ enabled: this.#statsOn, gpu: this.#statsGpu });
       this.#pipelineKey = key;
       this.#pipelineTopology = topologyKey(this.#pipelineParams);
     } else if (resized) {
@@ -482,7 +514,7 @@ export class HomeRenderer {
     // 用于出图与冻结测试。上限 0.1s，防止切标签页回来时雾跳一下。
     this.#pipeline.render(Math.min(Math.max(dt, 0), 0.1));
 
-    if (t0) this.#pushFrame(performance.now() - t0);
+    if (t0 && this.#statsOn) this.#pushFrame(performance.now() - t0);
   }
 
   dispose(): void {
@@ -676,7 +708,7 @@ export class HomeRenderer {
         const skipped = !r.shadowMap.autoUpdate && !r.shadowMap.needsUpdate;
         const t0 = performance.now();
         origRender(lights, scene, camera);
-        if (!skipped) this.#shadowWin.push(performance.now() - t0);
+        if (!skipped && this.#statsOn) this.#shadowWin.push(performance.now() - t0);
       };
     }
     return r;

@@ -124,3 +124,42 @@ test('pushCpu：shadow / resize 这类外部段进同一张快照', () => {
   assert.ok(!('shadow' in snap.passes), '键集由调用者的 passNames 决定');
   assert.equal(t.snapshot(['shadow']).passes.shadow.cpu.p50, 0.5);
 });
+
+test('统计开关：enabled=false 全停，重开后窗口从零积累', () => {
+  const { gl } = fakeGl({ delay: 1 });
+  const t = new FrameTiming(gl);
+  for (let i = 0; i < 5; i++) { t.cpuBegin('scene'); t.cpuEnd('scene'); }
+  assert.equal(t.snapshot(['scene']).passes.scene.cpu.samples, 5);
+
+  t.clear();   // HomeRenderer 关开关时做的事
+  t.cpuOn = false;
+  for (let i = 0; i < 5; i++) { t.cpuBegin('scene'); t.cpuEnd('scene'); }
+  const off = t.snapshot(['scene']);
+  assert.equal(off.passes.scene.cpu.samples, 0, '关着时不许进新样本');
+  assert.equal(off.last.segments.scene, undefined, 'last 也不能留值');
+
+  t.cpuOn = true;
+  t.cpuBegin('scene'); t.cpuEnd('scene');
+  assert.equal(t.snapshot(['scene']).passes.scene.cpu.samples, 1, '重开后从零积累');
+});
+
+test('统计开关：gpu=false 停查询但 CPU 照常，快照 gpu 位翻 false', () => {
+  const { gl, tick } = fakeGl({ delay: 1 });
+  const t = new FrameTiming(gl);
+  t.gpuOn = false;
+  t.cpuBegin('scene'); t.cpuEnd('scene');
+  const snap = t.snapshot(['scene']);
+  assert.equal(snap.gpu, false, '快照的 gpu 位要反映开关');
+  assert.equal(snap.passes.scene.gpu, null);
+  assert.equal(snap.passes.scene.cpu.samples, 1, 'CPU 侧不受影响');
+});
+
+test('RollWindow.reset：清空后分位数干净', () => {
+  const w = new RollWindow(8);
+  w.push(100);
+  w.reset();
+  w.push(1);
+  const s = w.snapshot();
+  assert.equal(s.samples, 1);
+  assert.equal(s.p50, 1, '旧样本不许复活');
+});

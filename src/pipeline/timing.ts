@@ -36,7 +36,7 @@ export interface SegStat {
 }
 
 export interface TimingSnapshot {
-  /** GPU 计时扩展是否可用（不可用时所有 gpu 字段为 null） */
+  /** GPU 计时扩展可用且**开关开着**（任一不满足时所有 gpu 字段为 null） */
   gpu: boolean;
   /** 整帧 GPU 耗时（各段按帧求和；某段被跳过的帧不计入） */
   frame: WindowStats | null;
@@ -48,6 +48,12 @@ export interface TimingSnapshot {
    * 应 ≈ segments 各值之和（± 计时开销）。
    */
   last: { segments: Record<string, number>; submit: number };
+}
+
+/** 统计开关：`enabled` 关 CPU 全套（含帧总耗时），`gpu` 只关 GPU 查询（驱动开销） */
+export interface StatsOptions {
+  enabled?: boolean;
+  gpu?: boolean;
 }
 
 const PERCENTILE = (sorted: readonly number[], q: number): number =>
@@ -68,6 +74,12 @@ export class RollWindow {
     this.#buf[this.#at] = v;
     this.#at = (this.#at + 1) % this.size;
     this.#count = Math.min(this.#count + 1, this.size);
+  }
+
+  /** 清空（统计开关关掉时调用，重新打开后不给旧样本污染分位数） */
+  reset(): void {
+    this.#at = 0;
+    this.#count = 0;
   }
 
   snapshot(): WindowStats {
@@ -115,6 +127,10 @@ interface PendingQuery { q: object; frame: number }
  */
 export class FrameTiming {
   readonly gpu: boolean;
+  /** CPU 统计总开关（关掉后 begin/end 都空转，窗口保持清空状态） */
+  cpuOn = true;
+  /** GPU 查询开关（CPU 照常记；关掉后不再 beginQuery，在途查询照常收完） */
+  gpuOn = true;
   readonly #gl: AnyGl | null;
   readonly #ext: Record<string, number> | null;
   readonly #cpu = new Map<string, RollWindow>();
@@ -138,25 +154,29 @@ export class FrameTiming {
   }
 
   cpuBegin(name: string): void {
+    if (!this.cpuOn) return;
     this.#t0 = performance.now();
-    if (this.gpu) this.#gpuBegin(name);
+    if (this.gpu && this.gpuOn) this.#gpuBegin(name);
   }
 
   cpuEnd(name: string): void {
+    if (!this.cpuOn) return;
     const dt = performance.now() - this.#t0;
     this.#cpuWin(name).push(dt);
     this.#lastSegs.set(name, dt);
-    if (this.gpu && this.#active === name) this.#gpuEnd();
+    if (this.gpu && this.gpuOn && this.#active === name) this.#gpuEnd();
   }
 
   /** 帧边界只记账、不开查询 —— TIME_ELAPSED 不许嵌套，整帧 GPU 由台账求和 */
   gpuFrameBegin(): void {
+    if (!this.cpuOn) return;
     this.#curFrame = ++this.#frameSeq;
     this.#ledger.set(this.#curFrame, { sum: 0, left: 0, ok: true });
     this.#gcLedger();
   }
 
   gpuFrameEnd(): void {
+    if (!this.cpuOn) return;
     const entry = this.#ledger.get(this.#curFrame);
     if (entry && entry.left === 0 && entry.ok) {
       this.#gpuWin('__frame').push(entry.sum);
@@ -167,17 +187,35 @@ export class FrameTiming {
 
   /** 包住 composer.render 的 CPU 一圈（所有段之和的外框，含 composer 自身开销） */
   submitBegin(): void {
+    if (!this.cpuOn) return;
     this.#submitT0 = performance.now();
   }
 
   submitEnd(): void {
+    if (!this.cpuOn) return;
     this.#lastSubmit = performance.now() - this.#submitT0;
   }
 
   /** shadow / resize 这类"不是 pass"的段：HomeRenderer 在外面量好喂进来 */
   pushCpu(name: string, ms: number): void {
+    if (!this.cpuOn) return;
     this.#cpuWin(name).push(ms);
     this.#lastSegs.set(name, ms);
+  }
+
+  /** 清空全部窗口与台账（含在途查询）。关掉统计时调，重开后从干净状态起步 */
+  clear(): void {
+    this.#discardPending();
+    for (const w of this.#cpu.values()) w.reset();
+    for (const w of this.#gpu.values()) w.reset();
+    this.#lastSegs.clear();
+    this.#lastSubmit = 0;
+  }
+
+  /** 只清 GPU 侧（gpuOn 关掉时调）：CPU 窗口保留 */
+  clearGpu(): void {
+    this.#discardPending();
+    for (const w of this.#gpu.values()) w.reset();
   }
 
   /** 每帧一次：把到期的 GPU 结果收进窗口与台账 */
@@ -216,12 +254,12 @@ export class FrameTiming {
     for (const name of passNames) {
       passes[name] = {
         cpu: this.#snap(this.#cpu.get(name)),
-        gpu: this.gpu ? this.#snap(this.#gpu.get(name)) : null,
+        gpu: this.gpu && this.gpuOn ? this.#snap(this.#gpu.get(name)) : null,
       };
     }
     return {
-      gpu: this.gpu,
-      frame: this.gpu ? this.#snap(this.#gpu.get('__frame')) : null,
+      gpu: this.gpu && this.gpuOn,
+      frame: this.gpu && this.gpuOn ? this.#snap(this.#gpu.get('__frame')) : null,
       passes,
       last: { segments: Object.fromEntries(this.#lastSegs), submit: this.#lastSubmit },
     };

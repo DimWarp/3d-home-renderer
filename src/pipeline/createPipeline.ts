@@ -20,7 +20,7 @@ import { AOShader } from './aoShader.js';
 import { FogShader } from './fogShader.js';
 import { CompositeShader } from './compositeShader.js';
 import { DepthAwarePass, ScaledPass } from './passes.js';
-import { FrameTiming, type TimingSnapshot } from './timing.js';
+import { FrameTiming, type StatsOptions, type TimingSnapshot } from './timing.js';
 import type { NormalizedFog } from '../ir/normalize.js';
 
 export interface PipelineParams {
@@ -141,6 +141,8 @@ export interface Pipeline {
    * GPU 列需要 `EXT_disjoint_timer_query_webgl2`，不支持时恒为 null。
    */
   readonly timing: TimingSnapshot;
+  /** 统计开关：enabled 关 CPU 全套（清空窗口），gpu 只关 GPU 查询（省驱动开销，CPU 照常） */
+  setStats(opts: StatsOptions): void;
   dispose(): void;
 }
 
@@ -385,6 +387,12 @@ export function createPipeline(
     /** 太阳改了（`setLights` 调光/换色/换方向）：只重写雾色与光轴的几个 uniform */
     setSun(sun: PipelineContext['sun']): void {
       paintSun(sun);
+    },
+    setStats(opts: StatsOptions): void {
+      if (opts.gpu === true) timing.gpuOn = true;
+      else if (opts.gpu === false) { timing.gpuOn = false; timing.clearGpu(); }
+      if (opts.enabled === true) timing.cpuOn = true;
+      else if (opts.enabled === false) { timing.cpuOn = false; timing.clear(); }
     },
     dispose(): void {
       ao.dispose();
