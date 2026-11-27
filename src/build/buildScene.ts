@@ -136,6 +136,18 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
   const root = new Group();
   root.name = 'home-renderer/scene';
 
+  /**
+   * 物件在世界里的高度（米）。`setQuality({castShadowMinHeight})` 用它判断"这个摆件配不配投影"。
+   * 几何 boundingBox 存在几何上（共享），乘上世界矩阵的 y 轴缩放即可。
+   */
+  const worldHeightOf = (geo: BufferGeometry, world: Matrix4): number => {
+    if (!geo.boundingBox) geo.computeBoundingBox();
+    const bb = geo.boundingBox;
+    if (!bb || bb.isEmpty()) return 0;
+    const sy = new Vector3().setFromMatrixColumn(world, 1).length();
+    return (bb.max.y - bb.min.y) * sy;
+  };
+
   /** UV 0~1 跨越多少米：优先用调用者声明的，缺省按包围盒最大的两个边推断 */
   const uvMetersOf = (asset: NonNullable<ReturnType<typeof ir.assets.get>>): [number, number] => {
     if (asset.uvMeters) return asset.uvMeters;
@@ -334,6 +346,10 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
     mesh.castShadow = p.item.castShadow;
     mesh.receiveShadow = p.item.receiveShadow;
     mesh.userData.dynamic = p.item.dynamic;
+    /* 画质预算用："原本想不想投影"与"有多高"。切档位时只改这一份标记，
+       不回读 IR —— endInteractive / setQuality / patch 都不会把意愿弄丢。 */
+    mesh.userData.h3dCastShadow = p.item.castShadow;
+    mesh.userData.h3dHeight = worldHeightOf(p.geometry, p.world);
     root.add(mesh);
     objects.set(p.id, mesh);
     items.set(p.id, {
@@ -367,6 +383,11 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
     inst.receiveShadow = p0.item.receiveShadow;
     inst.userData.dynamic = p0.item.dynamic;
     inst.userData.h3dFast = fast;
+    /* 整组共用一次 depth pass，所以按"组里最高的那件"判断，宁可多投也不漏 */
+    inst.userData.h3dCastShadow = p0.item.castShadow;
+    inst.userData.h3dHeight = Math.max(
+      ...b.entries.map((e) => worldHeightOf(b.geometry, e.world)),
+    );
 
     const surf = geometry.getAttribute('aSurf') as InstancedBufferAttribute;
     const owners: string[] = [];
@@ -418,6 +439,10 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
         light.position.copy(target).addScaledVector(dir, 60);
         light.target.position.copy(target);
         light.castShadow = slot.shadow;
+        /* 记下"IR 想让它投影"和它自己的基准尺寸：setQuality 只在两者之间做限制，
+           不回写 IR。基准尺寸不同是有意的 —— 聚光照亮范围小，1024 够用。 */
+        light.userData.h3dShadowWanted = slot.shadow;
+        light.userData.h3dShadowSize = 2048;
         light.shadow.mapSize.set(2048, 2048);
         light.shadow.bias = -0.0004;
         light.shadow.normalBias = 0.03;
@@ -434,6 +459,8 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
         light.position.copy(pos);
         light.target.position.copy(tgt);
         light.castShadow = slot.shadow;
+        light.userData.h3dShadowWanted = slot.shadow;
+        light.userData.h3dShadowSize = 1024;
         light.shadow.mapSize.set(1024, 1024);
         light.shadow.bias = -0.0012;
         light.shadow.normalBias = 0.02;

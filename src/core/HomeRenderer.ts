@@ -1,7 +1,7 @@
 import {
-  ACESFilmicToneMapping, Box3, Color, Group, Matrix4, PCFShadowMap, PMREMGenerator,
-  RectAreaLight, SRGBColorSpace, Scene, Vector3, WebGLRenderer,
-  type Camera, type Object3D, type Texture,
+  ACESFilmicToneMapping, Box3, Color, DirectionalLight, Group, InstancedMesh, Matrix4, Mesh,
+  PCFShadowMap, PMREMGenerator, RectAreaLight, SRGBColorSpace, Scene, SpotLight, Vector3,
+  WebGLRenderer, type Camera, type Object3D, type Texture,
 } from 'three';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
 import { normalizeIR, type NormalizedIR, type Warning } from '../ir/normalize.js';
@@ -12,6 +12,9 @@ import {
 import { applyOverrides, applyPatch, type OverrideParams, type PatchOp } from '../build/patch.js';
 import { createEnvTexture } from '../env/preset.js';
 import { createPipeline, DEFAULT_PIPELINE, type Pipeline, type PipelineParams } from '../pipeline/createPipeline.js';
+import {
+  DEFAULT_QUALITY, splitQuality, type QualityInput, type QualityParams,
+} from './quality.js';
 import { describeRenderer, type DescribeResult } from '../query/describe.js';
 
 /** 渲染目标：自建上下文，或注入调用者已有的 three 渲染器 */
@@ -24,9 +27,18 @@ export interface HomeRendererOptions {
   up?: 'y' | 'z';
   /** 管线参数覆盖，缺的沿用 DEFAULT_PIPELINE */
   pipeline?: Partial<PipelineParams>;
+  /** 画质参数覆盖（像素比上限、阴影预算），缺的沿用 DEFAULT_QUALITY */
+  quality?: Partial<QualityParams>;
 }
 
 let ltcReady = false;
+
+/** 投影只可能来自这两类灯（点光的 cube map 太贵，库不支持）；也给 TS 一个窄化依据 */
+const isShadowLight = (o: Object3D): o is DirectionalLight | SpotLight =>
+  (o as DirectionalLight).isDirectionalLight === true || (o as SpotLight).isSpotLight === true;
+
+const isDrawableMesh = (o: Object3D): o is Mesh | InstancedMesh =>
+  (o as Mesh).isMesh === true || (o as InstancedMesh).isInstancedMesh === true;
 
 /** 只有这些变化会改变 pass 拓扑或缓冲尺寸，必须重建 composer */
 const topologyKey = (p: PipelineParams): string => [
@@ -41,7 +53,7 @@ const topologyKey = (p: PipelineParams): string => [
  */
 export class HomeRenderer {
   readonly #target: RenderTarget;
-  readonly #options: Required<Omit<HomeRendererOptions, 'pipeline'>>;
+  readonly #options: Required<Pick<HomeRendererOptions, 'units' | 'up'>>;
 
   #renderer: WebGLRenderer | null = null;
   #scene: Scene | null = null;
@@ -54,6 +66,14 @@ export class HomeRenderer {
   #pipelineKey = '';
   #pipelineTopology = '';
   #pipelineParams: PipelineParams = { ...DEFAULT_PIPELINE };
+
+  #quality: QualityParams = { ...DEFAULT_QUALITY };
+  /** 阴影节流的累积时间（秒） */
+  #shadowAcc = 0;
+  /** 最近 N 帧 render() 的壁钟耗时（毫秒），环形窗口 */
+  #frameMs = new Float32Array(120);
+  #frameAt = 0;
+  #frameCount = 0;
 
   #normalized: NormalizedIR | null = null;
   #boxMin = new Vector3();
@@ -76,9 +96,13 @@ export class HomeRenderer {
     this.#target = target;
     this.#options = { units: options.units ?? 'm', up: options.up ?? 'y' };
     this.#pipelineParams = { ...DEFAULT_PIPELINE, ...(options.pipeline ?? {}) };
+    const q = splitQuality(options.quality ?? {});
+    this.#quality = { ...DEFAULT_QUALITY, ...q.quality };
+    /* 构造时给的是"初始档位"，不产生告警噪声；非法值已在 splitQuality 里被 clamp */
+    this.#pipelineParams = { ...this.#pipelineParams, ...q.pipeline };
   }
 
-  get options(): Readonly<Required<Omit<HomeRendererOptions, 'pipeline'>>> {
+  get options(): Readonly<Required<Pick<HomeRendererOptions, 'units' | 'up'>>> {
     return this.#options;
   }
 
@@ -91,11 +115,18 @@ export class HomeRenderer {
     return this.#warnings;
   }
 
-  /** 只读统计，供调用者决定要不要降档 */
+  /**
+   * 只读统计，供调用者决定要不要降档。
+   *
+   * `frame` 是**库自己这帧花了多少毫秒**（`render()` 的壁钟，窗口 120 帧）。
+   * 它不含"等垂直同步"和 GPU 真正画完的时间 —— 那是调用者 raf 间隔的事，
+   * 库没有 raf，也不该假装有。要看端到端帧率就量自己 raf 的间隔。
+   */
   get stats(): {
     items: number; meshes: number; materials: number; lights: number; triangles: number;
     textures: number; instances: number; groups: number;
     drawCalls: number; rebuilds: number;
+    frame: { last: number; p50: number; p95: number; max: number; samples: number };
   } {
     return {
       items: this.#built?.counts.items ?? 0,
@@ -108,6 +139,7 @@ export class HomeRenderer {
       groups: this.#built?.counts.groups ?? 0,
       drawCalls: this.#pipeline?.frame.calls ?? 0,
       rebuilds: this.#rebuilds,
+      frame: this.#frameStats(),
     };
   }
 
@@ -118,7 +150,7 @@ export class HomeRenderer {
    * `regroup` 会重建整条 pass 链，UI 应该在松手后再提交。
    */
   describe(): DescribeResult {
-    return describeRenderer(this.#pipelineParams);
+    return describeRenderer(this.#pipelineParams, this.#quality);
   }
 
   /** 全量快照：替换一切，旧 id 立刻失效 */
@@ -161,6 +193,9 @@ export class HomeRenderer {
     this.#rebuilds++;
     this.#pipeline = null;          // 场景换了，旧管线连的树已经不在
     this.#pipelineKey = '';
+    /* 新场景的灯与物件是新的：当前档位（阴影预算/高度门槛/像素比）要重新落一遍。
+       不落的话换场景就等于"悄悄回到默认画质"。 */
+    this.#applyQuality();
     return warnings;
   }
 
@@ -283,6 +318,36 @@ export class HomeRenderer {
     this.#pipelineKey = '';
   }
 
+  /** 当前画质档位（只读快照） */
+  get quality(): Readonly<QualityParams> {
+    return this.#quality;
+  }
+
+  /**
+   * 改画质参数。**能力化参数集，不是 `'high' | 'low'`**：不同设备的瓶颈不一样
+   * （有的怕填充率、有的怕顶点、有的怕后期 pass），枚举档位总有一头不合适。
+   *
+   * 两类键混在一起收：
+   * - 管线键（`aoScale` / `aoStrength` / `fogScale` / `bloom` / `msaa` …）转交 `setPipeline`，
+   *   uniform 级即时生效，开关与缓冲尺寸才会重建 composer；
+   * - 画质键（`dprCap` / `shadow*`）不碰 composer，改的是渲染器像素比与投影预算 ——
+   *   代价是"下一次阴影更新"，不是"重建整条 pass 链"。
+   *
+   * 所有值都 clamp 到合法范围并**如实告警**（`QUALITY_CLAMPED` / `QUALITY_BAD_VALUE`），
+   * 不静默吞掉调用者写错的数。
+   */
+  setQuality(patch: QualityInput): readonly Warning[] {
+    this.#assertAlive();
+    const { pipeline, quality, warnings } = splitQuality(patch);
+    this.#warnings.push(...warnings);
+    if (Object.keys(pipeline).length) this.setPipeline(pipeline);
+    if (Object.keys(quality).length) {
+      this.#quality = { ...this.#quality, ...quality };
+      this.#applyQuality();
+    }
+    return warnings;
+  }
+
   /** 由调用者的 raf 驱动。dt 单位秒（M1 暂未消费，留给内部微动） */
   render(dt = 0): void {
     if (this.#disposed) return;
@@ -291,10 +356,16 @@ export class HomeRenderer {
     const camera = this.#camera;
     if (!renderer || !scene || !camera) return;
 
+    const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
+
     const canvas = renderer.domElement;
     const w = canvas.clientWidth || canvas.width;
     const h = canvas.clientHeight || canvas.height;
-    const resized = w > 0 && h > 0 && (canvas.width !== w || canvas.height !== h);
+    /* 比的是"像素"而不是画布 CSS 尺寸：设了 pixelRatio（dprCap）之后
+       canvas.width = CSS × dpr，拿 CSS 去比会每帧都判成"要 resize"。 */
+    const dpr = renderer.getPixelRatio();
+    const resized = w > 0 && h > 0
+      && (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr));
     if (resized) renderer.setSize(w, h, false);
 
     // 场景或相机换了要重建管线（RenderPass 持有它们的引用）
@@ -323,9 +394,27 @@ export class HomeRenderer {
       this.#pipeline.setSize(w, h);
     }
 
+    /* 阴影节流：影子本来就软，慢半拍肉眼几乎看不出，成本直接降到 hz/帧率。
+       dt=0（冻结出图）不推进累加器，阴影就停在上一状态 —— 正是想要的。 */
+    const hz = this.#quality.shadowUpdateHz;
+    if (hz > 0) {
+      renderer.shadowMap.autoUpdate = false;
+      this.#shadowAcc += Math.max(0, dt);
+      if (this.#shadowAcc >= 1 / hz) {
+        this.#shadowAcc = 0;
+        renderer.shadowMap.needsUpdate = true;
+      }
+    } else {
+      renderer.shadowMap.autoUpdate = true;
+    }
+
+    this.#updateShadowDistance(camera);
+
     // 内部时间交给管线累加（雾的漂移用它）：render(0) 表示"画一帧但不推进"，
     // 用于出图与冻结测试。上限 0.1s，防止切标签页回来时雾跳一下。
     this.#pipeline.render(Math.min(Math.max(dt, 0), 0.1));
+
+    if (t0) this.#pushFrame(performance.now() - t0);
   }
 
   dispose(): void {
@@ -351,6 +440,114 @@ export class HomeRenderer {
     if (this.#disposed) throw new Error('HomeRenderer: 实例已 dispose');
   }
 
+  /** 一帧 render() 的壁钟耗时（毫秒）。窗口满了覆盖最旧的 */
+  #pushFrame(ms: number): void {
+    this.#frameMs[this.#frameAt] = ms;
+    this.#frameAt = (this.#frameAt + 1) % this.#frameMs.length;
+    this.#frameCount = Math.min(this.#frameCount + 1, this.#frameMs.length);
+  }
+
+  #frameStats(): { last: number; p50: number; p95: number; max: number; samples: number } {
+    const n = this.#frameCount;
+    if (n === 0) return { last: 0, p50: 0, p95: 0, max: 0, samples: 0 };
+    const last = this.#frameMs[(this.#frameAt - 1 + this.#frameMs.length) % this.#frameMs.length]!;
+    const arr = Array.from(this.#frameMs.subarray(0, n)).sort((a, b) => a - b);
+    const at = (q: number): number => arr[Math.min(n - 1, Math.max(0, Math.round(q * (n - 1))))]!;
+    return { last, p50: at(0.5), p95: at(0.95), max: arr[n - 1]!, samples: n };
+  }
+
+  /**
+   * 把当前画质档位落到渲染器 / 灯 / 物件上。
+   *
+   * 三件事，都不重建场景：
+   * 1. 像素比上限（填充率的第一杀手）；
+   * 2. 投影灯的预算与贴图尺寸（每盏投影灯 = 一趟全场景 pass）；
+   * 3. 物件的投影资格（高度门槛；距离门槛在 render 里按相机算）。
+   */
+  #applyQuality(): void {
+    const q = this.#quality;
+    const renderer = this.#renderer;
+
+    if (renderer) {
+      const dpr = typeof devicePixelRatio === 'number' ? devicePixelRatio : 1;
+      const want = q.dprCap > 0 ? Math.min(dpr, q.dprCap) : dpr;
+      if (Math.abs(renderer.getPixelRatio() - want) > 1e-6) {
+        /* setPixelRatio 只改内部比例，不动 canvas.width —— 所以下一帧 render 的
+           "像素尺寸对不上"判断会成立，自动走一次 setSize（不用在这里手动置 0）。 */
+        renderer.setPixelRatio(want);
+      }
+    }
+
+    const root = this.#built?.root;
+    if (!root) return;
+
+    /* ── 灯：预算 + 贴图尺寸 ── */
+    let budget = q.shadowLights;
+    root.traverse((o) => {
+      if (!isShadowLight(o)) return;
+      const l = o;
+      if (l.userData.h3dShadowWanted !== true) {
+        /* IR 没让它投影：无论预算多少都不该开 */
+        l.castShadow = false;
+        return;
+      }
+      const on = budget > 0;
+      if (on) budget--;
+      l.castShadow = on;
+      if (!on) return;
+      const base = typeof l.userData.h3dShadowSize === 'number' ? l.userData.h3dShadowSize : 2048;
+      const size = Math.min(base, q.shadowSize);
+      if (l.shadow.mapSize.x !== size || l.shadow.mapSize.y !== size) {
+        l.shadow.mapSize.set(size, size);
+        /* 旧 map 必须显式释放并置空：three 只在 map 为 null 时按新尺寸重建 */
+        l.shadow.map?.dispose();
+        l.shadow.map = null;
+      }
+    });
+
+    /* ── 物件：高度门槛（距离门槛在 render 里按相机算） ── */
+    root.traverse((o) => {
+      if (!isDrawableMesh(o)) return;
+      const mesh = o;
+      const wants = mesh.userData.h3dCastShadow === true;
+      const h = typeof mesh.userData.h3dHeight === 'number' ? mesh.userData.h3dHeight : 0;
+      const on = wants && h >= q.castShadowMinHeight;
+      if (mesh.castShadow !== on) mesh.castShadow = on;
+    });
+
+    if (renderer) renderer.shadowMap.needsUpdate = true;
+  }
+
+  /**
+   * 按相机距离决定"这件还配不配投影"。每帧一次，O(物件数)，一次矩阵平移读取，
+   * 比"为了省顶点而全场景重算"便宜得多。
+   */
+  #updateShadowDistance(camera: Camera): void {
+    const limit = this.#quality.shadowDistance;
+    if (limit <= 0 || !this.#built) return;
+    const cam = camera as unknown as { matrixWorld: Matrix4 };
+    const e = cam.matrixWorld.elements;
+    const cx = e[12]!, cy = e[13]!, cz = e[14]!;
+    const minH = this.#quality.castShadowMinHeight;
+    let changed = false;
+
+    this.#built.root.traverse((o) => {
+      if (!isDrawableMesh(o)) return;
+      const mesh = o;
+      if (mesh.userData.h3dCastShadow !== true) return;
+      const h = typeof mesh.userData.h3dHeight === 'number' ? mesh.userData.h3dHeight : 0;
+      const m = mesh.matrixWorld.elements;
+      const dist = Math.hypot(m[12]! - cx, m[13]! - cy, m[14]! - cz);
+      const on = h >= minH && dist <= limit;
+      if (mesh.castShadow !== on) {
+        mesh.castShadow = on;
+        changed = true;
+      }
+    });
+
+    if (changed && this.#renderer) this.#renderer.shadowMap.needsUpdate = true;
+  }
+
   #ensureRenderer(): WebGLRenderer {
     if (this.#renderer) return this.#renderer;
 
@@ -360,6 +557,9 @@ export class HomeRenderer {
     r.toneMapping = ACESFilmicToneMapping;
     r.toneMappingExposure = 1;
     r.shadowMap.enabled = true;
+    /* 默认每帧更新；setQuality({shadowUpdateHz}) 会改成节流并把 autoUpdate 关掉。
+       这里先标一次，保证第一帧就有影子。 */
+    r.shadowMap.needsUpdate = true;
     /* r187 移除了 PCFSoftShadowMap（用到会退化成 PCFShadowMap 并告警），直接指定现行类型 */
     r.shadowMap.type = PCFShadowMap;
     /* 关掉自动重置：一帧要渲好几趟（主渲染 + AO + 雾 + 合成 + 辉光…），

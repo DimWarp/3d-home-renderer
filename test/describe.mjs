@@ -59,7 +59,7 @@ test('describe() 自报的能力与已有基底一致', () => {
   assert.equal(d.capabilities.textures, 1, 'M2-4 已落地贴图通道');
   assert.equal(d.capabilities.selection, 0, '选中/描边归调用者，库永远报 0');
   assert.equal(d.capabilities.overlay, 1);
-  assert.equal(d.capabilities.instancing, 0, 'M3 才做实例化，不能提前许诺');
+  assert.equal(d.capabilities.instancing, 1, 'M3-3 已落地实例化');
   for (const name of ['oak', 'plaster', 'boucle', 'rug']) {
     assert.ok(d.bases.includes(name), `缺基底 ${name}`);
   }

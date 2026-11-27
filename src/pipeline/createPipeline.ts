@@ -7,8 +7,8 @@
  * - 景深放在合成里，这样焦外也能拿到"弥散圆范围内的平均 AO"
  */
 import {
-  Color, DepthTexture, NearestFilter, UnsignedIntType, Vector2, Vector3, Vector4,
-  type Camera, type PerspectiveCamera, type Scene, type WebGLRenderer,
+  Color, DepthTexture, HalfFloatType, NearestFilter, UnsignedIntType, Vector2, Vector3, Vector4,
+  WebGLRenderTarget, type Camera, type PerspectiveCamera, type Scene, type WebGLRenderer,
 } from 'three';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
@@ -53,6 +53,14 @@ export interface PipelineParams {
    * 它知道 `controls.target` 在哪，比库里的包围盒准得多。
    */
   dofFocus: number | 'auto';
+  /**
+   * composer 主缓冲的 MSAA 采样数：0 / 2 / 4。
+   *
+   * 为什么不是 `WebGLRenderer({ antialias: true })`：那个在创建时写死，改不了；
+   * 而且开了它以后 three 会**绕过** composer 的离屏缓冲，后期链就白做了。
+   * 走 composer 的 `samples` 才能既抗锯齿、又保住 AO/雾/景深，还能运行时切档。
+   */
+  msaa: number;
 }
 
 export const DEFAULT_PIPELINE: PipelineParams = {
@@ -70,6 +78,9 @@ export const DEFAULT_PIPELINE: PipelineParams = {
   /* 景深是气氛项，和雾同理：不替调用者"什么都没说就开"。想要就在 setPipeline 里显式打开。 */
   dofOn: false,
   dofFocus: 'auto',
+  /* 默认关：抗锯齿是"更高画质"的选项，不该由库替调用者决定多付 4 倍带宽。
+     示例页在 setQuality 里按设备开。 */
+  msaa: 0,
 };
 
 /**
@@ -87,6 +98,8 @@ export const PIPELINE_UNIFORM_KEYS = [
 
 export const PIPELINE_TOPOLOGY_KEYS = [
   'bloomOn', 'fogOn', 'aoScale', 'fogScale', 'bloomScale',
+  /* 改采样数要重建 render target */
+  'msaa',
 ] as const satisfies readonly (keyof PipelineParams)[];
 
 export const PIPELINE_MIXED_KEYS = ['aoStrength'] as const satisfies readonly (keyof PipelineParams)[];
@@ -140,8 +153,13 @@ export function createPipeline(
 ): Pipeline {
   const params: PipelineParams = { ...paramsIn };
   const { scene, camera } = ctx;
-  const composer = new EffectComposer(renderer);
+  /* 主缓冲自己建：默认那个 samples=0，接不了 MSAA。type 与 three 的默认保持一致
+     （HalfFloatType，后期链在线性空间里走）。 */
   const size = renderer.getDrawingBufferSize(new Vector2());
+  const composer = new EffectComposer(renderer, new WebGLRenderTarget(size.x, size.y, {
+    type: HalfFloatType,
+    samples: Math.max(0, Math.round(params.msaa)),
+  }));
 
   // 两个主缓冲都挂深度：AO / 雾 / 景深都要读深度，场景渲染时顺带填好
   attachDepth(composer.renderTarget1, size.x, size.y);
@@ -224,7 +242,10 @@ export function createPipeline(
   const output = new OutputPass();
   composer.addPass(output);
 
-  composer.setSize(size.x, size.y);
+  /* 传 **CSS 尺寸**：composer.setSize 内部会乘 pixelRatio。早先这里传的是像素尺寸，
+     pixelRatio=1 时看不出差别，一旦调用者设了 dpr 就是"再乘一遍"。 */
+  const cssSize = renderer.getSize(new Vector2());
+  composer.setSize(cssSize.x, cssSize.y);
 
   /* 调试钩子：只有调用者主动设置 globalThis.__H3D_DEBUG 才暴露内部 pass，
      用来在示例页里把某一张缓冲直接贴到屏幕上（排查 AO/雾/景深用）。 */

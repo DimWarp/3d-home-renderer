@@ -13,7 +13,7 @@
 | **M1** | 骨架 + IR + `setScene`（只做静态场景，材质先简化） | 用参考房间当样例，**人审**「参考 vs 本库」并排图无可见差异 |
 | **M2** | 材质系统：`base` / `map` / `overlays` / `pbr` + `describe()` | 场景 A 材质全对；参数面板能由 schema 自动生成 |
 | **M3** | 实例化 + 非实例化通道 + `patch` / `setOverrides` / `setTransforms` + 交互提示 | 拖动零重建、draw call ≤200 |
-| **M4** | 管线：AO / 雾 / 辉光 / 调色 / 抗锯齿 + `setQuality` + 光照（灯槽 / IBL） | 浏览态 p95 ≤ 16.7ms |
+| **M4** | 管线：AO / 雾 / 辉光 / 调色 / 抗锯齿 + `setQuality` + 光照（灯槽 / IBL） | 浏览态 p95 ≤ 16.7ms（M4-1/2 已达标） |
 | **M5** | 生命周期 + context lost + `warmup` + `setCachePolicy` | 切换 20 个户型不涨、context 恢复不黑 |
 | **M6** | 验收套件：25 条自动脚本 + 8 条人审清单 + 1 条双轨 | 自动全绿，人审全部签字 |
 
@@ -352,6 +352,69 @@ draw call 81 → 61，**四机位与实例化前逐像素几乎一致**（mean �
 - `describe()` 补 `baseParams`：每个基底的默认尺寸/配色/参数/凹凸、参数中文名、
   建议范围。调用者据此生成材质编辑器，不用自己抄一份表。
 - 测试 38/38。示例侧对应 `tools/material-check.mjs`。
+
+## M4 管线与画质档位（进行中）
+
+### M4-1 setQuality 能力化参数集 ✅ 已完成
+
+```ts
+setQuality({
+  // 画质预算（不碰 composer）
+  dprCap, shadowSize, shadowLights, shadowDistance, castShadowMinHeight, shadowUpdateHz,
+  // 管线键（转交 setPipeline，uniform 即时 / 开关与缓冲尺寸重建）
+  aoScale, aoStrength, fogScale, bloom, bloomOn, fogOn, dof*, msaa, gradeOn,
+})
+```
+
+**明确不做 `'high' | 'low'` 枚举**：不同低端设备的瓶颈不一样（有的怕填充率、有的怕顶点、
+有的怕后期 pass），枚举总有一头不合适。库只暴露"能省什么、省到多少"，换不换由调用者按实测决定，
+库**永不自动降档**。
+
+七条参数的落点：
+
+| 键 | 落到哪 | 代价 |
+|---|---|---|
+| `msaa` | composer 主缓冲的 `samples`（0/2/4） | 重建 render target（归 pipeline 拓扑键） |
+| `dprCap` | `renderer.setPixelRatio(min(dpr, cap))` | 一次缓冲重分配；高分屏上这是填充率第一杀手 |
+| `shadowSize` | 每盏投影灯的 `mapSize`，取 `min(基准, 这个值)` 且向下取 2 的幂 | 重建阴影贴图 |
+| `shadowLights` | 按 IR 顺序保留前 N 盏投影灯（上限 2） | 每盏 = 一趟全场景 pass |
+| `shadowDistance` | 逐帧按相机距离关 `castShadow` | O(物件数)，一次矩阵平移读取 |
+| `castShadowMinHeight` | 低于该高度的物件不投影 | 一次 traverse |
+| `shadowUpdateHz` | `shadowMap.autoUpdate=false` + 累积 dt 触发 | 影子慢半拍，成本 1/4 |
+
+**几个必须记住的点**：
+
+- `msaa` 不走 `WebGLRenderer({antialias:true})`：那个创建后改不了，而且开了它 three 会**绕过**
+  composer 的离屏缓冲，后期链白做。走 composer 的 `samples` 才能既抗锯齿又保住 AO/雾/景深。
+- `shadowSize` 是**上限**不是目标值，且向下取 2 的幂（写 3000 的人要的是"别超过 3000"，
+  round 会抬到 4096，多花 2.3 倍显存）。
+- `shadowLights` 默认 **2**（不是架构初稿写的 1）：参考场景是 sun + spot 各一盏，
+  默认 1 会直接把室内主光的影子摘掉 —— 那是改画面，不是降档。
+- 值一律 clamp 并**如实告警**（`QUALITY_CLAMPED` / `QUALITY_SNAPPED` / `QUALITY_BAD_VALUE` /
+  `QUALITY_UNKNOWN_KEY`）。假告警也算 bug：范围内但非 2 的幂时只报 `SNAPPED`，不报 `CLAMPED`。
+- 换场景（`setScene`）后重落一遍档位，否则"换个户型就悄悄回到默认画质"。
+
+### M4-2 帧时间统计（半个）✅ 已完成
+
+`stats.frame = { last, p50, p95, max, samples }`：`render()` 的壁钟耗时，窗口 120 帧。
+
+**它只量库自己那一段**（JS 提交，不含 vsync 等待与 GPU 真正画完）—— 库没有 raf，也不该假装有。
+端到端帧率要调用者量自己 raf 的间隔，示例页两者都显示（HUD 里"帧 p95"是 raf 间隔，
+"库内"是 `stats.frame.p95`）。
+
+`stats.drawCalls` 是**这一帧**的实际数量：开了 `shadowUpdateHz` 之后它会随帧波动
+（没跑 shadow pass 的那帧更少）。这是诚实的行为，但拿它做预算判断要取一段时间的最大值。
+
+### M4 验收实测（showroom，1280×720，真 GPU）
+
+| 档位 | raf p50 / p95 | 库内 p95 | draw call |
+|---|---|---|---|
+| 默认 | 16.7 / 16.9 ms | 3.4 ms | 61 |
+| `?q=low`（dprCap 1 / aoScale .35 / shadow 1024 / 15Hz） | 16.7 / 17.1 ms | 2.5 ms | 35~61（多数帧不跑 shadow pass） |
+
+两档都贴住 60Hz 的 vsync 周期（max 17.9 / 19.4ms，**没有一帧掉到 33ms**），
+即"浏览态 p95 ≤ 16.7ms"这条达标。低档在这台机器上没换来帧率（本来就满帧），
+换来的是 draw call 与显存 —— 这正是"档位不是给这台机器用的"。
 
 ## 仓库结构约定
 

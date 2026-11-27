@@ -392,6 +392,21 @@ setQuality({ msaa, aoScale, aoStrength, fogScale, bloom, dof,
 
 不做 `'high'|'low'` 这种黑盒枚举——不同低端设备的瓶颈不一样（有的怕填充，有的怕顶点），枚举档位总有一档不合适。**库不做自动降档**，只暴露 `stats`（draw call / 帧耗时 / 顶点数 / 显存估算）让调用者自己决定何时换档。
 
+> **M4-1 落地情况**：`setQuality` 已实现，键与初稿一致（`msaa` / `dprCap` / `shadowSize` /
+> `shadowLights` / `shadowDistance` / `castShadowMinHeight` / `shadowUpdateHz`），
+> 管线键同时收进同一个入口（转交 `setPipeline`），所以调用者不必记两个 API。
+>
+> 三处与初稿的偏差，都是实测逼出来的：
+>
+> 1. **`msaa` 走 composer 主缓冲的 `samples`**，不是 `WebGLRenderer({antialias:true})`。
+>    后者创建后改不了，而且开了它 three 会绕过 composer 的离屏缓冲 —— 后期链直接失效。
+> 2. **`shadowLights` 默认 2**（初稿写 1）。参考场景是 sun + spot 各一盏，默认 1 会把
+>    室内主光的影子摘掉；那已经是改画面，不是降档。
+> 3. **`shadowSize` 是上限且向下取 2 的幂**。它不是"我要 3000"，而是"别超过 3000"。
+>
+> 一条新加的观察：`stats.drawCalls` 在开了 `shadowUpdateHz` 之后会随帧波动（没跑 shadow pass
+> 的那一帧更少）。这仍然是对的（它就是这一帧的数），但"预算判断"要取一段时间最大值。
+
 ### 7.7 动画通道
 
 > **v1 不做骨骼与变形。** 家装场景里基本没有角色，素材侧也一个骨骼样本都没有——没有样本的能力等于无法验证。

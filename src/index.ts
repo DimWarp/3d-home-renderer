@@ -9,8 +9,10 @@ export type { HomeRendererOptions, RenderTarget } from './core/HomeRenderer.js';
 export type {
   PipelineParams,
 } from './pipeline/createPipeline.js';
+export type { QualityParams, QualityInput } from './core/quality.js';
+export { DEFAULT_QUALITY, QUALITY_RANGES, splitQuality } from './core/quality.js';
 export type { TransformPatch } from './build/buildScene.js';
-export type { PatchOp, MaterialParamsPatch } from './build/patch.js';
+export type { PatchOp, MaterialParamsPatch, OverrideParams } from './build/patch.js';
 export type {
   DescribeResult, ParamSchema, ParamScope, ParamAffects, ParamType,
 } from './query/describe.js';

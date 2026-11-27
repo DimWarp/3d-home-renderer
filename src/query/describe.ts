@@ -8,6 +8,7 @@
 import {
   DEFAULT_PIPELINE, type PipelineParams,
 } from '../pipeline/createPipeline.js';
+import { DEFAULT_QUALITY, QUALITY_RANGES, type QualityParams } from '../core/quality.js';
 import { BASES, BASE_ALIASES, resolveBase, type BaseDef } from '../materials/surface/bases.js';
 
 export type ParamScope = 'material' | 'instance' | 'overlay' | 'render' | 'scene';
@@ -74,9 +75,12 @@ const CAPABILITIES: Record<string, 0 | 1> = {
      但已经有 overlay 挂载点，调用者可以自己把线框挂进渲染场景 */
   selection: 0,
   overlay: 1,
-  /* 库自建上下文时 antialias:false；注入 renderer 时由调用者决定 */
-  msaa: 0,
-  instancing: 0,
+  /* M4：composer 主缓冲带 samples，运行时可切 0/2/4 */
+  msaa: 1,
+  /* M4：setQuality 的画质档位（像素比上限 + 阴影预算） */
+  quality: 1,
+  /* M3-3：同几何同材质的物件并成 InstancedMesh */
+  instancing: 1,
   sheen: 0,
   clearcoat: 0,
   triplanar: 0,
@@ -110,7 +114,54 @@ function materialParams(bases: string[]): ParamSchema[] {
   ];
 }
 
-export function describeRenderer(current: PipelineParams = DEFAULT_PIPELINE): DescribeResult {
+/** `setQuality` 的画质档位：像素比与阴影预算。改它们不重建 composer，但会重建一次阴影贴图 */
+function qualityParams(q: QualityParams): ParamSchema[] {
+  const r = (k: keyof QualityParams) => QUALITY_RANGES[k];
+  return [
+    {
+      key: 'quality.dprCap', label: '像素比上限', group: '画质', type: 'float',
+      def: q.dprCap, min: r('dprCap')[0], max: r('dprCap')[1], step: 0.25,
+      scope: 'render', affects: 'uniform', cost: 'medium',
+      note: '0 = 不设限。高分屏上这是填充率的第一杀手（2 → 4 倍像素）',
+    },
+    {
+      key: 'quality.shadowSize', label: '阴影贴图上限', group: '画质', type: 'int',
+      def: q.shadowSize, min: r('shadowSize')[0], max: r('shadowSize')[1], step: 512,
+      options: ['512', '1024', '2048', '4096'],
+      scope: 'render', affects: 'uniform', cost: 'medium',
+      note: '取 2 的幂，且只降不升：太阳基准 2048、聚光 1024',
+    },
+    {
+      key: 'quality.shadowLights', label: '投影灯预算', group: '画质', type: 'int',
+      def: q.shadowLights, min: r('shadowLights')[0], max: r('shadowLights')[1], step: 1,
+      scope: 'render', affects: 'uniform', cost: 'expensive',
+      note: '每盏投影灯 = 一趟全场景 pass。超出预算的灯会关掉 castShadow',
+    },
+    {
+      key: 'quality.shadowDistance', label: '投影距离', group: '画质', type: 'float',
+      def: q.shadowDistance, min: r('shadowDistance')[0], max: r('shadowDistance')[1], step: 1,
+      unit: 'm', scope: 'render', affects: 'uniform', cost: 'cheap',
+      note: '0 = 不限。按相机距离逐帧判，拖完不重算场景',
+    },
+    {
+      key: 'quality.castShadowMinHeight', label: '投影最小高度', group: '画质', type: 'float',
+      def: q.castShadowMinHeight, min: r('castShadowMinHeight')[0], max: r('castShadowMinHeight')[1],
+      step: 0.05, unit: 'm', scope: 'render', affects: 'uniform', cost: 'cheap',
+      note: '低于这个高度的物件不投影（小摆件的影子看不见，却要跑顶点）',
+    },
+    {
+      key: 'quality.shadowUpdateHz', label: '阴影更新频率', group: '画质', type: 'float',
+      def: q.shadowUpdateHz, min: r('shadowUpdateHz')[0], max: r('shadowUpdateHz')[1], step: 1,
+      unit: 'Hz', scope: 'render', affects: 'uniform', cost: 'cheap',
+      note: '0 = 每帧。动画/拖动期间降到 15 几乎看不出差别，成本只剩 1/4',
+    },
+  ];
+}
+
+export function describeRenderer(
+  current: PipelineParams = DEFAULT_PIPELINE,
+  currentQuality: QualityParams = DEFAULT_QUALITY,
+): DescribeResult {
   const bases = [...new Set([
     ...Object.keys(BASES),
     ...Object.keys(BASE_ALIASES).filter(n => resolveBase(n) !== null),
@@ -184,6 +235,13 @@ export function describeRenderer(current: PipelineParams = DEFAULT_PIPELINE): De
       def: current.bloomScale, min: 0.25, max: 1, step: 0.05,
       scope: 'render', affects: 'regroup', cost: 'medium',
     },
+    {
+      key: 'pipeline.msaa', label: 'MSAA', group: '管线', type: 'int',
+      def: current.msaa, min: 0, max: 4, step: 2, options: ['0', '2', '4'],
+      scope: 'render', affects: 'regroup', cost: 'expensive',
+      note: 'composer 主缓冲的采样数；改它要重建 render target（不是 renderer 的 antialias，那个创建后改不了）',
+    },
+    ...qualityParams(currentQuality),
     ...materialParams(bases),
   ];
 
