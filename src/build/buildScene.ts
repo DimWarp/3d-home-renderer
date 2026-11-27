@@ -5,10 +5,11 @@
  * 合批单独做、并用"开/关合批两图应当一致"来验——否则画面不对时分不清是谁的问题。
  */
 import {
-  AmbientLight, Box3, Color, DirectionalLight, Group, HemisphereLight, InstancedMesh, Matrix4,
-  Mesh, Object3D, PointLight, SpotLight, Vector3, type BufferGeometry, type Material,
+  AmbientLight, Box3, Color, DirectionalLight, Group, HemisphereLight,
+  InstancedBufferAttribute, InstancedMesh, Matrix4,
+  Mesh, Object3D, PointLight, SpotLight, Vector3, BufferGeometry, type Material,
 } from 'three';
-import type { NormalizedIR, Warning } from '../ir/normalize.js';
+import { DEFAULT_MATERIAL, type NormalizedIR, type Warning } from '../ir/normalize.js';
 import { createMaterial } from '../materials/createMaterial.js';
 import { createTexturePool, type TexturePool } from '../materials/texturePool.js';
 
@@ -32,6 +33,14 @@ export interface BuiltScene {
    * —— 否则 `stats` 会一直报"拆组前的数"，那是最容易骗到调用者的谎报。
    */
   counters: { meshes: number; instances: number };
+  /**
+   * 按物件自己的槽位描述符新建一套**独占**材质（拆组 / 独立化用）。
+   *
+   * 为什么不能沿用组里那个材质：组内材质是共享的，写它的 uniform 会污染同组其他件。
+   * 如果这一件在快路组里，颜色/粗糙度/金属度来自 attribute，这里把它们取回来烤进材质
+   * —— 摘出来之后的样子必须和摘之前一模一样。新材质登记在 patchMats 里，随场景释放。
+   */
+  makePrivateMaterials(id: string): Material[] | null;
   /** 每个资产的单位/轴向修正，setTransforms 要把 item.matrix × fix 写回 mesh */
   fixes: Map<string, Matrix4>;
   /** patch 用：每个物件的 uvMeters（换材质时要按同样的物理尺度铺） */
@@ -61,6 +70,13 @@ export interface ItemHandle {
   /** 在实例组里的下标；-1 表示它就是独立 Mesh */
   instance: number;
   group: InstancedGroup | null;
+  /** 共享的源几何（拆组时用它，别用组里那份带实例属性的包装几何） */
+  geometry: BufferGeometry;
+  /** 每个槽的 IR 材质 id（拆组/独立化时按它重建材质） */
+  matIds: (string | null)[];
+  uvMeters: [number, number];
+  /** 材质是不是这一件独占的（拆过组、或 setOverrides 独立化过） */
+  privateMats: boolean;
 }
 
 export interface InstancedGroup {
@@ -68,6 +84,13 @@ export interface InstancedGroup {
   mesh: InstancedMesh;
   /** 实例下标 → 物件 id（换位置后要跟着改） */
   owners: string[];
+  /**
+   * 哪些维度由逐实例属性给（材质里那几项已中性化）。
+   * `false` 的维度数值烤在材质里，改它必须拆组 —— 只看一个 `fast` 布尔会出错：
+   * 基底材料的粗糙度是基底算出来的（`h3dRough` 直接替换 `roughnessFactor`），
+   * 材质上的 roughly 根本不参与，再乘一次就会把墙变薄雾。
+   */
+  fast: { color: boolean; roughness: boolean; metalness: boolean };
 }
 
 export interface TransformPatch {
@@ -77,6 +100,26 @@ export interface TransformPatch {
 }
 
 const DEG = Math.PI / 180;
+const WHITE = new Color(1, 1, 1);
+
+/**
+ * 给实例组用的几何：**共享** position / normal / uv / index，只额外挂一个逐实例的 `aSurf`。
+ *
+ * 为什么不在源几何上直接加 attribute：一份几何会被多个组（甚至普通 Mesh）共用，
+ * 挂上去就互相串了。也不能 `clone()` —— 那会把顶点数组整份复制一遍（高模上就是几十兆）。
+ * 这里只新建壳对象，属性对象是同一份引用，GPU 上仍然只有一份 buffer。
+ */
+function groupGeometry(src: BufferGeometry, capacity: number): BufferGeometry {
+  const g = new BufferGeometry();
+  for (const [name, attr] of Object.entries(src.attributes)) {
+    if (attr) g.setAttribute(name, attr);
+  }
+  if (src.index) g.setIndex(src.index);
+  for (const gr of src.groups) g.addGroup(gr.start, gr.count, gr.materialIndex);
+  const surf = new Float32Array(capacity * 3).fill(1);
+  g.setAttribute('aSurf', new InstancedBufferAttribute(surf, 3));
+  return g;
+}
 
 /** 方位角/仰角（度）→ 单位方向向量 */
 export function directionFromAngles(azimuthDeg: number, elevationDeg: number): Vector3 {
@@ -93,11 +136,6 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
   const root = new Group();
   root.name = 'home-renderer/scene';
 
-  /* ── 贴图 ─────────────────────────────────────────── */
-  const textures = createTexturePool(ir.textures);
-
-  /* ── 材质 ─────────────────────────────────────────── */
-  const matCache = new Map<string, Material>();
   /** UV 0~1 跨越多少米：优先用调用者声明的，缺省按包围盒最大的两个边推断 */
   const uvMetersOf = (asset: NonNullable<ReturnType<typeof ir.assets.get>>): [number, number] => {
     if (asset.uvMeters) return asset.uvMeters;
@@ -109,12 +147,56 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
     return [Math.max(d[0] ?? 1, 1e-3), Math.max(d[1] ?? 1, 1e-3)];
   };
 
+  /* ── 贴图 ─────────────────────────────────────────── */
+  const textures = createTexturePool(ir.textures);
+
+  /* ── 材质 ───────────────────────────────────────────
+     两种变体，按"能不能逐实例给参数"区分：
+
+     - `plain`：颜色/粗糙度/金属度都烤进材质（单体物件的路径，与没做实例化时一致）
+     - `inst`：这三项中性化（白 / 1 / 1），真实值走 `instanceColor` 与 `aSurf` 属性，
+       于是"同款不同色"的两件能进同一个实例组，拖颜色滑杆也只改自己那一行。
+
+     中性化有前提：**这一件自己各个槽的颜色/粗糙度/金属度必须一致**（一个实例只有一个颜色），
+     且不能是 `tint:'replace'`（那种材质的颜色就是覆盖语义，不能被中性化）。不满足就退回 `plain`，
+     颜色进组键 —— 宁可多一个组，也不能让"2 号槽红、5 号槽灰"被渲染成一个色。 */
+  const matCache = new Map<string, Material>();
+
+  const descFor = (id: string | null) => (id ? ir.materials.get(id) : undefined) ?? DEFAULT_MATERIAL('__default');
+
+  const needsUvOf = (desc: typeof ir.materials extends Map<string, infer M> ? M : never) =>
+    desc.base !== 'generic' || desc.surface !== null || desc.pattern !== null
+    || [desc.map, desc.normal?.map, desc.orm?.map, desc.ao?.map]
+      .some((tid) => !!tid && !!ir.textures.get(tid)?.size);
+
+  type FastDims = { color: boolean; roughness: boolean; metalness: boolean };
+
+  const materialVariant = (id: string | null, uv: [number, number], inst: boolean, fast?: FastDims): Material => {
+    const desc = descFor(id);
+    const scale = needsUvOf(desc) ? `|${uv[0].toFixed(3)}x${uv[1].toFixed(3)}` : '';
+    /* 变体要进键：同一个描述符在"单体 / 实例未中性化 / 各维中性化组合"下是不同的材质 */
+    const mode = fast ? `i${fast.color ? 'c' : ''}${fast.roughness ? 'r' : ''}${fast.metalness ? 'm' : ''}:` : '';
+    const key = `${mode}${id ?? '__default'}${scale}`;
+    const hit = matCache.get(key);
+    if (hit) return hit;
+    const src = fast
+      ? {
+          ...desc,
+          color: fast.color ? '#ffffff' : desc.color,
+          roughness: fast.roughness ? 1 : desc.roughness,
+          metalness: fast.metalness ? 1 : desc.metalness,
+        }
+      : desc;
+    const mat = createMaterial(src, uv, textures, inst);
+    mat.userData.h3dFast = fast ?? null;
+    matCache.set(key, mat);
+    return mat;
+  };
+
   /* ── 物件 ───────────────────────────────────────────
      先分组、后建对象：几何 + 整套槽位材质 + 阴影标志都相同的物件合进一个
      InstancedMesh，draw call 从 N 降到 1（多槽几何是"每组 1 次"，不是每物件一次）。
-
-     只有 1 件的组仍然用普通 Mesh：包一层 InstancedMesh 只多一次矩阵间接，
-     却要给 patch / setTransforms 多铺一条分支，还可能把"单件"的语义搅乱。 */
+     只有 1 件的组仍然用普通 Mesh。 */
   const tmp = new Matrix4();
   const fix = new Matrix4();
   const objects = new Map<string, Mesh>();
@@ -123,71 +205,63 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
   const fixes = new Map<string, Matrix4>();
   const uvByItem = new Map<string, [number, number]>();
   const patchMats = new Map<string, Material>();
-  /* 用可变计数器 + getter 暴露：patch 拆组会改变 mesh / 实例数，counts 不能是快照 */
   const stat = { meshes: 0, objectCount: 0, instances: 0, triangles: 0 };
 
-  /** 组键：几何 + 每个槽的材质（含 uvMeters 派生）+ 阴影标志 */
-  interface Bucket {
-    key: string;
-    geometry: BufferGeometry;
-    material: Material | Material[];
-    entries: { id: string; world: Matrix4 }[];
-  }
-  const buckets = new Map<string, Bucket>();
-
-  const materialFor = (id: string | null, uvMeters: [number, number]): { mat: Material; key: string } => {
-    const desc = id ? ir.materials.get(id) : undefined;
-    const physicalMap = !!desc && [desc.map, desc.normal?.map, desc.orm?.map, desc.ao?.map]
-      .some((tid) => !!tid && !!ir.textures.get(tid)?.size);
-    const needsUv = !!desc
-      && (desc.base !== 'generic' || desc.surface !== null || desc.pattern !== null || physicalMap);
-    const key = needsUv
-      ? `${id}|${uvMeters[0].toFixed(3)}x${uvMeters[1].toFixed(3)}`
-      : (id ?? '__default');
-    const hit = matCache.get(key);
-    if (hit) return { mat: hit, key };
-    const mat = createMaterial(
-      desc ?? {
-        id: '__default', base: 'generic', bump: { scale: 22, amount: 0, aspect: [1, 1, 1] }, surface: null,
-        pattern: null, map: null, color: '#cccccc', tint: 'multiply', roughness: 1, metalness: 0,
-        normal: null, orm: null, ao: null, emissive: { color: '#000', map: null, intensity: 0 },
-        alpha: 'opaque', alphaCutoff: 0.5, doubleSided: false, defaultOverlay: null,
-      },
-      uvMeters,
-      textures,
-    );
-    matCache.set(key, mat);
-    return { mat, key };
-  };
-
-  /* 先把材质预备好（分组要看材质身份），再决定谁进组、谁单独成 Mesh */
-  const prepared: {
+  interface Prep {
     id: string;
     item: typeof ir.items[number];
     geometry: BufferGeometry;
-    material: Material | Material[];
-    matKeys: string[];
-    transparent: boolean;
-    world: Matrix4;
+    matIds: (string | null)[];
     uvMeters: [number, number];
-    triangles: number;
-  }[] = [];
+    world: Matrix4;
+    /** 每个维度单独判断能不能走逐实例属性 */
+    fast: { color: boolean; roughness: boolean; metalness: boolean };
+    /** 有程序化基底 / 拼缝 / 细节的材质，"粗糙度"由基底算，材质上的值不参与 */
+    hasBase: boolean;
+    color: Color;
+    roughness: number;
+    metalness: number;
+  }
 
+  const prepared: Prep[] = [];
   for (const item of ir.items) {
     const asset = ir.assets.get(item.asset);
     if (!asset) continue;
 
     const slots = Math.max(1, asset.slots);
     const uvMeters = uvMetersOf(asset);
-    const mats: Material[] = [];
-    const matKeys: string[] = [];
-    for (let s = 0; s < slots; s++) {
-      const r = materialFor(item.materials[s] ?? null, uvMeters);
-      mats.push(r.mat);
-      matKeys.push(r.key);
-    }
+    const matIds: (string | null)[] = [];
+    let sameColor = true;
+    let sameRough = true;
+    let sameMetal = true;
+    let noReplace = true;
+    let hasBase = false;
+    let color: Color | null = null;
+    let roughness = 0;
+    let metalness = 0;
 
-    // 世界矩阵 = item.matrix × 单位/轴向修正
+    for (let s = 0; s < slots; s++) {
+      const id = item.materials[s] ?? null;
+      matIds.push(id);
+      const d = descFor(id);
+      if (d.tint === 'replace') noReplace = false;
+      if (d.base !== 'generic' || d.surface !== null || d.pattern !== null) hasBase = true;
+      const c = new Color(d.color);
+      if (!color) { color = c; roughness = d.roughness; metalness = d.metalness; }
+      else {
+        if (c.getHex() !== color.getHex()) sameColor = false;
+        if (d.roughness !== roughness) sameRough = false;
+        if (d.metalness !== metalness) sameMetal = false;
+      }
+    }
+    const fast = {
+      /* tint:'replace' 的颜色就是覆盖语义，中性化会把"刷成纯白"变成"刷成白加原色" */
+      color: sameColor && noReplace,
+      /* 基底自己写 roughnessFactor，材质上那个数被丢掉 —— 这一维不能中性化 */
+      roughness: sameRough && !hasBase,
+      metalness: sameMetal,
+    };
+
     fix.fromArray(asset.fix as number[]);
     fixes.set(item.id, fix.clone());
     tmp.fromArray(item.matrix).multiply(fix);
@@ -199,31 +273,59 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
       id: item.id,
       item,
       geometry: asset.geometry,
-      material: mats.length === 1 ? mats[0]! : mats,
-      matKeys,
-      /* 透明件不进实例组：必须按距离远→近排序，组内没法单独排（架构 §7.3） */
-      transparent: mats.some((m) => m.transparent),
-      world: tmp.clone(),
+      matIds,
       uvMeters,
-      triangles: asset.triangles,
+      world: tmp.clone(),
+      fast,
+      hasBase,
+      color: color ?? new Color('#cccccc'),
+      roughness,
+      metalness,
     });
   }
 
+  /** 组键：几何 + 每个槽的材质 + （不能走属性的维度就写死数值）+ 阴影标志 */
+  interface Bucket {
+    key: string;
+    geometry: BufferGeometry;
+    matIds: (string | null)[];
+    uvMeters: [number, number];
+    fast: { color: boolean; roughness: boolean; metalness: boolean };
+    entries: { id: string; world: Matrix4; color: Color; rough: number; metal: number }[];
+  }
+  const buckets = new Map<string, Bucket>();
+
   for (const p of prepared) {
-    const shareable = p.item.visible && !p.transparent;
+    const shareable = p.item.visible && !p.matIds.some((id) => descFor(id).alpha === 'blend');
     if (shareable) {
-      const key = `${p.id && ''}${p.item.asset}|${p.matKeys.join(',')}|${
-        p.item.castShadow ? 1 : 0}${p.item.receiveShadow ? 1 : 0}`;
+      /* 不能走属性的维度，数值写进键里 —— 否则"同款不同粗糙度"的两件会被并进一组 */
+      const dim = (id: string | null, on: boolean, pick: (d: ReturnType<typeof descFor>) => string) =>
+        (on ? '*' : pick(descFor(id)));
+      const slotKey = p.matIds.map((id) => [
+        id ?? '_',
+        dim(id, p.fast.color, (d) => String(d.color)),
+        dim(id, p.fast.roughness, (d) => String(d.roughness)),
+        dim(id, p.fast.metalness, (d) => String(d.metalness)),
+      ].join('@')).join(',');
+      const mode = `${p.fast.color ? 'c' : '-'}${p.fast.roughness ? 'r' : '-'}${p.fast.metalness ? 'm' : '-'}`;
+      const key = `${mode}|${p.item.asset}|${slotKey}|${p.item.castShadow ? 1 : 0}${p.item.receiveShadow ? 1 : 0}`;
       let b = buckets.get(key);
       if (!b) {
-        b = { key, geometry: p.geometry, material: p.material, entries: [] };
+        b = {
+          key, geometry: p.geometry, matIds: p.matIds, uvMeters: p.uvMeters, fast: p.fast, entries: [],
+        };
         buckets.set(key, b);
       }
-      b.entries.push({ id: p.id, world: p.world });
+      b.entries.push({ id: p.id, world: p.world, color: p.color, rough: p.roughness, metal: p.metalness });
       continue;
     }
     /* 不可见或半透明的：单独成 Mesh，行为与"没做实例化"时完全一致 */
-    const mesh = new Mesh(p.geometry, p.material);
+    singleMesh(p);
+  }
+
+  function singleMesh(p: Prep): Mesh {
+    const mats = p.matIds.map((id) => materialVariant(id, p.uvMeters, false));
+    const mesh = new Mesh(p.geometry, mats.length === 1 ? mats[0]! : mats);
     mesh.name = p.id;
     mesh.matrixAutoUpdate = false;
     mesh.matrix.copy(p.world);
@@ -234,49 +336,61 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
     mesh.userData.dynamic = p.item.dynamic;
     root.add(mesh);
     objects.set(p.id, mesh);
-    items.set(p.id, { mesh, instance: -1, group: null });
+    items.set(p.id, {
+      mesh,
+      instance: -1,
+      group: null,
+      geometry: p.geometry,
+      matIds: p.matIds.slice(),
+      uvMeters: p.uvMeters,
+      privateMats: false,
+    });
     stat.meshes++;
+    return mesh;
   }
 
   for (const b of buckets.values()) {
     if (b.entries.length === 1) {
       /* 凑不齐 2 件的组：还是普通 Mesh，别为省 0 个 draw call 加一层间接 */
-      const e = b.entries[0]!;
-      const p = prepared.find((x) => x.id === e.id)!;
-      const mesh = new Mesh(b.geometry, b.material);
-      mesh.name = e.id;
-      mesh.matrixAutoUpdate = false;
-      mesh.matrix.copy(e.world);
-      mesh.matrixWorldNeedsUpdate = true;
-      mesh.visible = p.item.visible;
-      mesh.castShadow = p.item.castShadow;
-      mesh.receiveShadow = p.item.receiveShadow;
-      mesh.userData.dynamic = p.item.dynamic;
-      root.add(mesh);
-      objects.set(e.id, mesh);
-      items.set(e.id, { mesh, instance: -1, group: null });
-      stat.meshes++;
+      singleMesh(prepared.find((x) => x.id === b.entries[0]!.id)!);
       continue;
     }
 
-    const inst = new InstancedMesh(b.geometry, b.material, b.entries.length);
+    const fast = b.fast;
+    const mats = b.matIds.map((id) => materialVariant(id, b.uvMeters, true, fast));
+    const geometry = groupGeometry(b.geometry, b.entries.length);
+    const inst = new InstancedMesh(geometry, mats.length === 1 ? mats[0]! : mats, b.entries.length);
     inst.name = `h3d-inst:${b.entries.length}`;
     inst.matrixAutoUpdate = false;
     const p0 = prepared.find((x) => x.id === b.entries[0]!.id)!;
     inst.castShadow = p0.item.castShadow;
     inst.receiveShadow = p0.item.receiveShadow;
     inst.userData.dynamic = p0.item.dynamic;
+    inst.userData.h3dFast = fast;
 
-    /* 组对象必须整组共用同一个引用：patch 拆组时要靠 indexOf 找到它 */
+    const surf = geometry.getAttribute('aSurf') as InstancedBufferAttribute;
     const owners: string[] = [];
-    const group: InstancedGroup = { key: b.key, mesh: inst, owners };
+    const group: InstancedGroup = { key: b.key, mesh: inst, owners, fast };
     b.entries.forEach((e, i) => {
       inst.setMatrixAt(i, e.world);
+      /* 哪一维中性化了才写哪一维；没中性化的维度写"单位值"，让材质里的数值照常生效 */
+      inst.setColorAt(i, fast.color ? e.color : WHITE);
+      surf.setXYZ(i, fast.roughness ? e.rough : 1, fast.metalness ? e.metal : 1, 1);
       owners.push(e.id);
-      items.set(e.id, { mesh: inst, instance: i, group });
+      items.set(e.id, {
+        mesh: inst,
+        instance: i,
+        group,
+        geometry: b.geometry,
+        matIds: b.matIds.slice(),
+        uvMeters: b.uvMeters,
+        privateMats: false,
+      });
     });
     inst.count = b.entries.length;
     inst.instanceMatrix.needsUpdate = true;
+    inst.instanceColor!.needsUpdate = true;
+    surf.needsUpdate = true;
     /* 实例的包围盒不跟着 setTransforms 自动更新；关掉视锥剔除，别让它"整组消失"。
        阴影相机贴合要用 boundingBox，这里先算一遍。 */
     inst.frustumCulled = false;
@@ -288,6 +402,7 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
     stat.meshes++;
     stat.instances += b.entries.length;
   }
+
 
   /* ── 灯 ───────────────────────────────────────────── */
   const lights = new Group();
@@ -362,6 +477,33 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
     items,
     groups,
     counters: stat,
+    makePrivateMaterials(id: string) {
+      const handle = items.get(id);
+      if (!handle) return null;
+      const inst = handle.group ? (handle.mesh as InstancedMesh) : null;
+      const over: { color?: string; roughness?: number; metalness?: number } = {};
+      if (inst && handle.group) {
+        const f = handle.group.fast;
+        /* 只把"确实由属性给"的维度取回来；其余维度的数值本来就在材质里，取回来反而会丢 */
+        if (f.color) {
+          const c = new Color();
+          inst.getColorAt(handle.instance, c);
+          over.color = `#${c.getHexString()}`;
+        }
+        if (f.roughness || f.metalness) {
+          const surf = inst.geometry.getAttribute('aSurf') as InstancedBufferAttribute;
+          if (f.roughness) over.roughness = surf.getX(handle.instance);
+          if (f.metalness) over.metalness = surf.getY(handle.instance);
+        }
+      }
+      return handle.matIds.map((mid, i) => {
+        const desc = descFor(mid);
+        const src = Object.keys(over).length ? { ...desc, ...over } : desc;
+        const mat = createMaterial(src, handle.uvMeters, textures);
+        patchMats.set(`priv:${id}:${i}:${patchMats.size}`, mat);
+        return mat;
+      });
+    },
     patchMats,
     textures,
     materialCount: () => matCache.size + patchMats.size,

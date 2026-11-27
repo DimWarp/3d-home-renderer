@@ -68,7 +68,8 @@ const CAPABILITIES: Record<string, 0 | 1> = {
   patch: 1,
   /* M2-4：颜色 / 法线 / ORM / 自发光 四路贴图，按 id 引用 `ir.textures` */
   textures: 1,
-  overrides: 0,
+  /* M3-4：颜色 / 粗糙度 / 金属度可逐实例给，不拆组（前提见 roadmap 的维度表） */
+  overrides: 1,
   /* 选中态仍然没有：库不替调用者判断"什么被选中"。
      但已经有 overlay 挂载点，调用者可以自己把线框挂进渲染场景 */
   selection: 0,

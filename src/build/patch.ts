@@ -10,7 +10,10 @@
  * 库不 dispose 被换下来的旧材质：同一个材质可能还被别的物件用着（材质是共享的）。
  * 全部替换物由场景 dispose 统一释放，代价是"试过的组合会占着显存"，编辑会话里可接受。
  */
-import { Matrix4, Mesh, type InstancedMesh, type Material } from 'three';
+import {
+  Color, InstancedBufferAttribute, Matrix4, Mesh,
+  type InstancedMesh, type Material, type MeshStandardMaterial,
+} from 'three';
 import { normalizeMaterial, DEFAULT_MATERIAL, type Warning } from '../ir/normalize.js';
 import type { IRMaterial } from '../ir/types.js';
 import { createMaterial } from '../materials/createMaterial.js';
@@ -39,6 +42,16 @@ export interface MaterialParamsPatch {
   seamTint?: number;
   seamAmount?: number;
 }
+
+/** 逐实例参数覆盖。**整件**生效（不是单槽）—— 一个实例只有一个颜色/粗糙度/金属度 */
+export interface OverrideParams {
+  color?: string | number;
+  roughness?: number;
+  metalness?: number;
+}
+
+/** 只影响这三项的补丁可以走逐实例属性，不用拆组 */
+const OVERRIDE_KEYS = new Set(['color', 'roughness', 'metalness']);
 
 export type PatchOp =
   | { op: 'visible'; id: string; visible: boolean }
@@ -205,7 +218,17 @@ function detach(built: BuiltScene, id: string): Mesh | null {
   mesh.visible = true;
   built.root.add(mesh);
   built.objects.set(id, mesh);
-  built.items.set(id, { mesh, instance: -1, group: null });
+  /* 拆组后的材质必须是这一件独占的，否则 materialParams 会顺着共享材质污染同组其他件。
+     所以这里按物件自己的槽位描述符重建一套 —— 并保留拆组前的逐实例颜色/粗糙度。 */
+  const own = built.makePrivateMaterials(id);
+  if (own) mesh.material = own.length === 1 ? own[0]! : own;
+  built.items.set(id, {
+    ...handle,
+    mesh,
+    instance: -1,
+    group: null,
+    privateMats: true,
+  });
   built.counters.meshes++;
   built.counters.instances--;
 
@@ -217,6 +240,80 @@ function detach(built: BuiltScene, id: string): Mesh | null {
     if (i >= 0) built.groups.splice(i, 1);
   }
   return mesh;
+}
+
+/**
+ * 逐实例参数覆盖（M3-4）：写 `instanceColor` 与 `aSurf`，**不拆组、不重建、不重编译**。
+ *
+ * 前提是这一件在"快路组"里（组内材质已中性化）。不在快路里就走"独立化"：
+ * 先从组里摘出来，再给它一套独占材质 —— 因为组内材质是共用的，
+ * 直接改它会把同组其他件一起改掉。
+ */
+export function applyOverrides(
+  built: BuiltScene | null,
+  list: readonly { id: string; params?: OverrideParams }[],
+  warn: WarnFn,
+): Warning[] {
+  const out: Warning[] = [];
+  const emit: WarnFn = (w) => { out.push(w); warn(w); };
+  if (!built || !list?.length) return out;
+
+  for (const o of list) {
+    if (!o || typeof o.id !== 'string') {
+      push(emit, 'OVERRIDE_BAD_ID', 'setOverrides', '覆盖项缺 id');
+      continue;
+    }
+    const handle = built.items.get(o.id);
+    if (!handle) {
+      push(emit, 'OVERRIDE_UNKNOWN_ID', `setOverrides.${o.id}`, '未知物件');
+      continue;
+    }
+    const p = o.params ?? {};
+    const color = p.color !== undefined ? new Color(p.color) : null;
+    const rough = typeof p.roughness === 'number' ? clamp01(p.roughness) : null;
+    const metal = typeof p.metalness === 'number' ? clamp01(p.metalness) : null;
+
+    const f = handle.group?.fast;
+    const canFast = !!f
+      && (!color || f.color)
+      && (rough === null || f.roughness)
+      && (metal === null || f.metalness);
+    if (canFast && f) {
+      const inst = handle.mesh as InstancedMesh;
+      const i = handle.instance;
+      if (color) {
+        inst.setColorAt(i, color);
+        if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+      }
+      if (rough !== null || metal !== null) {
+        const surf = inst.geometry.getAttribute('aSurf') as InstancedBufferAttribute;
+        if (rough !== null) surf.setX(i, rough);
+        if (metal !== null) surf.setY(i, metal);
+        surf.needsUpdate = true;
+      }
+      continue;
+    }
+
+    /* 慢路径：这一件的材质必须独占。还在组里就先摘出来 */
+    const mesh = handle.group ? detach(built, o.id) : (handle.mesh as Mesh);
+    if (!mesh) continue;
+    let h = built.items.get(o.id)!;
+    if (!h.privateMats) {
+      const own = built.makePrivateMaterials(o.id);
+      if (own) {
+        mesh.material = own.length === 1 ? own[0]! : own;
+        h = { ...h, privateMats: true };
+        built.items.set(o.id, h);
+      }
+    }
+    for (const m of slotsOf(mesh)) {
+      const std = m as MeshStandardMaterial;
+      if (color) std.color.copy(color);
+      if (rough !== null) std.roughness = rough;
+      if (metal !== null) std.metalness = metal;
+    }
+  }
+  return out;
 }
 
 /**
@@ -239,7 +336,25 @@ export function applyPatch(built: BuiltScene | null, ops: readonly PatchOp[], wa
       continue;
     }
     const path = `patch.${op.id}`;
-    /* 三种补丁都只影响"这一件"，而实例组是整组共用材质/可见性 —— 先进来就摘出去 */
+
+    /* 快路：只改颜色/粗糙度/金属度，且这件在"快路组"里 → 写逐实例属性，不拆组。
+       这是滑杆能实时拖、又不把实例组拆散的关键。 */
+    if (op.op === 'materialParams' && handle.group) {
+      const p = op.params ?? {};
+      const keys = (Object.keys(p) as (keyof typeof p)[]).filter((k) => p[k] !== undefined);
+      const f = handle.group.fast;
+      if (keys.length
+        && keys.every((k) => OVERRIDE_KEYS.has(k))
+        && keys.every((k) => f[k as keyof typeof f] === true)) {
+        applyOverrides(built, [{
+          id: op.id,
+          params: { color: p.color, roughness: p.roughness, metalness: p.metalness },
+        }], emit);
+        continue;
+      }
+    }
+
+    /* 其它补丁都只影响"这一件"，而实例组是整组共用材质/可见性 —— 先进来就摘出去 */
     const mesh = handle.group ? detach(built, op.id) : (handle.mesh as Mesh);
     if (!mesh) continue;
 

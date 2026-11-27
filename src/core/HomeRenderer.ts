@@ -9,7 +9,7 @@ import type { IR } from '../ir/types.js';
 import {
   applyTransforms, buildScene, fitShadowToScene, type BuiltScene, type TransformPatch,
 } from '../build/buildScene.js';
-import { applyPatch, type PatchOp } from '../build/patch.js';
+import { applyOverrides, applyPatch, type OverrideParams, type PatchOp } from '../build/patch.js';
 import { createEnvTexture } from '../env/preset.js';
 import { createPipeline, DEFAULT_PIPELINE, type Pipeline, type PipelineParams } from '../pipeline/createPipeline.js';
 import { describeRenderer, type DescribeResult } from '../query/describe.js';
@@ -228,6 +228,19 @@ export class HomeRenderer {
     this.#assertAlive();
     const warnings = applyPatch(this.#built, ops, (w) => this.#warnings.push(w));
     return warnings;
+  }
+
+  /**
+   * 逐实例参数覆盖：颜色 / 粗糙度 / 金属度。**不拆组、不重建、不重编译**。
+   *
+   * 语义是"整件"——一个实例只有一个颜色，多槽物件的所有槽一起变。
+   * 想只改某一个槽，用 `patch({op:'materials'})` 换那一槽的描述符。
+   *
+   * 传 `null` 表示回到材质描述符里的原值（不是"清空"）：颜色回白时请显式给原色。
+   */
+  setOverrides(list: readonly { id: string; params?: OverrideParams }[]): readonly Warning[] {
+    this.#assertAlive();
+    return applyOverrides(this.#built, list, (w) => this.#warnings.push(w));
   }
 
   /** 拖动开始：库进入轻量模式，调用者每帧 setTransforms 即可 */

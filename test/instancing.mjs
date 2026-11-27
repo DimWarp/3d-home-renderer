@@ -11,12 +11,12 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { BufferGeometry, Float32BufferAttribute, Matrix4 } from 'three';
+import { BufferGeometry, Color, Float32BufferAttribute, InstancedBufferAttribute, Matrix4 } from 'three';
 
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const { normalizeIR } = await import(pathToFileURL(path.join(ROOT, 'dist/ir/normalize.js')).href);
 const { buildScene, applyTransforms, fitShadowToScene } = await import(pathToFileURL(path.join(ROOT, 'dist/build/buildScene.js')).href);
-const { applyPatch } = await import(pathToFileURL(path.join(ROOT, 'dist/build/patch.js')).href);
+const { applyPatch, applyOverrides } = await import(pathToFileURL(path.join(ROOT, 'dist/build/patch.js')).href);
 
 const identity = () => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 const at = (x, y, z) => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1];
@@ -154,15 +154,88 @@ test('patch 只改一件：从组里摘出来，组内补位、count 减一', ()
   built.dispose();
 });
 
-test('patch 参数也只影响那一件', () => {
+test('颜色/粗糙度参数走逐实例属性：不拆组、不影响别人', () => {
   const built = buildScene(chairs(3));
+  const inst = built.items.get('c0').mesh;
+  const beforeColor = new Color();
+  inst.getColorAt(1, beforeColor);
+
   applyPatch(built, [{ op: 'materialParams', id: 'c0', slot: 0, params: { color: '#00ff00' } }], () => {});
-  const left = buildScene(chairs(3));
-  /* 另一件还在组里，材质仍是原来那个共享实例 */
-  assert.ok(matsOf(built, 'c1') instanceof Object);
-  assert.equal(built.items.get('c1').group !== null, true, 'c1 还在组里');
-  assert.equal(built.items.get('c0').group, null);
-  left.dispose();
+
+  assert.notEqual(built.items.get('c0').group, null, '颜色能逐实例给，不该拆组');
+  assert.equal(built.counts.instances, 3, '实例数不该变');
+  assert.equal(built.counts.meshes, 1);
+
+  const after = new Color();
+  inst.getColorAt(0, after);
+  assert.ok(after.g > after.r, 'c0 应该变绿');
+  const other = new Color();
+  inst.getColorAt(1, other);
+  assert.equal(other.getHex(), beforeColor.getHex(), 'c1 的颜色不该被动到');
+  built.dispose();
+});
+
+test('setOverrides 写属性：粗糙度/金属度/颜色各自落到对应实例', () => {
+  /* 用没有基底的材质：基底材料的粗糙度是基底算出来的，不走逐实例属性（见下一个用例） */
+  const built = buildScene(chairs(2, { material: 'plain' }));
+  const inst = built.items.get('c1').mesh;
+  const surf = inst.geometry.getAttribute('aSurf');
+  assert.ok(surf instanceof InstancedBufferAttribute, '组几何必须带 aSurf');
+
+  const warnings = applyOverrides(built, [{
+    id: 'c1', params: { color: '#3366ff', roughness: 0.25, metalness: 0.8 },
+  }], () => {});
+  assert.deepEqual(warnings, []);
+
+  const c = new Color();
+  inst.getColorAt(1, c);
+  assert.equal(c.getHexString(), '3366ff');
+  assert.ok(Math.abs(surf.getX(1) - 0.25) < 1e-6);
+  assert.ok(Math.abs(surf.getY(1) - 0.8) < 1e-6);
+  /* 另一件保持原值 */
+  const c0 = new Color();
+  inst.getColorAt(0, c0);
+  assert.notEqual(c0.getHexString(), '3366ff');
+  assert.equal(built.counts.meshes, 1, 'setOverrides 不拆组、不增 mesh');
+  built.dispose();
+});
+
+test('基底材料：粗糙度不走属性（基底自己写 roughnessFactor），颜色/金属度照旧', () => {
+  const built = buildScene(chairs(2, { material: 'cloth' }));
+  const g = built.items.get('c0').group;
+  assert.equal(g.fast.color, true, '颜色可以逐实例');
+  assert.equal(g.fast.roughness, false, '基底材料的粗糙度不参与，不能中性化');
+  assert.equal(g.fast.metalness, true);
+  /* 只改颜色 → 仍走快路，不拆组 */
+  applyOverrides(built, [{ id: 'c0', params: { color: '#00ff00' } }], () => {});
+  assert.notEqual(built.items.get('c0').group, null);
+  /* 改粗糙度 → 必须拆组（否则会污染同组） */
+  applyOverrides(built, [{ id: 'c0', params: { roughness: 0.2 } }], () => {});
+  assert.equal(built.items.get('c0').group, null, '基底材料的粗糙度改不了属性，只能拆组');
+  built.dispose();
+});
+
+test('setOverrides 用在不进组的件上：独立化材质，不污染共享材质', () => {
+  const built = buildScene(chairs(1));
+  const before = built.items.get('c0').mesh.material;
+  applyOverrides(built, [{ id: 'c0', params: { color: '#ff0000', roughness: 0.1 } }], () => {});
+  const after = built.items.get('c0').mesh.material;
+  assert.notEqual(after, before, '应该换成本件独占的材质');
+  assert.equal(built.items.get('c0').privateMats, true);
+  assert.equal(after.color.getHexString(), 'ff0000');
+  assert.ok(Math.abs(after.roughness - 0.1) < 1e-6);
+  built.dispose();
+});
+
+test('拆组时把逐实例值一起烤进新材质（摘出来不能变样）', () => {
+  const built = buildScene(chairs(2));
+  applyOverrides(built, [{ id: 'c0', params: { color: '#ff8800', roughness: 0.3 } }], () => {});
+  /* 显隐只动可见性、不换材质，正好用来验"拆组时把逐实例值烤回材质" */
+  applyPatch(built, [{ op: 'visible', id: 'c0', visible: false }], () => {});
+  const mat = built.items.get('c0').mesh.material;
+  assert.equal(built.items.get('c0').group, null, '显隐必须拆组');
+  assert.equal(mat.color.getHexString(), 'ff8800', '拆组后颜色应该保持覆盖后的值');
+  assert.ok(Math.abs(mat.roughness - 0.3) < 1e-6, '粗糙度也要保持');
   built.dispose();
 });
 

@@ -50,6 +50,37 @@ export interface Extensions {
   pattern?: NormalizedPattern | null;
   /** 几何 uv 一个单位等于多少米。基底和拼缝层共用 */
   uvMeters?: [number, number];
+  /** 这个材质会挂在 InstancedMesh 上：注入 `aSurf`（逐实例粗糙度/金属度乘数） */
+  instanced?: boolean;
+}
+
+/* 逐实例参数（M3-4）：`aSurf` = (粗糙度乘数, 金属度乘数, 预留)。
+   只在实例化材质上生效，用**自己的** define `H3D_INSTANCED` 挡住，
+   不用 three 的 `USE_INSTANCING` —— 后者只在顶点着色器的前缀里定义，
+   片元着色器根本看不到（踩过：顶点侧生效、片元侧整段被跳过，属性白写，画面还看不出来）。
+   挡住的意义：同一个材质万一被普通 Mesh 用到，不会去读不存在的 attribute
+   （那会读到 0，表现为"粗糙度突然变镜面"这种极难查的错）。 */
+const INST_VERT_PARS = '\n#ifdef H3D_INSTANCED\n  attribute vec3 aSurf;\n  varying vec3 vH3dSurf;\n#endif';
+const INST_VERT_SET = '\n#ifdef H3D_INSTANCED\n  vH3dSurf = aSurf;\n#endif';
+const INST_FRAG_PARS = '\n#ifdef H3D_INSTANCED\n  varying vec3 vH3dSurf;\n#endif';
+const INST_FRAG_USE = `
+#ifdef H3D_INSTANCED
+  /* 乘在材质自己的值后面：材质写 1 时就是"属性说了算"，写别的值时是"属性在它基础上再调" */
+  roughnessFactor = clamp(roughnessFactor * vH3dSurf.x, 0.0, 1.0);
+  metalnessFactor = clamp(metalnessFactor * vH3dSurf.y, 0.0, 1.0);
+#endif`;
+
+/** 只有实例参数、没有基底/细节/拼缝的材质（例如 GLB 原材质）走这条轻量注入 */
+export function applyInstanceParams(mat: MeshStandardMaterial): boolean {
+  mat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>' + INST_VERT_PARS)
+      .replace('#include <begin_vertex>', '#include <begin_vertex>' + INST_VERT_SET);
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>' + INST_FRAG_PARS)
+      .replace('#include <metalnessmap_fragment>', '#include <metalnessmap_fragment>' + INST_FRAG_USE);
+  };
+  return true;
 }
 
 /** 补齐到 n 个，缺的用最后一个补（和参数表里的写法一致） */
@@ -63,6 +94,7 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
   const surface = ext.surface ?? null;
   const detail = ext.detail && ext.detail.amount > 0 && ext.detail.scale > 0 ? ext.detail : null;
   const pattern = ext.pattern ?? null;
+  const instanced = ext.instanced === true;
   if (!surface && !detail && !pattern) return false;
 
   const def = surface ? resolveBase(surface.base) : null;
@@ -115,20 +147,23 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
-        '#include <common>\n  varying vec3 vH3dWPos;\n  varying vec2 vUvM;\n  uniform vec2 uUvMeters;',
+        '#include <common>\n  varying vec3 vH3dWPos;\n  varying vec2 vUvM;\n  uniform vec2 uUvMeters;'
+          + (instanced ? INST_VERT_PARS : ''),
       )
       /* `uv` 属性由 three 无条件声明，不需要 USE_UV，所以没有贴图的材质也能拿到；
          世界坐标在 begin_vertex 之后算，合批过的几何本来就是世界坐标，乘单位阵不变 */
       .replace(
         '#include <begin_vertex>',
-        '#include <begin_vertex>\n  vUvM = uv * uUvMeters;\n  vH3dWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;',
+        '#include <begin_vertex>\n  vUvM = uv * uUvMeters;\n  vH3dWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;'
+          + (instanced ? INST_VERT_SET : ''),
       );
 
     const head = `${NOISE_GLSL}\n${surface ? SURFACE_HEADER : ''}\n${surface ? def!.glsl : ''}\n${pattern ? PATTERN_GLSL : ''}`;
 
     let fs = shader.fragmentShader.replace(
       '#include <common>',
-      `#include <common>\n  varying vec3 vH3dWPos;\n  uniform float uSeed;\n  uniform float uDetScale;\n  uniform float uDetAmount;\n  uniform vec4 uDetAspect;\n${head}`,
+      `#include <common>\n  varying vec3 vH3dWPos;\n  uniform float uSeed;\n  uniform float uDetScale;\n  uniform float uDetAmount;\n  uniform vec4 uDetAspect;\n${head}`
+        + (instanced ? INST_FRAG_PARS : ''),
     );
 
     /* ① 基底 + 拼缝：颜色、粗糙度、高度一次算完，后两处复用。
@@ -244,6 +279,10 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
           roughnessFactor = clamp(roughnessFactor * mix(1.0, 0.88 + 0.24 * h3dHh, h3dD), 0.02, 1.0);
         }`,
       );
+    }
+
+    if (instanced) {
+      fs = fs.replace('#include <metalnessmap_fragment>', '#include <metalnessmap_fragment>' + INST_FRAG_USE);
     }
 
     shader.fragmentShader = fs;

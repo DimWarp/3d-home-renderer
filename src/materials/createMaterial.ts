@@ -12,13 +12,15 @@
  */
 import { Color, DoubleSide, FrontSide, MeshStandardMaterial, Vector2, type Material } from 'three';
 import type { NormalizedMaterial } from '../ir/normalize.js';
-import { applyExtensions } from './surface/inject.js';
+import { applyExtensions, applyInstanceParams } from './surface/inject.js';
 import type { TexturePool } from './texturePool.js';
 
 export function createMaterial(
   m: NormalizedMaterial,
   uvMeters: [number, number],
   textures: TexturePool,
+  /** 会挂在 InstancedMesh 上：注入 `aSurf`，让粗糙度/金属度能逐实例给 */
+  instanced = false,
 ): Material {
   const mat = new MeshStandardMaterial({
     color: new Color(m.color),
@@ -74,13 +76,18 @@ export function createMaterial(
     if (em) mat.emissiveMap = em;
   }
 
+  /* 逐实例参数的开关：走自己的 define，别用 three 的 USE_INSTANCING
+     （那个只在顶点着色器前缀里定义，片元里拿不到） */
+  if (instanced) mat.defines = { ...(mat.defines ?? {}), H3D_INSTANCED: '' };
+
   /* 三层注入：
      - surface：UV 空间图案（只有声明了基底才有）
      - pattern：米制拼缝（板条 / 方砖），叠在基底上面
      - detail：世界空间微起伏（bump.amount > 0 就有，纯色材质也吃得到） */
   const sf = m.surface;
   const wantsSurface = m.base !== 'generic' || sf !== null;
-  applyExtensions(mat, {
+  const injected = applyExtensions(mat, {
+    instanced,
     uvMeters,
     surface: wantsSurface
       ? {
@@ -98,5 +105,8 @@ export function createMaterial(
       ? { scale: m.bump.scale, amount: m.bump.amount, aspect: m.bump.aspect }
       : null,
   });
+  /* 没有任何程序化层、但要在实例组里用的材质（例如 GLB 原材质）：
+     用轻量注入补上 aSurf。两条路径互斥，不会出现两个 onBeforeCompile 互相覆盖。 */
+  if (!injected && instanced) applyInstanceParams(mat);
   return mat;
 }
