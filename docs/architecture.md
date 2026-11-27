@@ -15,7 +15,7 @@
 | three 版本 | **0.187.0**（精确锁定；升级由维护者改库发新版，调用者不跟随） |
 | 集成面 | 1 个构造 + **15 个方法** + 3 个只读查询，不 export 任何 three 对象 |
 | 光照 | 调用者传**固定灯槽**（数量与 type 在 `setScene` 定死），亮灭用 `intensity:0`，**不增删灯** |
-| 灯具发光 | 走逐实例 `emissive` 覆盖；库不知道"灯具"这个语义 |
+| 灯具发光 | 走 `patch` 的 `emissive` 覆盖（两个 uniform）；逐实例 `aGlow` 尚未做，库不知道"灯具"这个语义 |
 | IBL | 全场景一张，**不判断内外**；切 preset 只换纹理 |
 | 输入几何 | 只支持 **glTF**，由**调用者**加载，库只吃 `BufferGeometry` + `Texture` |
 | 材质 | 只接受**描述符**（纯数据，可 JSON 化），不接受 `THREE.Material` |
@@ -227,7 +227,7 @@ setCachePolicy('auto' | 'locked')       // 浏览态长期锁定
 
 // ── 运行时 ───────────────────────────────────────
 setCamera(camera)                // 调用者拥有相机
-setLights({ env, slots, shadowFocus })   // 固定灯槽 + 环境；亮灭用 intensity:0
+setLights({ slots, shadowFocus })   // 固定灯槽只改数值；关灯 = intensity:0（不重编译）
 setQuality(params)               // 能力化参数集，不是 'high'|'low'
 render(dt)                       // 调用者 raf 调用；dt 单位秒，库内 clamp；dt=0 = 画但不推进内部时间
 warmup()                         // 返回 Promise，loading 屏里 await
@@ -420,7 +420,7 @@ setQuality({ msaa, aoScale, aoStrength, fogScale, bloom, dof,
 | 形态 | 例子 | 通道 | 库的动作 |
 |---|---|---|---|
 | 刚性变换 | 门（推拉/旋转）、窗（平开/外开）、抽屉 | `setTransforms` | 写矩阵 + 标脏阴影 |
-| 材质表现 | 灯亮灭调光、电视画面、UV 滚动 | `setLights` / `setOverrides` | 写 uniform / 逐实例 attribute |
+| 材质表现 | 灯亮灭调光、电视画面、UV 滚动 | `setLights` / `patch({materialParams})` | 写 uniform |
 | 骨骼 / 变形（v2） | 人物、宠物、布料骨骼 | 收养子树（`kind:'skinned'`） | 只渲染，不碰骨骼 |
 | 氛围微动 | 浮尘、雾的漂移 | 库内置 | 由 `render(dt)` 驱动内部时间 |
 
@@ -508,26 +508,38 @@ glTF 的 `occlusion` 贴图（材质里的 AO 通道，预烘）和我们的 **G
 
 原因：three 把灯的数量与类型编译进 shader（`NUM_DIR_LIGHTS` 等 define）。增删一盏灯会让**所有材质重编译**（200ms+），表现为"用户点一下开灯，页面卡一下"。所以接口是**固定槽位**，不是"灯列表"。
 
+**关着的灯就写成 `intensity: 0`**（声明阶段与运行时都一样）：槽位仍然占着那一路灯，
+"开灯"只是把数值改回去，不重编译、不重建场景。**不要**用 `visible:false` 或删槽位表达关灯 ——
+那等于"少一盏灯"，shader 的 `NUM_*_LIGHTS` 变了，全场景重编译。
+
 ```js
-setLights({
-  env: { preset:'interior-day', intensity:1, rotation:0, exposure:1 },
-  slots: [                                   // 长度固定，永远传满，空槽 null
-    { type:'sun',   dir:[az, el], color:'#fff2e0', intensity:3.0, shadow:true },
-    { type:'area',  matrix, size:[1.6,1.4], color:'#dfe8ff', intensity:2.2 },
-    { type:'point', pos, distance:6, decay:2, color, intensity, shadow:false },
-    null
-  ],
-  shadowFocus: null                          // 阴影拟合中心，缺省取相机前方 8m
-})
+// setScene 时声明：一盏现在关着的落地灯 + 一盏正在用的太阳
+lights: { slots: [
+  { type:'sun',  dir:[az, el], color:'#fff2e0', intensity:2.1, shadow:true },
+  { type:'spot', color:'#ffd9a8', intensity:0, pos:[x,y,z], target:[x,0,z], angle:0.62, shadow:true },
+], shadowFocus:[0, 1, 0] }
+
+// 运行时只改数值（按槽位下标）
+setLights({ slots: [
+  { slot: 1, intensity: 3.2 },              // 开灯
+  { slot: 1, intensity: 0 },                // 关灯（阴影贴图随之冻结）
+  { slot: 1, pos:[x,y,z], target:[x,0,z] }, // 移动灯具：灯的世界坐标由调用者从模型矩阵算
+  { slot: 1, angle: 0.5, penumbra: 0.35 },  // 锥角 / 半影
+], shadowFocus:[0, 1, 0] })                 // 太阳的位置中心（dir 绕它转）
 ```
 
 | 改动 | 代价 |
 |---|---|
 | 强度 / 颜色 | uniform，1 帧 |
-| 方向 / 位置 | shadow map 脏，重画一遍阴影 pass（几 ms），**不重编译** |
-| 增 / 删灯、改 `type`、改 `shadow` | **全场景重编译 → 禁止**；熄灭一律 `intensity:0` |
-| 换 IBL preset | 换纹理，不重编译（前提：**永远绑着一张 envMap，从不设 null**） |
+| 方向 / 位置 / 锥角 | shadow map 脏，重画一遍阴影 pass（几 ms），**不重编译** |
+| 强度归零 | 同上，而且这盏灯的阴影贴图会被**冻结**（零强度灯不需要影子，也不该每帧再画） |
+| 增 / 删灯、改 `type`、改 `shadow` | **全场景重编译 → 禁止**，库只给 `LIGHT_FIXED_AT_SCENE` 告警 |
+| 换 IBL preset | 换纹理，不重编译（前提：**永远绑着一张 envMap，从不设 null**）。当前只能改 `IR.env` 后 `setScene` |
 | 投影灯数量 | 默认 1，上限 2；点光阴影是 cube map（6 遍）→ 不支持 |
+
+**投影预算与亮灭无关**：`shadow:true` 的灯即使 `intensity:0` 也占着一个预算（预算在 `setScene`
+时定，改它要重编译）。所以要"以后还会开"的灯就保持 `shadow:true`，关着时它的贴图被冻结、
+不额外花钱；确定永不开、又要把预算让给别人的，声明时写 `shadow:false`。
 
 **强度单位**：three r155+ 是物理光照，`sun`/`point`/`area` 的 intensity 单位互不相同。对外统一成**相对强度**（`1.0` = 基准场景里调好的基准），库内部换算——否则调用者按 three 文档填数，光照会偏 100 倍。
 
@@ -592,10 +604,13 @@ setLights({
 
 | 表现面 | 走哪条通道 | 代价 |
 |---|---|---|
-| 灯罩 / 灯泡自发光 | `setOverrides([{ id, emissive:{ color, scale } }])` → 逐实例 `aGlow`（vec4 = rgb + 强度） | 微秒，不拆组、不重编译 |
-| 实际照亮场景 | `setLights` 对应槽位 `intensity` 0 ↔ N | uniform |
+| 灯罩 / 灯泡自发光 | `patch({ op:'materialParams', id, slot, params:{ emissive:{ color, intensity } } })` → 写 `emissive` / `emissiveIntensity` 两个 uniform | 微秒，不重编译；这一件会从实例组摘出（+1 draw call），灯具一般单件 |
+| 实际照亮场景 | `setLights({ slots:[{ slot, intensity }] })`，0 ↔ N | uniform；到 0 时阴影贴图冻结 |
 
 调用者的"开灯"就是在同一次操作里发这两条；库不需要知道它们属于同一个灯具，也不需要 `follow:{itemId}` 这种语义耦合。灯的世界坐标由调用者从模型矩阵算出传给 `setLights`（一行矩阵乘法）。
+
+> 逐实例自发光（`aGlow`，一串同款筒灯只拆一次）还没有做：现在 `patch` 会把这件从实例组摘出。
+> 灯具基本都是独件或少量，先不为它加一条 attribute 通道；等"一排 8 个筒灯逐个亮"真出现再说。
 
 **HDR 余量：本来就有**（实测更正）。`EffectComposer` 的 `renderTarget1/2` 默认是 **`HalfFloatType`**（r160 与 0.187 实测一致），所以 `emissive > 1` **不会被截断**，bloom 拿得到真实的高光，`emissive` 想开多大就开多大。这一点很容易被误判成"8bit 管线做不了光晕"，结论恰恰相反。
 
@@ -775,7 +790,7 @@ setLights({
 |---|---|---|
 | 28 | 灯槽固定 | 全程调光/亮灭，program 数不变（0 次重编译） |
 | 29 | 阴影与相机无关 | 10s 环绕录制，shadow pass 只跑 1 次 |
-| 30 | 自发光覆盖 | 单件改 `emissive` ≤ 0.05ms，不拆组、不重编译 |
+| 30 | 自发光覆盖 | 单件改 `emissive` ≤ 0.05ms、不重编译；会从实例组摘出（+1 draw call，`aGlow` 未做前如此） |
 | 31 | env 切换 | 换 preset 不触发重编译，program 数不变 |
 
 ### H. 动画（人审 + 一条数值）
@@ -845,7 +860,7 @@ setLights({
 | `atlas` / `aUvOffset` | 图集 / 逐实例 UV 偏移 | 免拆组换贴图（v1 只预留） |
 | `warmup()` | 预热 | loading 屏里编译与上传，不是持久化 |
 | `dynamic` | 可动标记 | `true` = 永不进合批 |
-| `setLights` | 光照输入 | 快照替换：固定灯槽 + env |
+| `setLights` | 光照输入 | 按槽位增量改数值；关灯 = `intensity:0`，不重编译 |
 | 灯槽 `slot` | light slot | 数量与 type 在 `setScene` 定死；空槽 `null` |
 | `aGlow` | 逐实例自发光 | vec4 = rgb + 强度，灯具亮灭用，不拆组 |
 | IBL | 环境光照 | 全场景一张，只有方向没有位置，**不判断内外** |

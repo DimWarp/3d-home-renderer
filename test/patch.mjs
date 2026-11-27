@@ -149,3 +149,43 @@ test('dispose 一并释放 patch 建出来的材质', () => {
   assert.equal(disposed, true);
   assert.equal(built.patchMats.size, 0);
 });
+
+test('自发光：灯泡开关只写两个 uniform，不换材质、不触发重编译', () => {
+  const built = builtFor(1);
+  const mesh = built.objects.get('c1');
+  const mat = mesh.material;
+  const before = mat.emissive.clone();
+
+  const warnings = applyPatch(built, [{
+    op: 'materialParams', id: 'c1', slot: 0,
+    params: { emissive: { color: '#ffd9a0', intensity: 6 } },
+  }], () => {});
+
+  assert.deepEqual(warnings, []);
+  assert.equal(mesh.material, mat, '同一块材质，只是改数值');
+  assert.equal(mat.emissive.getHexString(), 'ffd9a0');
+  assert.equal(mat.emissiveIntensity, 6, '强度可以大于 1：中间缓冲是 HalfFloat，辉光拿得到');
+  assert.notDeepEqual(mat.emissive.toArray(), before.toArray());
+
+  applyPatch(built, [{ op: 'materialParams', id: 'c1', slot: 0, params: { emissive: { intensity: 0 } } }], () => {});
+  assert.equal(mat.emissiveIntensity, 0, '关灯=强度归零，不删材质');
+});
+
+test('自发光超范围：负数按 0，非数字只告警不改', () => {
+  const built = builtFor(1);
+  const mat = built.objects.get('c1').material;
+  applyPatch(built, [{ op: 'materialParams', id: 'c1', slot: 0, params: { emissive: { intensity: 3 } } }], () => {});
+  const warnings = applyPatch(built, [{
+    op: 'materialParams', id: 'c1', slot: 0,
+    params: { emissive: { intensity: -2 } },
+  }], () => {});
+  assert.equal(mat.emissiveIntensity, 0);
+  assert.deepEqual(warnings, []);
+
+  const bad = applyPatch(built, [{
+    op: 'materialParams', id: 'c1', slot: 0,
+    params: { emissive: { intensity: Number.NaN } },
+  }], () => {});
+  assert.equal(mat.emissiveIntensity, 0, 'NaN 不能流进 uniform');
+  assert.deepEqual(bad.map((w) => w.code), ['PATCH_BAD_VALUE']);
+});

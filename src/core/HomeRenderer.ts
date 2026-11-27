@@ -1,6 +1,6 @@
 import {
   ACESFilmicToneMapping, Box3, Color, DirectionalLight, Group, InstancedMesh, Matrix4, Mesh,
-  PCFShadowMap, PMREMGenerator, RectAreaLight, SRGBColorSpace, Scene, SpotLight, Vector3,
+  PCFShadowMap, PMREMGenerator, SRGBColorSpace, Scene, SpotLight, Vector3,
   WebGLRenderer, type Camera, type Object3D, type Texture,
 } from 'three';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
@@ -9,6 +9,7 @@ import type { IR } from '../ir/types.js';
 import {
   applyTransforms, buildScene, fitShadowToScene, type BuiltScene, type TransformPatch,
 } from '../build/buildScene.js';
+import { applyLights, type LightsPatch } from '../build/lights.js';
 import { applyOverrides, applyPatch, type OverrideParams, type PatchOp } from '../build/patch.js';
 import { createEnvTexture } from '../env/preset.js';
 import { createPipeline, DEFAULT_PIPELINE, type Pipeline, type PipelineParams } from '../pipeline/createPipeline.js';
@@ -170,7 +171,12 @@ export class HomeRenderer {
     this.#overlay.name = 'h3d-overlay';
     scene.add(this.#overlay);
 
-    this.#applyAreaLights(scene);
+    /* 区域光要用 LTC 查找表（一次静态初始化，全局共享）。灯本身在 buildScene 里建，
+       这样 setLights 才能按槽位寻址 —— 不用"场景里第几盏灯"那种会错位的位置寻址。 */
+    if (!ltcReady) {
+      RectAreaLightUniformsLib.init();
+      ltcReady = true;
+    }
     this.#applyEnvironment(renderer, scene, normalized);
     fitShadowToScene(built.root);
 
@@ -203,6 +209,37 @@ export class HomeRenderer {
   setCamera(camera: Camera): void {
     this.#assertAlive();
     this.#camera = camera;
+  }
+
+  /**
+   * 灯的运行时通道：改强度 / 颜色 / 位置 / 朝向 / 锥角。**只写 uniform 级的灯属性**，
+   * 不重建场景、不重编译材质。
+   *
+   * 关灯的正确写法是 `intensity: 0`（IR 里声明、运行时改都一样）：
+   * 槽位还在，开回来只是改一个数值；`visible = false` 会把灯从光照列表剔除，
+   * 效果与"少一盏灯"完全一样，同样触发全场景重编译。零强度的灯还会把阴影贴图冻住，
+   * 它不投影，也不该每帧再画一遍。
+   *
+   * **不能改的**：灯的数量、`type`、`shadow` —— three 把它们编译进 shader 的
+   * `NUM_*_LIGHTS` / `NUM_*_SHADOWS`。要换类型只能重新 `setScene`。
+   *
+   * 库不认识"灯具"：灯罩发亮（材质自发光）、真正照亮场景（这里）、灯的世界位置
+   * （调用者从模型矩阵算）是三件独立的事，在调用者的"开灯"操作里各发一条即可。
+   */
+  setLights(patch: LightsPatch): readonly Warning[] {
+    this.#assertAlive();
+    const built = this.#built;
+    const warnings = applyLights(built, patch, (w) => this.#warnings.push(w));
+    if (!built) return warnings;
+
+    if (built.shadowDirty) {
+      built.shadowDirty = false;
+      /* 全局开关也要抬一下：hz 节流下 autoUpdate=false，只给单盏灯置 needsUpdate 不够 */
+      if (this.#renderer) this.#renderer.shadowMap.needsUpdate = true;
+    }
+    /* 雾色与光轴用的是太阳快照：改了太阳不通知管线，会变成"太阳暖了，空气里那束还是旧的" */
+    this.#pipeline?.setSun(built.sun);
+    return warnings;
   }
 
   /**
@@ -598,37 +635,6 @@ export class HomeRenderer {
     }
     const o = t as { canvas: HTMLCanvasElement; renderer?: WebGLRenderer };
     return { canvas: o.canvas, renderer: o.renderer };
-  }
-
-  #applyAreaLights(scene: Scene): void {
-    type PendingArea = { color: string | number; intensity: number; matrix: number[] | null; size: [number, number] | null };
-    const pending: PendingArea[] = [];
-    const placeholders: Object3D[] = [];
-
-    // 先收集再改树：在 traverse 里 remove 会让索引错位（three 会拿到 undefined 子节点）
-    scene.traverse(o => {
-      const data = (o.userData as { area?: PendingArea }).area;
-      if (data) { pending.push(data); placeholders.push(o); }
-    });
-    if (!pending.length) return;
-
-    if (!ltcReady) {
-      RectAreaLightUniformsLib.init();
-      ltcReady = true;
-    }
-    for (const ph of pending) {
-      const [w, h] = ph.size ?? [1, 1];
-      const light = new RectAreaLight(new Color(ph.color), ph.intensity, w, h);
-      light.name = 'area-light';
-      if (ph.matrix) {
-        const m = new Matrix4().fromArray(ph.matrix);
-        light.position.setFromMatrixPosition(m);
-        light.quaternion.setFromRotationMatrix(m);
-      }
-      scene.add(light);
-    }
-    // 占位对象用完即弃
-    for (const o of placeholders) o.removeFromParent();
   }
 
   #applyEnvironment(renderer: WebGLRenderer, scene: Scene, ir: NormalizedIR): void {

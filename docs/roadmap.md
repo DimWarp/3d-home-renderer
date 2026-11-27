@@ -3,8 +3,8 @@
 ## 当前状态（2026-11-27）
 
 - 架构方案 **v1.2 已闭合**（见 [`architecture.md`](architecture.md)）
-- 代码：**M1 / M2 / M3 完成，M4 主体完成**（库 72 条测试全绿；示例 drag / material / perf 三脚本全绿）
-- 下一步：**M4 收尾（光照：灯调光通道 + emissive 覆盖）→ M5 生命周期 → M2 材质补遗 → M6 验收套件**
+- 代码：**M1 / M2 / M3 完成，M4 完成**（库 88 条测试全绿；示例 drag / material / perf 三脚本全绿）
+- 下一步：**M5 生命周期（warmup / context lost / 不泄漏）→ M2 材质补遗 → M6 验收套件**
 - 34 条验收里已有脚本覆盖的：#1 #2 #3 #4 #5 #8 #9 #10 #12 #15 #20 #24 #25 #27 #28(部分)；
   待做的集中在 D 组（资源与稳定性）、G 组（光照）、E 组（数据健壮性）
 
@@ -15,7 +15,7 @@
 | **M1** ✅ | 骨架 + IR + `setScene` | 人审并排图无可见差异 |
 | **M2** 主体 ✅ | 材质系统：`base` / `map` / `overlays` / `pbr` + `describe()` + **玻璃** | 缺：剩余基底、石材、三平面 |
 | **M3** ✅ | 实例化 + 非实例化通道 + `patch` / `setOverrides` / `setTransforms` | 拖动零重建、draw call 61（≤200） |
-| **M4** 主体 ✅ | 管线 + `setQuality` + 帧统计；**缺**灯调光通道与 emissive 覆盖 | p95 已达标（16.9ms） |
+| **M4** ✅ | 管线 + `setQuality` + 帧统计 + **灯通道**（关灯=`intensity:0`）+ emissive 覆盖 | p95 已达标（16.9ms） |
 | **M5** | 生命周期 + context lost + `warmup` + `setCachePolicy` | 切换 20 个户型不涨、context 恢复不黑 |
 | **M6** | 验收套件：25 条自动脚本 + 8 条人审清单 + 1 条双轨 | 自动全绿，人审全部签字 |
 
@@ -441,6 +441,29 @@ setQuality({
 
 `stats.drawCalls` 是**这一帧**的实际数量：开了 `shadowUpdateHz` 之后它会随帧波动
 （没跑 shadow pass 的那帧更少）。这是诚实的行为，但拿它做预算判断要取一段时间的最大值。
+
+### M4-3 灯通道：`{ type:'spot', intensity:0 }` 就是"现在关着的灯" ✅ 已完成
+
+三条口径（用户拍板）：
+
+1. **关灯写强度 0，不写可见性**。`{ type:'spot', intensity:0 }` 在 IR 里就是"这盏灯现在关着"：
+   槽位仍占着那一路灯，开灯只改一个 uniform。`visible:false` / 删槽位等于"少一盏灯"，
+   `NUM_*_LIGHTS` 变了要全场景重编译（200ms+），表现成"点一下开灯卡一下"。
+2. **类型 / 投影 / 数量在 `setScene` 定死**，运行时只改数值。`setLights` 里出现 `type` / `shadow`
+   不静默忽略，报 `LIGHT_FIXED_AT_SCENE` 并说清"关灯请用 intensity:0"。
+3. **零强度的灯把阴影贴图冻住**（`light.shadow.autoUpdate = false`）：它不投影，
+   也不该在每次 shadow pass 里再画一遍。开灯时解冻并 `needsUpdate = true` 补画一次。
+   这一手只在单盏灯上生效，不动 `castShadow`，所以**不改 define、不重编译**。
+
+接口：`setLights({ slots:[{ slot, intensity?, color?, dir?, pos?, target?, distance?, decay?, angle?, penumbra? }], shadowFocus? })`，
+按槽位寻址（不走"场景里第几盏灯"，那会被 three 自己的 target 对象错位）。太阳改了会同步管线里的
+雾色与光轴（`Pipeline.setSun`，几个 uniform）。
+
+**emissive 覆盖也补上了**（灯具的另一半）：`patch({ op:'materialParams', params:{ emissive:{ color, intensity } } })`
+写 `emissive` / `emissiveIntensity`，不重编译，强度可以 > 1（中间缓冲是 HalfFloat）。
+逐实例 `aGlow`（一排同款筒灯逐个亮、不拆组）仍没做：灯具基本都是独件，先不背那条 attribute 通道。
+
+**测试**：`test/lights.mjs` 9 条 + `test/patch.mjs` 补 2 条（自发光开关、坏值不流进 uniform）。
 
 ### M4 验收实测（showroom，1280×720，真 GPU）
 

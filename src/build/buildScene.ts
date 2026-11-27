@@ -7,16 +7,51 @@
 import {
   AmbientLight, Box3, Color, DirectionalLight, Group, HemisphereLight,
   InstancedBufferAttribute, InstancedMesh, Matrix4,
-  Mesh, Object3D, PointLight, SpotLight, Vector3, BufferGeometry, type Material,
+  Mesh, Object3D, PointLight, RectAreaLight, SpotLight, Vector3, BufferGeometry, type Material,
 } from 'three';
 import { DEFAULT_MATERIAL, type NormalizedIR, type Warning } from '../ir/normalize.js';
+import type { LightType } from '../ir/types.js';
 import { createMaterial } from '../materials/createMaterial.js';
 import { createTexturePool, type TexturePool } from '../materials/texturePool.js';
+
+/**
+ * 一盏已建出来的灯。
+ *
+ * 运行时可改的只有数值（强度/颜色/位置/锥角…）；**类型与是否投影在 setScene 时定死**，
+ * 因为 three 把灯的数量与类型编译进 shader 的 `NUM_*_LIGHTS`/`NUM_*_SHADOWS`，
+ * 改它等于全场景重编译（200ms+，表现为"点一下开灯卡一下"）。
+ * 想把灯关掉就写 `intensity: 0` —— 槽位还在，开回来只是改一个 uniform。
+ */
+export interface BuiltLight {
+  /** `IR.lights.slots` 里的下标，`setLights` 用它寻址 */
+  slot: number;
+  type: LightType;
+  /** 真正的 three 灯对象（sun 的 `target` 也在场景里，单独一个对象） */
+  light: Object3D;
+  /** 只有 sun 有：IR 声明的方位/仰角算出来的单位方向，改 `dir` 时在它附近重算 */
+  dir: Vector3 | null;
+  /** IR 声明的投影意愿；关灯时阴影会被冻结（不投影但也不花钱） */
+  shadow: boolean;
+}
 
 export interface BuiltScene {
   root: Group;
   /** 主太阳：体积雾与光束要用它的方向与颜色。没有方向光时为 null */
   sun: { dir: Vector3; color: Color; intensity: number } | null;
+  /**
+   * 灯槽表：下标与 `IR.lights.slots` 一一对齐，空槽是 `null`。
+   *
+   * `setLights` 靠它寻址 —— 不用"场景里第几盏灯"那种位置寻址，那会在
+   * three 自己插进来的 target 对象上错位。类型与投影意愿也记在这里（不可改，见 lights.ts）。
+   */
+  lights: (BuiltLight | null)[];
+  /** 阴影拟合中心：太阳的位置 = 它 + 方向 × 60，`setLights({shadowFocus})` 改的就是它 */
+  shadowFocus: Vector3;
+  /**
+   * `setLights` 动过灯（位置/朝向/强度）后置位，由 HomeRenderer 消费一次并触发阴影重画。
+   * 不在这里直接摸 renderer：build 层不持有渲染器，也不需要知道有没有 shadow pass。
+   */
+  shadowDirty: boolean;
   /**
    * 独立 Mesh 的物件：id → Mesh。
    *
@@ -438,15 +473,26 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
   const lights = new Group();
   lights.name = 'home-renderer/lights';
   let sunInfo: BuiltScene['sun'] = null;
-  for (const slot of ir.lights.slots) {
+  const shadowFocus = new Vector3(...(ir.lights.shadowFocus ?? [0, 1, 0]));
+  const lightSlots: (BuiltLight | null)[] = ir.lights.slots.map(() => null);
+  /** 关着的灯：阴影贴图冻结（不投影、也不每帧花钱）；开灯时再解冻 */
+  const freezeIfOff = (light: object, intensity: number): void => {
+    const sh = (light as { shadow?: { autoUpdate: boolean; needsUpdate: boolean } }).shadow;
+    if (!sh) return;
+    if (intensity > 0) return;
+    sh.autoUpdate = false;
+    sh.needsUpdate = false;
+  };
+
+  for (let i = 0; i < ir.lights.slots.length; i++) {
+    const slot = ir.lights.slots[i];
     if (!slot) continue;
     switch (slot.type) {
       case 'sun': {
         const dir = directionFromAngles(slot.dir?.[0] ?? 0, slot.dir?.[1] ?? 45);
-        const target = new Vector3(...(ir.lights.shadowFocus ?? [0, 1, 0]));
         const light = new DirectionalLight(new Color(slot.color), slot.intensity);
-        light.position.copy(target).addScaledVector(dir, 60);
-        light.target.position.copy(target);
+        light.position.copy(shadowFocus).addScaledVector(dir, 60);
+        light.target.position.copy(shadowFocus);
         light.castShadow = slot.shadow;
         /* 记下"IR 想让它投影"和它自己的基准尺寸：setQuality 只在两者之间做限制，
            不回写 IR。基准尺寸不同是有意的 —— 聚光照亮范围小，1024 够用。 */
@@ -455,7 +501,9 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
         light.shadow.mapSize.set(2048, 2048);
         light.shadow.bias = -0.0004;
         light.shadow.normalBias = 0.03;
+        freezeIfOff(light, slot.intensity);
         lights.add(light, light.target);
+        lightSlots[i] = { slot: i, type: 'sun', light, dir: dir.clone(), shadow: slot.shadow };
         sunInfo = { dir: dir.clone(), color: new Color(slot.color), intensity: slot.intensity };
         break;
       }
@@ -473,7 +521,9 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
         light.shadow.mapSize.set(1024, 1024);
         light.shadow.bias = -0.0012;
         light.shadow.normalBias = 0.02;
+        freezeIfOff(light, slot.intensity);
         lights.add(light, light.target);
+        lightSlots[i] = { slot: i, type: 'spot', light, dir: null, shadow: slot.shadow };
         break;
       }
       case 'point': {
@@ -482,22 +532,26 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
         );
         light.position.set(...(slot.pos ?? [0, 2, 0]));
         lights.add(light);
+        lightSlots[i] = { slot: i, type: 'point', light, dir: null, shadow: false };
         break;
       }
       case 'hemi': {
         const light = new HemisphereLight(new Color(slot.skyColor), new Color(slot.groundColor), slot.intensity);
         lights.add(light);
+        lightSlots[i] = { slot: i, type: 'hemi', light, dir: null, shadow: false };
         break;
       }
       case 'area': {
-        // 区域光需要 LTC 查找表，在 HomeRenderer 里统一初始化后延迟挂载
-        const placeholder = new Object3D();
-        placeholder.name = 'pending-area-light';
-        placeholder.userData.area = {
-          color: slot.color, intensity: slot.intensity,
-          matrix: slot.matrix, size: slot.size,
-        };
-        lights.add(placeholder);
+        /* 区域光要 LTC 查找表：表由 HomeRenderer 在 setScene 里 init（一次，全局静态数据），
+           灯本身在这里建，setLights 才能按槽位寻址到它。 */
+        const light = new RectAreaLight(new Color(slot.color), slot.intensity, ...(slot.size ?? [1, 1]));
+        if (slot.matrix) {
+          const m = new Matrix4().fromArray(slot.matrix);
+          light.position.setFromMatrixPosition(m);
+          light.quaternion.setFromRotationMatrix(m);
+        }
+        lights.add(light);
+        lightSlots[i] = { slot: i, type: 'area', light, dir: null, shadow: false };
         break;
       }
     }
@@ -507,6 +561,9 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
   return {
     root,
     sun: sunInfo,
+    lights: lightSlots,
+    shadowFocus,
+    shadowDirty: false,
     objects,
     fixes,
     uvByItem,

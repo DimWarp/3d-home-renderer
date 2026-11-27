@@ -25,6 +25,12 @@ export interface MaterialParamsPatch {
   color?: string | number;
   roughness?: number;
   metalness?: number;
+  /**
+   * 自发光（灯泡 / 灯罩 / 电视画面）。只写 `emissive` 与 `emissiveIntensity` 两个 uniform，
+   * **不重编译**：three 的 `totalEmissiveRadiance` 一直都在，从黑改到亮只是把数值抬起来。
+   * 强度可以大于 1（管线中间缓冲是 HalfFloat，辉光拿得到真实高光）。
+   */
+  emissive?: { color?: string | number; intensity?: number };
   /** 基底三档配色：主色 / 暗部 / 亮部 */
   colors?: readonly (string | number)[];
   /** 一块料多大（米） */
@@ -78,12 +84,31 @@ function slotsOf(mesh: Mesh): Material[] {
 }
 
 function writeParams(mat: Material, patchIn: MaterialParamsPatch, path: string, warn: WarnFn): void {
-  const std = mat as Material & { color?: { set(v: unknown): void }; roughness?: number; metalness?: number };
+  const std = mat as Material & {
+    color?: { set(v: unknown): void }; roughness?: number; metalness?: number;
+    emissive?: { set(v: unknown): void }; emissiveIntensity?: number;
+  };
   const handle = (mat.userData as { h3d?: Handle }).h3d;
 
   if (patchIn.color !== undefined && std.color) std.color.set(patchIn.color);
   if (patchIn.metalness !== undefined && std.metalness !== undefined) {
     std.metalness = clamp01(patchIn.metalness);
+  }
+  /* 自发光对基底与平色材质都成立：它走的是 three 的 emissive uniform，
+     与基底注进去的那段 shader（改 diffuse / roughness）互不干扰 */
+  if (patchIn.emissive !== undefined) {
+    if (!std.emissive) {
+      push(warn, 'PATCH_PARAM_UNSUPPORTED', `${path}.emissive`, '这个材质没有自发光通道');
+    } else {
+      if (patchIn.emissive.color !== undefined) std.emissive.set(patchIn.emissive.color);
+      if (patchIn.emissive.intensity !== undefined) {
+        if (typeof patchIn.emissive.intensity !== 'number' || !Number.isFinite(patchIn.emissive.intensity)) {
+          push(warn, 'PATCH_BAD_VALUE', `${path}.emissive.intensity`, 'emissive.intensity 要数字');
+        } else {
+          std.emissiveIntensity = Math.max(0, patchIn.emissive.intensity);
+        }
+      }
+    }
   }
 
   if (!handle) {

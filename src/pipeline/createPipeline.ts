@@ -127,6 +127,11 @@ export interface Pipeline {
    * 开关 pass 得重建管线，那是 HomeRenderer.setPipeline 的事。
    */
   setParams(patch: Partial<PipelineParams>): void;
+  /**
+   * 太阳快照改了（调光 / 换色 / 换方向）时同步雾色与光轴。
+   * 只写 uniform，不重建 pass，也不碰几何。
+   */
+  setSun(sun: PipelineContext['sun']): void;
   /** 最近一帧的统计（composer 逐 pass 会重置 info，所以在末尾取一次） */
   readonly frame: { calls: number; triangles: number };
   dispose(): void;
@@ -214,14 +219,17 @@ export function createPipeline(
   /* 雾色 = 空气本色 + 太阳染上的 22%；光束色 = 太阳色（亮度跟太阳强度走：
      黄昏是暖橙的一束，入夜就基本收掉，否则窗户都不亮了空气里还在淌蓝光） */
   const hazeBase = new Color(fogParams.haze);
-  const sunColor = ctx.sun ? ctx.sun.color.clone() : new Color('#ffffff');
-  const sunK = ctx.sun ? Math.min(1, Math.max(0, ctx.sun.intensity / 2.6)) : 1;
-  (cu.uHaze.value as Color).copy(sunColor).multiplyScalar(0.22).add(hazeBase);
-  (cu.uGlowTint.value as Color).copy(sunColor).multiplyScalar(sunK);
-  if (ctx.sun) {
-    fu.uSunDir.value = ctx.sun.dir.clone().normalize();
-    fu.uSunColor.value = new Vector3(sunColor.r, sunColor.g, sunColor.b);
-  }
+  const paintSun = (sun: PipelineContext['sun']): void => {
+    const sunColor = sun ? sun.color : new Color('#ffffff');
+    const sunK = sun ? Math.min(1, Math.max(0, sun.intensity / 2.6)) : 1;
+    (cu.uHaze.value as Color).copy(sunColor).multiplyScalar(0.22).add(hazeBase);
+    (cu.uGlowTint.value as Color).copy(sunColor).multiplyScalar(sunK);
+    if (sun) {
+      (fu.uSunDir.value as Vector3).copy(sun.dir).normalize();
+      (fu.uSunColor.value as Vector3).set(sunColor.r, sunColor.g, sunColor.b);
+    }
+  };
+  paintSun(ctx.sun);
   composer.addPass(composite);
 
   /* ── 辉光（半分辨率起算） ─────────────────────── */
@@ -324,6 +332,10 @@ export function createPipeline(
         bloom.threshold = patch.bloom[2];
       }
       /* dofFocus 只存进 params，下一帧 render 会读到 */
+    },
+    /** 太阳改了（`setLights` 调光/换色/换方向）：只重写雾色与光轴的几个 uniform */
+    setSun(sun: PipelineContext['sun']): void {
+      paintSun(sun);
     },
     dispose(): void {
       ao.dispose();

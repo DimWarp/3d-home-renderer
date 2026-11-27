@@ -13,6 +13,7 @@ export type { QualityParams, QualityInput } from './core/quality.js';
 export { DEFAULT_QUALITY, QUALITY_RANGES, splitQuality } from './core/quality.js';
 export type { TransformPatch } from './build/buildScene.js';
 export type { PatchOp, MaterialParamsPatch, OverrideParams } from './build/patch.js';
+export type { LightsPatch, LightSlotPatch } from './build/lights.js';
 export type {
   DescribeResult, ParamSchema, ParamScope, ParamAffects, ParamType,
 } from './query/describe.js';

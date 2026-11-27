@@ -87,6 +87,8 @@ const CAPABILITIES: Record<string, 0 | 1> = {
   /* 程序化玻璃：透明混合 + 菲涅耳 + IBL 反射（不走 three 的 transmission，
      那个一开就要把整个场景再渲一遍）。见 bases.glass */
   glass: 1,
+  /* 灯：按槽位改强度 / 颜色 / 位置 / 锥角。关灯用 intensity:0，不重编译 */
+  lights: 1,
 };
 
 /** IR 材质层还没做运行时 patch；这些项先列出来给 UI 预留分组，不冒充可拖滑杆 */

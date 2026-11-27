@@ -176,7 +176,13 @@ export type LightType = 'sun' | 'area' | 'point' | 'spot' | 'hemi';
 export interface IRLight {
   type: LightType;
   color?: string | number;
-  /** 相对强度：1.0 = 基准场景里的取值 */
+  /**
+   * 相对强度：1.0 = 基准场景里的取值。
+   *
+   * **`0` 就是"这盏灯现在关着"**：槽位仍然占着（shader 里那一路灯还在），
+   * 开灯只是把强度改回去，不重编译、不重建场景。这是有意的接口形态 ——
+   * 想表达"关灯"不要删槽位、也不要用 `visible:false`（后者等于少一盏灯，会全场景重编译）。
+   */
   intensity?: number;
   /** sun：方位角/仰角（度） */
   dir?: [number, number];
@@ -196,7 +202,13 @@ export interface IRLight {
   /** hemi：天空色 / 地面色 */
   skyColor?: string | number;
   groundColor?: string | number;
-  /** 只有 sun / spot 允许投影 */
+  /**
+   * 只有 sun / spot 允许投影。
+   *
+   * 注意：`intensity:0` 的灯**仍然占着一个投影预算**（预算在 setScene 时定，改它要重编译）。
+   * 这盏灯以后还要开，就保持 `shadow:true`，关着时它的阴影贴图会被冻结，不额外花钱；
+   * 确定永不开、又没预算分给它的，写 `false`。
+   */
   shadow?: boolean;
 }
 
