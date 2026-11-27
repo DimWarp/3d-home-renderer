@@ -16,9 +16,24 @@ export type SurfaceBase =
 
 export interface IRTexture {
   source: Texture;
+  /** 只在声明时强制；不声明就保留 `Texture` 上的原值（GLTFLoader 已经设对） */
   colorSpace?: 'srgb' | 'linear';
   wrap?: 'repeat' | 'clamp';
   aniso?: number;
+  /**
+   * 一张图覆盖多少米 `[x, y]`。
+   *
+   * - **不给（缺省）= 一张图铺满 UV 0~1**，即 glTF 语义。GLB 自带贴图走这条，
+   *   库不去推算 `repeat` —— 否则沙发上的布纹会被重复成 2.1×0.9 次。
+   * - 给了才按米制平铺：`repeat = uvMeters / size`，与 `surface.size`（一块料多少米）同一套口径。
+   */
+  size?: [number, number];
+  /**
+   * 用哪套 UV。缺省 0（`uv`）。glTF 的 occlusion 常用 TEXCOORD_1，
+   * 但本库的几何只保证有一套米制 `uv`，所以缺省不跟随加载器的 channel，
+   * 想要第二套 UV 的调用者显式写 1。
+   */
+  channel?: 0 | 1;
 }
 
 /**
@@ -90,6 +105,13 @@ export interface IRMaterial {
     roughness?: number;
     metalness?: number;
     normal?: { map: string; scale?: number; flipY?: boolean } | null;
+    /**
+     * glTF 的 ORM 打包图：R=AO / G=粗糙 / B=金属，一张图喂 three 的三个槽
+     * （`aoMap.r` / `roughnessMap.g` / `metalnessMap.b`）。
+     * 给了它，`roughness` / `metalness` 就退化成乘数（与 glTF 一致）。
+     */
+    orm?: { map: string; aoStrength?: number } | null;
+    /** 独占的 AO 贴图；与 `orm` 同时给时以这条为准（只覆盖 AO 那一槽） */
     ao?: { map: string; strength?: number } | null;
     emissive?: { color?: string | number; map?: string | null; intensity?: number } | null;
     alpha?: 'opaque' | 'mask' | 'blend';

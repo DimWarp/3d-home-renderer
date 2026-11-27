@@ -10,6 +10,7 @@ import {
 } from 'three';
 import type { NormalizedIR, Warning } from '../ir/normalize.js';
 import { createMaterial } from '../materials/createMaterial.js';
+import { createTexturePool, type TexturePool } from '../materials/texturePool.js';
 
 export interface BuiltScene {
   root: Group;
@@ -23,10 +24,12 @@ export interface BuiltScene {
   uvByItem: Map<string, [number, number]>;
   /** patch 建出来的材质：按 (物件#槽位#描述符) 缓存，dispose 时统一释放 */
   patchMats: Map<string, Material>;
+  /** 贴图池：patch 换材质时也要按同一套 repeat / 所有权解析贴图 */
+  textures: TexturePool;
   /** 当前材质总数（含 patch 新建的） */
   materialCount(): number;
   dispose(): void;
-  counts: { meshes: number; materials: number; lights: number; triangles: number };
+  counts: { meshes: number; materials: number; lights: number; triangles: number; textures: number };
 }
 
 export interface TransformPatch {
@@ -52,6 +55,9 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
   const root = new Group();
   root.name = 'home-renderer/scene';
 
+  /* ── 贴图 ─────────────────────────────────────────── */
+  const textures = createTexturePool(ir.textures);
+
   /* ── 材质 ─────────────────────────────────────────── */
   const matCache = new Map<string, Material>();
   /* 材质缓存键必须带 uvMeters：程序化基底按"一块料多少米"铺，
@@ -60,7 +66,11 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
     const desc = id ? ir.materials.get(id) : undefined;
     /* 带程序化基底或拼缝层的材质才按 uvMeters 拆：平色材质与尺度无关，拆了只会白涨材质数。
        拼缝层也吃 uvMeters（缝宽按米算），所以它同样要拆。 */
-    const needsUv = !!desc && (desc.base !== 'generic' || desc.surface !== null || desc.pattern !== null);
+    /* 声明了 `texture.size` 的贴图也按米平铺，同样要按 uvMeters 拆材质 */
+    const physicalMap = !!desc && [desc.map, desc.normal?.map, desc.orm?.map, desc.ao?.map]
+      .some((tid) => !!tid && !!ir.textures.get(tid)?.size);
+    const needsUv = !!desc
+      && (desc.base !== 'generic' || desc.surface !== null || desc.pattern !== null || physicalMap);
     const key = needsUv
       ? `${id}|${uvMeters[0].toFixed(3)}x${uvMeters[1].toFixed(3)}`
       : (id ?? '__default');
@@ -70,10 +80,11 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
       desc ?? {
         id: '__default', base: 'generic', bump: { scale: 22, amount: 0, aspect: [1, 1, 1] }, surface: null,
         pattern: null, map: null, color: '#cccccc', tint: 'multiply', roughness: 1, metalness: 0,
-        normal: null, ao: null, emissive: { color: '#000', map: null, intensity: 0 },
+        normal: null, orm: null, ao: null, emissive: { color: '#000', map: null, intensity: 0 },
         alpha: 'opaque', alphaCutoff: 0.5, doubleSided: false, defaultOverlay: null,
       },
       uvMeters,
+      textures,
     );
     matCache.set(key, mat);
     return mat;
@@ -204,13 +215,19 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
     fixes,
     uvByItem,
     patchMats,
+    textures,
     materialCount: () => matCache.size + patchMats.size,
-    counts: { meshes, materials: matCache.size, lights: lights.children.length, triangles },
+    counts: {
+      meshes, materials: matCache.size, lights: lights.children.length, triangles,
+      textures: textures.count(),
+    },
     dispose() {
       for (const m of matCache.values()) m.dispose();
       matCache.clear();
       for (const m of patchMats.values()) m.dispose();
       patchMats.clear();
+      /* 贴图所有权随 setScene 移交，场景换掉就释放（含 KTX2 的 image.close） */
+      textures.dispose();
       objects.clear();
       fixes.clear();
       uvByItem.clear();

@@ -4,12 +4,22 @@
  * 基底是 `generic` 时就是一条平色 PBR，不注入任何 shader（零成本）。
  * 有基底时把程序化表面注入进去：颜色乘在 diffuse 上（调用者的 tint 仍然生效），
  * 粗糙度与法线由基底给。
+ *
+ * 贴图通道（M2-4）与程序化基底是**叠加**关系，不是二选一：
+ *   · `map` 乘在 `color` 上 → `baseColorFactor × 贴图`，也就是 glTF 的 tint 语义；
+ *   · `orm` 一张图喂三个槽（R=AO / G=粗糙 / B=金属），`roughness`/`metalness` 退化成乘数；
+ *   · 基底图案仍然叠进 diffuse —— 给"贴图 + 程序化微结构"留了路，也能只用其中一层。
  */
-import { Color, DoubleSide, FrontSide, MeshStandardMaterial, type Material } from 'three';
+import { Color, DoubleSide, FrontSide, MeshStandardMaterial, Vector2, type Material } from 'three';
 import type { NormalizedMaterial } from '../ir/normalize.js';
 import { applyExtensions } from './surface/inject.js';
+import type { TexturePool } from './texturePool.js';
 
-export function createMaterial(m: NormalizedMaterial, uvMeters: [number, number]): Material {
+export function createMaterial(
+  m: NormalizedMaterial,
+  uvMeters: [number, number],
+  textures: TexturePool,
+): Material {
   const mat = new MeshStandardMaterial({
     color: new Color(m.color),
     roughness: m.roughness,
@@ -22,9 +32,46 @@ export function createMaterial(m: NormalizedMaterial, uvMeters: [number, number]
     // 否则会映射两次（实测整体亮度 +13%）
     toneMapped: false,
   });
+
+  /* ── 贴图 ───────────────────────────────────────────────
+     所有权已随 setScene 移交，这里只赋值，不 dispose、不改调用者的原对象。 */
+  const resolve = (id: string | null | undefined) => textures.resolve(id, uvMeters);
+
+  /* tint:'replace' = 纯色压平：连贴图一起丢掉，只剩 baseColorFactor。
+     注意 orm / normal 不受影响 —— "刷成纯色"不该把表面的凹凸也刷没。 */
+  if (m.tint !== 'replace') {
+    const map = resolve(m.map);
+    if (map) mat.map = map;
+  }
+
+  const orm = resolve(m.orm?.map);
+  if (orm) {
+    /* glTF 的 ORM 打包：three 正好按 R/G/B 分别读 ao/roughness/metalness 三槽 */
+    mat.aoMap = orm;
+    mat.roughnessMap = orm;
+    mat.metalnessMap = orm;
+    mat.aoMapIntensity = m.orm?.aoStrength ?? 1;
+  }
+  const ao = resolve(m.ao?.map);
+  if (ao) {
+    mat.aoMap = ao;
+    mat.aoMapIntensity = m.ao?.strength ?? 1;
+  }
+
+  const normal = resolve(m.normal?.map);
+  if (normal) {
+    mat.normalMap = normal;
+    const s = m.normal?.scale ?? 1;
+    /* three 没有"贴图级 flipY"开关：DirectX 朝下的法线图要翻绿通道，
+       等价于 normalScale.y 取负（glTF 是 OpenGL 朝上，默认不翻） */
+    mat.normalScale = new Vector2(s, m.normal?.flipY ? -s : s);
+  }
+
   if (m.emissive.intensity > 0) {
     mat.emissive = new Color(m.emissive.color);
     mat.emissiveIntensity = m.emissive.intensity;
+    const em = resolve(m.emissive.map);
+    if (em) mat.emissiveMap = em;
   }
 
   /* 三层注入：

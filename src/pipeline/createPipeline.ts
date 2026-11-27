@@ -67,7 +67,8 @@ export const DEFAULT_PIPELINE: PipelineParams = {
   gradeOn: true,
   dofAperture: 1.6,
   dofMaxCoC: 7,
-  dofOn: true,
+  /* 景深是气氛项，和雾同理：不替调用者"什么都没说就开"。想要就在 setPipeline 里显式打开。 */
+  dofOn: false,
   dofFocus: 'auto',
 };
 

@@ -500,6 +500,32 @@ setLights({
 
 **已知限制：光穿墙**。区域光不投影，隔壁房间的灯会照亮本房间。缓解靠"主光用方向光（有阴影、被墙挡）+ 区域光只做近窗补光（小 `distance`/`decay`）"。单房间视角通常不暴露，俯视与全屋漫游会暴露。
 
+### 8.5.1 贴图通道（M2-4 落地）
+
+材质描述符里只出现**贴图 id**，`Texture` 对象装在 `ir.textures` 另一张表里 —— 这样描述符
+永远是纯数据，可以 `JSON.stringify` 做 diff / 缓存键（`patch` 的材质缓存就靠它）。
+
+| 槽 | IR 字段 | 说明 |
+|---|---|---|
+| 颜色 | `material.map` | 乘在 `pbr.color` 上（glTF 语义）；`tint:'replace'` 时整张丢掉 |
+| 法线 | `pbr.normal.map` + `scale` / `flipY` | `flipY` 落 `normalScale.y` 取负（three 没有贴图级开关） |
+| ORM | `pbr.orm.map`（+`aoStrength`） | 一张图喂 `aoMap.r` / `roughnessMap.g` / `metalnessMap.b`，与 glTF 一致 |
+| 独立 AO | `pbr.ao.map` + `strength` | 与 `orm` 同时给时只覆盖 AO 那一槽 |
+| 自发光 | `pbr.emissive.map` | 与 `emissive.color/intensity` 相乘 |
+
+**三条不许动的口径**：
+
+1. **`texture.size` 缺省不推算**。缺省 = 一张图铺满 UV 0~1（glTF 语义）。GLB 自带贴图的
+   美术就是按 0~1 做的，一旦默认按米平铺，布纹会被重复成 2.1×0.9 次还露接缝。
+   给了 `size` 才走 `repeat = uvMeters / size`，此时**克隆** `Texture`（共享 `source`，
+   GPU 上仍是同一张图），不动调用者的原对象。
+2. **不越权覆盖加载器的成果**。`colorSpace` / `wrap` / `aniso` 只在 IR 显式声明时强制，
+   否则保留 `Texture` 原值 —— GLTFLoader 已经设对了，覆盖等于把美术的成果抹掉。
+   只有 `channel` 例外：**缺省强制 0**，因为本库几何只保证一套米制 `uv`，
+   照搬 glTF 的 TEXCOORD_1 会"挂了但静默不生效"。
+3. **不复用**。贴图严格跟随它的物件，引用归零立刻释放；库不维护跨场景贴图池，
+   同一张 `Texture` 不能跨 `setScene` 第二次使用（见 §9.1）。
+
 ### 8.6 灯具联动（库不认识"灯具"）
 
 家装里"灯具模型 + 光源 + 开关"是一件业务，但库只看到两件互不相关的东西：
@@ -531,6 +557,8 @@ setLights({
 | GPU buffer / program / render target | 库 | 库 |
 
 > **调用者把 `Texture` / `BufferGeometry` 交给 `setScene` 后，所有权移交，不得再复用或自行 dispose；贴图的 `image` 在库释放前不得 `close()`。**
+> 贴图还有一条更严的：**同一个 `Texture` 对象不许跨 `setScene` 复用**（换场景即释放，复用会黑图）。
+> 释放时连 KTX2 的 `image.close()` 一起做 —— three 的 `Texture.dispose()` 不管这个。
 > 否则会出现"我们 dispose 了、调用者在别处又用同一张图 → 黑图"这种极难查的 bug。
 
 ### 9.2 引用计数

@@ -60,6 +60,7 @@ export interface NormalizedMaterial {
   roughness: number;
   metalness: number;
   normal: { map: string; scale: number; flipY: boolean } | null;
+  orm: { map: string; aoStrength: number } | null;
   ao: { map: string; strength: number } | null;
   emissive: { color: string | number; map: string | null; intensity: number };
   alpha: 'opaque' | 'mask' | 'blend';
@@ -194,6 +195,7 @@ export const DEFAULT_MATERIAL = (id: string): NormalizedMaterial => ({
   roughness: 1,
   metalness: 0,
   normal: null,
+  orm: null,
   ao: null,
   emissive: { color: '#000000', map: null, intensity: 0 },
   alpha: 'opaque',
@@ -277,6 +279,9 @@ export function normalizeMaterial(
       flipY: p.normal.flipY === true,
     };
   }
+  if (isObj(p.orm) && typeof p.orm.map === 'string') {
+    m.orm = { map: p.orm.map, aoStrength: Math.max(0, num(p.orm.aoStrength, 1)) };
+  }
   if (isObj(p.ao) && typeof p.ao.map === 'string') {
     m.ao = { map: p.ao.map, strength: num(p.ao.strength, 1) };
   }
@@ -307,18 +312,41 @@ export function normalizeIR(ir: IR): { ir: NormalizedIR; warnings: Warning[] } {
   if (ir.units && !(ir.units in UNIT_SCALE)) warn('IR_UNITS_UNKNOWN', 'units', `未知单位 ${String(ir.units)}，按米处理`);
   if (ir.up && ir.up !== 'y' && ir.up !== 'z') warn('IR_UP_UNKNOWN', 'up', `未知上方向 ${String(ir.up)}，按 Y-up 处理`);
 
+  /* ── 贴图（原样托管，所有权在 setScene 时移交） ─────────
+     先于材质处理：材质要按 id 查到贴图，查不到就降级并告警。 */
+  const textures = new Map<string, NonNullable<IR['textures']>[string]>();
+  for (const [id, tex] of Object.entries(ir.textures ?? {})) {
+    if (!isObj(tex) || tex.source == null) { warn('TEX_BAD', `textures.${id}`, '贴图缺少 source，已跳过'); continue; }
+    const sizeRaw = Array.isArray(tex.size) ? num2(tex.size) : null;
+    if (Array.isArray(tex.size) && !(sizeRaw && sizeRaw[0] > 0 && sizeRaw[1] > 0)) {
+      warn('TEX_BAD_SIZE', `textures.${id}.size`, 'size 必须是两个正数（一张图覆盖多少米），已忽略');
+    }
+    textures.set(id, {
+      ...tex,
+      /* size 非法就当没写：缺省 = 铺满 UV 0~1，不会被错算成平铺 */
+      size: sizeRaw && sizeRaw[0] > 0 && sizeRaw[1] > 0 ? sizeRaw : undefined,
+      channel: tex.channel === 1 ? 1 : 0,
+    } as NonNullable<IR['textures']>[string]);
+  }
+
   /* ── 材质 ───────────────────────────────────────────── */
   const materials = new Map<string, NormalizedMaterial>();
   for (const [id, raw] of Object.entries(ir.materials ?? {})) {
     const m = normalizeMaterial(raw, id, warn);
-    if (m) materials.set(id, m);
-  }
-
-  /* ── 贴图（原样托管，所有权在 setScene 时移交） ───────── */
-  const textures = new Map<string, NonNullable<IR['textures']>[string]>();
-  for (const [id, tex] of Object.entries(ir.textures ?? {})) {
-    if (!isObj(tex) || tex.source == null) { warn('TEX_BAD', `textures.${id}`, '贴图缺少 source，已跳过'); continue; }
-    textures.set(id, tex as NonNullable<IR['textures']>[string]);
+    if (!m) continue;
+    /* 贴图引用必须查得到；查不到就降级成"没有这张图"，不静默画错 */
+    const drop = (slot: string, ref: string | null | undefined): string | null => {
+      if (typeof ref !== 'string') return null;
+      if (textures.has(ref)) return ref;
+      warn('TEX_MISSING', `materials.${id}.${slot}`, `引用了不存在的贴图 ${ref}，该槽已忽略`);
+      return null;
+    };
+    m.map = drop('map', m.map);
+    if (m.normal && !drop('pbr.normal', m.normal.map)) m.normal = null;
+    if (m.orm && !drop('pbr.orm', m.orm.map)) m.orm = null;
+    if (m.ao && !drop('pbr.ao', m.ao.map)) m.ao = null;
+    if (m.emissive.map && !drop('pbr.emissive', m.emissive.map)) m.emissive.map = null;
+    materials.set(id, m);
   }
 
   /* ── 资产 ───────────────────────────────────────────── */

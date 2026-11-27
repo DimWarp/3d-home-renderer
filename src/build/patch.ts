@@ -199,7 +199,7 @@ export function applyPatch(built: BuiltScene | null, ops: readonly PatchOp[], wa
           const key = `${op.id}#${i}#${JSON.stringify(desc)}`;
           let mat = built.patchMats.get(key);
           if (!mat) {
-            mat = createMaterial(desc!, uv as [number, number]);
+            mat = createMaterial(desc!, uv as [number, number], built.textures);
             built.patchMats.set(key, mat);
           }
           if (next[i] !== mat) {

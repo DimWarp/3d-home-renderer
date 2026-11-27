@@ -176,7 +176,7 @@ mm 场景的 `fix[0] = 0.001` 且平移分量保持 1（验收 #21 的前置）�
 
 ---
 
-## M2 材质（进行中）
+## M2 材质 ✅
 
 ### M2-1 基底机制 + 木材 + 世界空间细节层 ✅ 已完成
 
@@ -222,48 +222,40 @@ mm 场景的 `fix[0] = 0.001` 且平移分量保持 1（验收 #21 的前置）�
 - 修掉 `aoRadius`：schema 标它 uniform，但原来只有重建管线才生效
 - 示例仓的参数面板完全由 describe() 生成，页面不写滑杆表；验收 #24 有独立测试
 
-### M2-4 贴图通道（`map` / `normal` / `ao` / `emissive.map`）⬜ 待做
+### M2-4 贴图通道 ✅ 已完成
 
-**入口早就铺好了，缺的只是最后一公里**：`IRTexture` 与 `textures` 表在 IR 里（`types.ts`），
-`normalizeIR` 已经校验并统计（`counts.textures`），`NormalizedMaterial` 一路带着
-`map / normal / ao / emissive.map / tint` 走到 `buildScene` 门口 —— `createMaterial()`
-没读它们而已。
+四路贴图接通：`map`（颜色）/ `pbr.normal` / `pbr.orm`（AO+粗糙+金属合一）/ `pbr.emissive.map`，
+外加 `pbr.ao`（独立 AO）。描述符仍然只有 id 字符串，`Texture` 对象装在 `ir.textures` 里。
 
-**口径（用户 2026-11-27 拍板，选 B）**：
+**口径（拍板拍下来的，改之前先读）**：
 
-- 贴图平铺走**米制**：`repeat = uvMeters / texture.size`，与 `surface.size`（一块料多少米）同一套语义；
-- **`texture.size` 缺省不推算**，缺省 = 一张图铺满 UV 0~1（即 glTF 语义）。这条是硬要求：
-  GLB 自带贴图的美术就是按 0~1 做的，一旦默认按米平铺，沙发上的布纹会被重复成 2.1×0.9 次，
-  图案缩小还会露接缝。
-- **不越权覆盖加载器的成果**：`colorSpace` 只在 IR 显式声明时强制，未声明则保留 `Texture` 原值
-  （GLTFLoader 已经设对）；`wrap` / `aniso` 同理；**`flipY` 一律不碰**。
-- `normal.flipY` 落到 `normalScale.y *= -1`（three 没有贴图级 flipY 开关）。
+- **`texture.size` 缺省不推算**：缺省 = 一张图铺满 UV 0~1（glTF 语义）。GLB 自带贴图的美术
+  就是按 0~1 做的，一旦默认按米平铺，沙发上的布纹会被重复成 2.1×0.9 次、还会露接缝。
+- 给了 `size` 才走 **`repeat = uvMeters / size`**，与 `surface.size` 同一套米制口径。
+  此时**克隆** `Texture`（`clone()` 共享 `source`，GPU 上还是同一张图），不改调用者的原对象 ——
+  否则同一张图铺在两个 uvMeters 不同的物件上会互相打架。
+- **不越权覆盖加载器的成果**：`colorSpace` / `wrap` / `aniso` 只在 IR 显式声明时强制，
+  未声明就保留原值（GLTFLoader 已经设对）；`flipY` 一律不碰。
+- **`channel` 缺省强制 0**：本库的几何只保证一套米制 `uv`。glTF 的 occlusion 常挂 TEXCOORD_1，
+  照搬加载器的 channel 会"挂了但静默不生效"。要第二套 UV 的调用者显式写 `channel: 1`。
+- `pbr.tint: 'replace'` = **纯色压平**：连 `map` 一起丢掉，但 **不动** `normal` / `orm` ——
+  "刷成纯色"不该把表面的凹凸也刷没。`multiply`（默认）则把颜色乘在贴图上。
+- `orm` 一张图喂三个槽（three 正好按 R/G/B 读 `aoMap.r` / `roughnessMap.g` / `metalnessMap.b`），
+  此时 `roughness` / `metalness` 退化成乘数，与 glTF 一致。
+- `normal.flipY` 落到 `normalScale.y` 取负（three 没有贴图级 flipY 开关）。
 
-**另外两条（同日拍板）**：
+**所有权**：`setScene` 即移交。库不维护跨场景贴图池，同一张 `Texture` 不能给第二个
+`setScene` 用（会黑图）。`dispose()` / 换场景时连克隆带原图一起释放，含 KTX2 的
+`image.close()`（three 的 `Texture.dispose` 不负责这个）。`stats.textures` 报当前持有几张。
 
-1. `pbr.tint: 'replace'` 走 **A：完全压平** —— 纯色盖掉贴图，丢掉全部明暗（"把这张椅子刷成纯白"）。
-   与 `multiply`（默认，保留贴图明暗、只调色）是同一段 shader 的两个分支。
-2. **贴图不复用，严格跟随物件**：调用者把 `Texture` 交给 `setScene` 即移交所有权；
-   从文件加载的材质只跟着它那件物件走，**引用全部释放后贴图立刻释放**（含 KTX2 的 `image.close()`）。
-   库不维护跨场景的贴图池，也不得缓存同一张 `Texture` 给第二个场景用。
-   代价：**同一个 `Texture` 对象不能跨 `setScene` 复用**，否则黑图 —— 调用者要换场景就重新加载。
-   `stats.textures` 要能反映"当前持有几张"，M5 的"切 20 个户型不涨"靠这条守住。
+**实现**：`materials/texturePool.ts`（解析 / 克隆 / 释放）、`createMaterial.ts`（四个槽 +
+tint 分支）、`normalize.ts`（贴图字段校验 + 材质引用查表，未知 id 降级成 `TEX_MISSING`）。
+`buildScene.counts.textures`、`stats.textures`、`describe().capabilities.textures` 一并接上。
+测试 `test/textures.mjs` 9 条，每条对应上面一条口径。
 
-`orm`（可选槽，见"待定"）：素材普遍是 glTF 打包的 **metallicRoughness + occlusion 同图**
-（R=AO / G=粗糙 / B=金属），三通道落在 three 的 `aoMap.r` / `roughnessMap.g` / `metalnessMap.b` 上，
-一张图能同时喂三个槽。
-
-**待定（需调用者口径）**：IR 目前只有 `map` / `normal` / `ao` / `emissive.map`，
-**没有 metallicRoughness**。示例素材（如沙发）是完整 PBR 套，缺这一槽就只剩一个标量粗糙度。
-两个选法：① 加 `pbr.orm: { map, aoStrength }`，一张图喂三个槽（省带宽，与 glTF 一致）；
-② 拆成 `roughnessMap` / `metalnessMap` 两个独立槽（更通用，但和 ao 重复绑定）。
-
-**已预见的坑**：
-
-- `aoMap` 默认吃 `uv1`（第二套 UV），合并几何只有一套 `uv`，挂了也静默无效 → 要么复制 UV，要么显式设 channel
-- `patch({op:'materials'})` 的缓存键是 `JSON.stringify(desc)`，`map` 必须是 **id 字符串**不是 `Texture`，
-  否则键直接废掉（现在是对的，别改坏）
-- 实例化组按材质 hash 分组，所以不同贴图天然拆组；逐实例换贴图要靠材质图集 + 预留的 `aUvOffset`
+**示例侧**：`loadGlb` 把 GLB 的贴图登记成 `ir.textures`（只给 `source`，一个属性都不覆盖），
+并把每个 primitive 的材质原样转成 IR 描述符；沙发的 6 个槽用 `materials: ['file']` 直接吃原贴图。
+四机位重拍后人审：布纹、缝线、框体明暗都对。
 
 ### M3-1 高频变换通道 ✅ 已完成
 
@@ -280,6 +272,13 @@ mm 场景的 `fix[0] = 0.001` 且平移分量保持 1（验收 #21 的前置）�
 - **`setSelection` / `setHover` 不做**（用户 2026-11-27 拍板，长期有效）：描边、悬停高亮
   全部由调用者经 `overlay` 自绘。库只提供挂载点与渲染，不判断"什么被选中"，也不提供
   描边形状/粗细/颜色的配置面 —— 一旦做了，就要跟着业务语义（单选/多选/框选）一起长
+
+### M2-5 管线默认值调整 ✅ 已完成
+
+- **景深（`dofOn`）默认关闭**（2026-11-27 拍板）：和雾同理，它是最贵的几项之一、
+  也是纯气氛项，不该"调用者什么都没说就替他开"。想要的人在 `setPipeline` 里显式打开。
+- 顺带核对：`describe()` 里 `pipeline.dofOn` 的 `def` 读的是运行时值，所以面板上的
+  勾选状态会自动跟着变，不用改 schema。
 
 ### M3-2 patch 通道 ✅ 已完成
 
