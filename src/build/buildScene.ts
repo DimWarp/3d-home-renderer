@@ -5,8 +5,8 @@
  * 合批单独做、并用"开/关合批两图应当一致"来验——否则画面不对时分不清是谁的问题。
  */
 import {
-  AmbientLight, Box3, Color, DirectionalLight, Group, HemisphereLight, Matrix4,
-  Mesh, Object3D, PointLight, SpotLight, Vector3, type Material,
+  AmbientLight, Box3, Color, DirectionalLight, Group, HemisphereLight, InstancedMesh, Matrix4,
+  Mesh, Object3D, PointLight, SpotLight, Vector3, type BufferGeometry, type Material,
 } from 'three';
 import type { NormalizedIR, Warning } from '../ir/normalize.js';
 import { createMaterial } from '../materials/createMaterial.js';
@@ -16,8 +16,22 @@ export interface BuiltScene {
   root: Group;
   /** 主太阳：体积雾与光束要用它的方向与颜色。没有方向光时为 null */
   sun: { dir: Vector3; color: Color; intensity: number } | null;
-  /** 高频通道用：id → Mesh。只写 matrix，不碰场景拓扑 */
+  /**
+   * 独立 Mesh 的物件：id → Mesh。
+   *
+   * **只含没进实例组的物件** —— 进了组的那件不是独立 Mesh，写它的 matrix 没有意义。
+   * 新代码请用 `items`（两条路径都能处理），`objects` 留着给"就是想要那个 Mesh"的场合。
+   */
   objects: Map<string, Mesh>;
+  /** 全部物件：id → { 所在 Mesh / 实例下标 }。实例下标 -1 = 独立 Mesh */
+  items: Map<string, ItemHandle>;
+  /** 实例组（只含 ≥2 件的组） */
+  groups: InstancedGroup[];
+  /**
+   * 可变的场景计数器。patch 拆组会改变 mesh / 实例数，必须让 `counts` 跟着变
+   * —— 否则 `stats` 会一直报"拆组前的数"，那是最容易骗到调用者的谎报。
+   */
+  counters: { meshes: number; instances: number };
   /** 每个资产的单位/轴向修正，setTransforms 要把 item.matrix × fix 写回 mesh */
   fixes: Map<string, Matrix4>;
   /** patch 用：每个物件的 uvMeters（换材质时要按同样的物理尺度铺） */
@@ -29,7 +43,31 @@ export interface BuiltScene {
   /** 当前材质总数（含 patch 新建的） */
   materialCount(): number;
   dispose(): void;
-  counts: { meshes: number; materials: number; lights: number; triangles: number; textures: number };
+  counts: {
+    /** 物件数（IR 里真正建出来的） */
+    items: number;
+    /** 场景里的 Mesh / InstancedMesh 对象数（= draw call 的容器数） */
+    meshes: number;
+    /** 进了实例组的物件数 */
+    instances: number;
+    groups: number;
+    materials: number; lights: number; triangles: number; textures: number;
+  };
+}
+
+export interface ItemHandle {
+  /** 独立 Mesh，或它所在的那个 InstancedMesh（看 `group` 判断） */
+  mesh: Mesh | InstancedMesh;
+  /** 在实例组里的下标；-1 表示它就是独立 Mesh */
+  instance: number;
+  group: InstancedGroup | null;
+}
+
+export interface InstancedGroup {
+  key: string;
+  mesh: InstancedMesh;
+  /** 实例下标 → 物件 id（换位置后要跟着改） */
+  owners: string[];
 }
 
 export interface TransformPatch {
@@ -60,36 +98,6 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
 
   /* ── 材质 ─────────────────────────────────────────── */
   const matCache = new Map<string, Material>();
-  /* 材质缓存键必须带 uvMeters：程序化基底按"一块料多少米"铺，
-     同一个材质铺在地板和茶几上是不同的平铺次数 */
-  const materialFor = (id: string | null, uvMeters: [number, number]): Material => {
-    const desc = id ? ir.materials.get(id) : undefined;
-    /* 带程序化基底或拼缝层的材质才按 uvMeters 拆：平色材质与尺度无关，拆了只会白涨材质数。
-       拼缝层也吃 uvMeters（缝宽按米算），所以它同样要拆。 */
-    /* 声明了 `texture.size` 的贴图也按米平铺，同样要按 uvMeters 拆材质 */
-    const physicalMap = !!desc && [desc.map, desc.normal?.map, desc.orm?.map, desc.ao?.map]
-      .some((tid) => !!tid && !!ir.textures.get(tid)?.size);
-    const needsUv = !!desc
-      && (desc.base !== 'generic' || desc.surface !== null || desc.pattern !== null || physicalMap);
-    const key = needsUv
-      ? `${id}|${uvMeters[0].toFixed(3)}x${uvMeters[1].toFixed(3)}`
-      : (id ?? '__default');
-    const hit = matCache.get(key);
-    if (hit) return hit;
-    const mat = createMaterial(
-      desc ?? {
-        id: '__default', base: 'generic', bump: { scale: 22, amount: 0, aspect: [1, 1, 1] }, surface: null,
-        pattern: null, map: null, color: '#cccccc', tint: 'multiply', roughness: 1, metalness: 0,
-        normal: null, orm: null, ao: null, emissive: { color: '#000', map: null, intensity: 0 },
-        alpha: 'opaque', alphaCutoff: 0.5, doubleSided: false, defaultOverlay: null,
-      },
-      uvMeters,
-      textures,
-    );
-    matCache.set(key, mat);
-    return mat;
-  };
-
   /** UV 0~1 跨越多少米：优先用调用者声明的，缺省按包围盒最大的两个边推断 */
   const uvMetersOf = (asset: NonNullable<ReturnType<typeof ir.assets.get>>): [number, number] => {
     if (asset.uvMeters) return asset.uvMeters;
@@ -101,15 +109,69 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
     return [Math.max(d[0] ?? 1, 1e-3), Math.max(d[1] ?? 1, 1e-3)];
   };
 
-  /* ── 物件 ─────────────────────────────────────────── */
+  /* ── 物件 ───────────────────────────────────────────
+     先分组、后建对象：几何 + 整套槽位材质 + 阴影标志都相同的物件合进一个
+     InstancedMesh，draw call 从 N 降到 1（多槽几何是"每组 1 次"，不是每物件一次）。
+
+     只有 1 件的组仍然用普通 Mesh：包一层 InstancedMesh 只多一次矩阵间接，
+     却要给 patch / setTransforms 多铺一条分支，还可能把"单件"的语义搅乱。 */
   const tmp = new Matrix4();
   const fix = new Matrix4();
   const objects = new Map<string, Mesh>();
+  const items = new Map<string, ItemHandle>();
+  const groups: InstancedGroup[] = [];
   const fixes = new Map<string, Matrix4>();
   const uvByItem = new Map<string, [number, number]>();
   const patchMats = new Map<string, Material>();
-  let meshes = 0;
-  let triangles = 0;
+  /* 用可变计数器 + getter 暴露：patch 拆组会改变 mesh / 实例数，counts 不能是快照 */
+  const stat = { meshes: 0, objectCount: 0, instances: 0, triangles: 0 };
+
+  /** 组键：几何 + 每个槽的材质（含 uvMeters 派生）+ 阴影标志 */
+  interface Bucket {
+    key: string;
+    geometry: BufferGeometry;
+    material: Material | Material[];
+    entries: { id: string; world: Matrix4 }[];
+  }
+  const buckets = new Map<string, Bucket>();
+
+  const materialFor = (id: string | null, uvMeters: [number, number]): { mat: Material; key: string } => {
+    const desc = id ? ir.materials.get(id) : undefined;
+    const physicalMap = !!desc && [desc.map, desc.normal?.map, desc.orm?.map, desc.ao?.map]
+      .some((tid) => !!tid && !!ir.textures.get(tid)?.size);
+    const needsUv = !!desc
+      && (desc.base !== 'generic' || desc.surface !== null || desc.pattern !== null || physicalMap);
+    const key = needsUv
+      ? `${id}|${uvMeters[0].toFixed(3)}x${uvMeters[1].toFixed(3)}`
+      : (id ?? '__default');
+    const hit = matCache.get(key);
+    if (hit) return { mat: hit, key };
+    const mat = createMaterial(
+      desc ?? {
+        id: '__default', base: 'generic', bump: { scale: 22, amount: 0, aspect: [1, 1, 1] }, surface: null,
+        pattern: null, map: null, color: '#cccccc', tint: 'multiply', roughness: 1, metalness: 0,
+        normal: null, orm: null, ao: null, emissive: { color: '#000', map: null, intensity: 0 },
+        alpha: 'opaque', alphaCutoff: 0.5, doubleSided: false, defaultOverlay: null,
+      },
+      uvMeters,
+      textures,
+    );
+    matCache.set(key, mat);
+    return { mat, key };
+  };
+
+  /* 先把材质预备好（分组要看材质身份），再决定谁进组、谁单独成 Mesh */
+  const prepared: {
+    id: string;
+    item: typeof ir.items[number];
+    geometry: BufferGeometry;
+    material: Material | Material[];
+    matKeys: string[];
+    transparent: boolean;
+    world: Matrix4;
+    uvMeters: [number, number];
+    triangles: number;
+  }[] = [];
 
   for (const item of ir.items) {
     const asset = ir.assets.get(item.asset);
@@ -118,30 +180,113 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
     const slots = Math.max(1, asset.slots);
     const uvMeters = uvMetersOf(asset);
     const mats: Material[] = [];
-    for (let s = 0; s < slots; s++) mats.push(materialFor(item.materials[s] ?? null, uvMeters));
-
-    const mesh = new Mesh(asset.geometry, mats.length === 1 ? mats[0]! : mats);
-    mesh.name = item.id;
-    objects.set(item.id, mesh);
-    uvByItem.set(item.id, uvMeters);
+    const matKeys: string[] = [];
+    for (let s = 0; s < slots; s++) {
+      const r = materialFor(item.materials[s] ?? null, uvMeters);
+      mats.push(r.mat);
+      matKeys.push(r.key);
+    }
 
     // 世界矩阵 = item.matrix × 单位/轴向修正
     fix.fromArray(asset.fix as number[]);
     fixes.set(item.id, fix.clone());
-    tmp.fromArray(item.matrix);
-    tmp.multiply(fix);
+    tmp.fromArray(item.matrix).multiply(fix);
+    uvByItem.set(item.id, uvMeters);
+    stat.objectCount++;
+    stat.triangles += asset.triangles;
+
+    prepared.push({
+      id: item.id,
+      item,
+      geometry: asset.geometry,
+      material: mats.length === 1 ? mats[0]! : mats,
+      matKeys,
+      /* 透明件不进实例组：必须按距离远→近排序，组内没法单独排（架构 §7.3） */
+      transparent: mats.some((m) => m.transparent),
+      world: tmp.clone(),
+      uvMeters,
+      triangles: asset.triangles,
+    });
+  }
+
+  for (const p of prepared) {
+    const shareable = p.item.visible && !p.transparent;
+    if (shareable) {
+      const key = `${p.id && ''}${p.item.asset}|${p.matKeys.join(',')}|${
+        p.item.castShadow ? 1 : 0}${p.item.receiveShadow ? 1 : 0}`;
+      let b = buckets.get(key);
+      if (!b) {
+        b = { key, geometry: p.geometry, material: p.material, entries: [] };
+        buckets.set(key, b);
+      }
+      b.entries.push({ id: p.id, world: p.world });
+      continue;
+    }
+    /* 不可见或半透明的：单独成 Mesh，行为与"没做实例化"时完全一致 */
+    const mesh = new Mesh(p.geometry, p.material);
+    mesh.name = p.id;
     mesh.matrixAutoUpdate = false;
-    mesh.matrix.copy(tmp);
+    mesh.matrix.copy(p.world);
     mesh.matrixWorldNeedsUpdate = true;
-
-    mesh.visible = item.visible;
-    mesh.castShadow = item.castShadow;
-    mesh.receiveShadow = item.receiveShadow;
-    mesh.userData.dynamic = item.dynamic;
-
+    mesh.visible = p.item.visible;
+    mesh.castShadow = p.item.castShadow;
+    mesh.receiveShadow = p.item.receiveShadow;
+    mesh.userData.dynamic = p.item.dynamic;
     root.add(mesh);
-    meshes++;
-    triangles += asset.triangles;
+    objects.set(p.id, mesh);
+    items.set(p.id, { mesh, instance: -1, group: null });
+    stat.meshes++;
+  }
+
+  for (const b of buckets.values()) {
+    if (b.entries.length === 1) {
+      /* 凑不齐 2 件的组：还是普通 Mesh，别为省 0 个 draw call 加一层间接 */
+      const e = b.entries[0]!;
+      const p = prepared.find((x) => x.id === e.id)!;
+      const mesh = new Mesh(b.geometry, b.material);
+      mesh.name = e.id;
+      mesh.matrixAutoUpdate = false;
+      mesh.matrix.copy(e.world);
+      mesh.matrixWorldNeedsUpdate = true;
+      mesh.visible = p.item.visible;
+      mesh.castShadow = p.item.castShadow;
+      mesh.receiveShadow = p.item.receiveShadow;
+      mesh.userData.dynamic = p.item.dynamic;
+      root.add(mesh);
+      objects.set(e.id, mesh);
+      items.set(e.id, { mesh, instance: -1, group: null });
+      stat.meshes++;
+      continue;
+    }
+
+    const inst = new InstancedMesh(b.geometry, b.material, b.entries.length);
+    inst.name = `h3d-inst:${b.entries.length}`;
+    inst.matrixAutoUpdate = false;
+    const p0 = prepared.find((x) => x.id === b.entries[0]!.id)!;
+    inst.castShadow = p0.item.castShadow;
+    inst.receiveShadow = p0.item.receiveShadow;
+    inst.userData.dynamic = p0.item.dynamic;
+
+    /* 组对象必须整组共用同一个引用：patch 拆组时要靠 indexOf 找到它 */
+    const owners: string[] = [];
+    const group: InstancedGroup = { key: b.key, mesh: inst, owners };
+    b.entries.forEach((e, i) => {
+      inst.setMatrixAt(i, e.world);
+      owners.push(e.id);
+      items.set(e.id, { mesh: inst, instance: i, group });
+    });
+    inst.count = b.entries.length;
+    inst.instanceMatrix.needsUpdate = true;
+    /* 实例的包围盒不跟着 setTransforms 自动更新；关掉视锥剔除，别让它"整组消失"。
+       阴影相机贴合要用 boundingBox，这里先算一遍。 */
+    inst.frustumCulled = false;
+    inst.computeBoundingBox();
+    inst.computeBoundingSphere();
+
+    root.add(inst);
+    groups.push(group);
+    stat.meshes++;
+    stat.instances += b.entries.length;
   }
 
   /* ── 灯 ───────────────────────────────────────────── */
@@ -214,12 +359,21 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
     objects,
     fixes,
     uvByItem,
+    items,
+    groups,
+    counters: stat,
     patchMats,
     textures,
     materialCount: () => matCache.size + patchMats.size,
     counts: {
-      meshes, materials: matCache.size, lights: lights.children.length, triangles,
-      textures: textures.count(),
+      get items() { return stat.objectCount; },
+      get meshes() { return stat.meshes; },
+      get instances() { return stat.instances; },
+      get groups() { return groups.length; },
+      get materials() { return matCache.size + patchMats.size; },
+      get lights() { return lights.children.length; },
+      get triangles() { return stat.triangles; },
+      get textures() { return textures.count(); },
     },
     dispose() {
       for (const m of matCache.values()) m.dispose();
@@ -228,6 +382,9 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
       patchMats.clear();
       /* 贴图所有权随 setScene 移交，场景换掉就释放（含 KTX2 的 image.close） */
       textures.dispose();
+      for (const g of groups) g.mesh.dispose();
+      groups.length = 0;
+      items.clear();
       objects.clear();
       fixes.clear();
       uvByItem.clear();
@@ -250,9 +407,9 @@ export function applyTransforms(built: BuiltScene | null, patches: readonly Tran
       warnings.push({ code: 'TRANSFORM_BAD_ID', path: 'setTransforms', message: '变换项缺 id' });
       continue;
     }
-    const mesh = built?.objects.get(p.id);
+    const handle = built?.items.get(p.id);
     const fix = built?.fixes.get(p.id);
-    if (!mesh || !fix) {
+    if (!handle || !fix) {
       warnings.push({ code: 'TRANSFORM_UNKNOWN_ID', path: `setTransforms.${p.id}`, message: `未知物件 ${p.id}` });
       continue;
     }
@@ -262,8 +419,16 @@ export function applyTransforms(built: BuiltScene | null, patches: readonly Tran
       continue;
     }
     tmp.fromArray(m as number[]).multiply(fix);
-    mesh.matrix.copy(tmp);
-    mesh.matrixWorldNeedsUpdate = true;
+    if (!handle.group) {
+      const mesh = handle.mesh as Mesh;
+      mesh.matrix.copy(tmp);
+      mesh.matrixWorldNeedsUpdate = true;
+    } else {
+      /* 实例化：只写这一行 instanceMatrix，整组共用一次上传；不碰场景拓扑 */
+      const inst = handle.mesh as InstancedMesh;
+      inst.setMatrixAt(handle.instance, tmp);
+      inst.instanceMatrix.needsUpdate = true;
+    }
   }
   return warnings;
 }

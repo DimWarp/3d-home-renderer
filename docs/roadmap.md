@@ -268,7 +268,7 @@ tint 分支）、`normalize.ts`（贴图字段校验 + 材质引用查表，未�
 - `overlay` 挂载点：库把 Group 挂在渲染场景里，调用者往里放自己的对象
   （选中线框、标注）。库只负责挂载与渲染，不读不改不 dispose；
   不进 stats.meshes，但会计入 draw call；不参与包围盒与阴影拟合
-- 剩余：`patch` / `setOverrides` 与实例化通道。
+- 剩余：`patch` / `setOverrides` 与实例化通道（后两项见下）。
 - **`setSelection` / `setHover` 不做**（用户 2026-11-27 拍板，长期有效）：描边、悬停高亮
   全部由调用者经 `overlay` 自绘。库只提供挂载点与渲染，不判断"什么被选中"，也不提供
   描边形状/粗细/颜色的配置面 —— 一旦做了，就要跟着业务语义（单选/多选/框选）一起长
@@ -279,6 +279,29 @@ tint 分支）、`normalize.ts`（贴图字段校验 + 材质引用查表，未�
   也是纯气氛项，不该"调用者什么都没说就替他开"。想要的人在 `setPipeline` 里显式打开。
 - 顺带核对：`describe()` 里 `pipeline.dofOn` 的 `def` 读的是运行时值，所以面板上的
   勾选状态会自动跟着变，不用改 schema。
+
+### M3-3 实例化通道 ✅ 已完成
+
+同一套几何 + 同一整套槽位材质 + 同样的阴影标志 → 合进一个 `InstancedMesh`，
+draw call 从 N 降到 1（多槽几何是"每组一次"，不是每物件一次）。
+
+**规则**：
+
+- 分组在 `buildScene` 里先算完再建对象：凑不齐 2 件的组仍用普通 `Mesh`（包一层只多一次间接）；
+- **半透明件不进组**（必须按距离排序）、**不可见件不进组**（组内没法单独隐藏）；
+- `setTransforms` 写实例：`setMatrixAt(index)` + `instanceMatrix.needsUpdate`，不动场景拓扑；
+- `patch` 只影响一件时**拆组**：组内用最后一个实例补位（只改 `count` 与 `instanceMatrix`），
+  该件变成独立 Mesh；组空了就把 `InstancedMesh` 从场景摘掉；
+- 实例的包围盒不随矩阵自动更新 → `frustumCulled = false`，并在建好后算一次
+  `computeBoundingBox()` 供阴影相机贴合；
+- `stats` 新增 `items` / `instances` / `groups`；`counts` 改成 live getter，
+  拆组之后数字立刻是新的（快照式的 counts 会一直报拆组前的数，那是最容易骗到调用者的谎报）。
+
+**示例实测（showroom 四机位，1280×720）**：物件 33 → mesh 17（实例组 3 个、17 件进组），
+draw call 81 → 61，**四机位与实例化前逐像素几乎一致**（mean ≤ 0.0002，最大差 1~2 LSB）。
+
+**没做（留到 M3-4 / M4）**：组键含颜色与粗糙度，所以逐实例覆盖还没走 `instanceColor` / `aSurf`；
+拆组不池化（不预留 `2N` 容量），量到抖动再补。
 
 ### M3-2 patch 通道 ✅ 已完成
 

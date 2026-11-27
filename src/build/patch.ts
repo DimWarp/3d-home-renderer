@@ -10,7 +10,7 @@
  * 库不 dispose 被换下来的旧材质：同一个材质可能还被别的物件用着（材质是共享的）。
  * 全部替换物由场景 dispose 统一释放，代价是"试过的组合会占着显存"，编辑会话里可接受。
  */
-import type { Mesh, Material } from 'three';
+import { Matrix4, Mesh, type InstancedMesh, type Material } from 'three';
 import { normalizeMaterial, DEFAULT_MATERIAL, type Warning } from '../ir/normalize.js';
 import type { IRMaterial } from '../ir/types.js';
 import { createMaterial } from '../materials/createMaterial.js';
@@ -159,6 +159,67 @@ function writeParams(mat: Material, patchIn: MaterialParamsPatch, path: string, 
 }
 
 /**
+ * 把一件从实例组里摘出来，变成独立 Mesh。
+ *
+ * 为什么需要：实例组的材质与可见性是**整组共用**的，组内既没法单独改材质参数，
+ * 也没法单独隐藏。所以遇到"只影响这一件"的补丁，先摘出来再照常处理。
+ *
+ * 摘除只动 count 与 instanceMatrix：拿组内最后一个实例补到空位，然后把 count 减一
+ * —— 不重建 Mesh、不重新分配缓冲。组空了就把这个 InstancedMesh 从场景里摘掉。
+ *
+ * 代价：这一件从此不进组，draw call +1 且不会自己回去（要回去只能 setScene 重建）。
+ */
+function detach(built: BuiltScene, id: string): Mesh | null {
+  const handle = built.items.get(id);
+  if (!handle) return null;
+  if (!handle.group) return handle.mesh as Mesh;
+
+  const inst = handle.mesh as InstancedMesh;
+  const group = handle.group;
+  const m = new Matrix4();
+  inst.getMatrixAt(handle.instance, m);
+
+  const last = inst.count - 1;
+  if (handle.instance !== last) {
+    /* 补位：把最后一个实例搬到空位，并同步它自己的句柄 */
+    const movedMatrix = new Matrix4();
+    inst.getMatrixAt(last, movedMatrix);
+    inst.setMatrixAt(handle.instance, movedMatrix);
+    const movedId = group.owners[last]!;
+    group.owners[handle.instance] = movedId;
+    const moved = built.items.get(movedId);
+    if (moved) moved.instance = handle.instance;
+  }
+  group.owners.pop();
+  inst.count = last;
+  inst.instanceMatrix.needsUpdate = true;
+
+  const material = inst.material as Material | Material[];
+  const mesh = new Mesh(inst.geometry, Array.isArray(material) ? [...material] : material);
+  mesh.name = id;
+  mesh.matrixAutoUpdate = false;
+  mesh.matrix.copy(m);
+  mesh.matrixWorldNeedsUpdate = true;
+  mesh.castShadow = inst.castShadow;
+  mesh.receiveShadow = inst.receiveShadow;
+  mesh.visible = true;
+  built.root.add(mesh);
+  built.objects.set(id, mesh);
+  built.items.set(id, { mesh, instance: -1, group: null });
+  built.counters.meshes++;
+  built.counters.instances--;
+
+  if (inst.count === 0) {
+    built.root.remove(inst);
+    inst.dispose();
+    built.counters.meshes--;
+    const i = built.groups.indexOf(group);
+    if (i >= 0) built.groups.splice(i, 1);
+  }
+  return mesh;
+}
+
+/**
  * 应用一批补丁。坏 id / 不认识的 op 只写 warning，不抛异常
  * —— 调用者可能拿着上一帧的 id（物件刚被替换掉）。
  */
@@ -172,12 +233,15 @@ export function applyPatch(built: BuiltScene | null, ops: readonly PatchOp[], wa
       push(emit, 'PATCH_BAD_OP', 'patch', '补丁项不是对象');
       continue;
     }
-    const mesh = typeof op.id === 'string' ? built.objects.get(op.id) : undefined;
-    if (!mesh) {
+    const handle = typeof op.id === 'string' ? built.items.get(op.id) : undefined;
+    if (!handle) {
       push(emit, 'PATCH_UNKNOWN_ID', `patch.${(op as { id?: string }).id ?? '?'}`, '未知物件');
       continue;
     }
     const path = `patch.${op.id}`;
+    /* 三种补丁都只影响"这一件"，而实例组是整组共用材质/可见性 —— 先进来就摘出去 */
+    const mesh = handle.group ? detach(built, op.id) : (handle.mesh as Mesh);
+    if (!mesh) continue;
 
     switch (op.op) {
       case 'visible':

@@ -93,15 +93,19 @@ export class HomeRenderer {
 
   /** 只读统计，供调用者决定要不要降档 */
   get stats(): {
-    meshes: number; materials: number; lights: number; triangles: number; textures: number;
+    items: number; meshes: number; materials: number; lights: number; triangles: number;
+    textures: number; instances: number; groups: number;
     drawCalls: number; rebuilds: number;
   } {
     return {
+      items: this.#built?.counts.items ?? 0,
       meshes: this.#built?.counts.meshes ?? 0,
       materials: this.#built?.materialCount() ?? 0,
       lights: this.#built?.counts.lights ?? 0,
       triangles: this.#built?.counts.triangles ?? 0,
       textures: this.#built?.counts.textures ?? 0,
+      instances: this.#built?.counts.instances ?? 0,
+      groups: this.#built?.counts.groups ?? 0,
       drawCalls: this.#pipeline?.frame.calls ?? 0,
       rebuilds: this.#rebuilds,
     };
