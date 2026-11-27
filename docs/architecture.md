@@ -57,13 +57,13 @@
 
 ### 库（8 项）
 
-几何组织与实例化 · 材质编译与缓存 · 光照/阴影/IBL · AO/体积雾/辉光/调色/DOF · 抗锯齿与分辨率策略 · **表现层**（选中描边、悬停高亮）· 缓存策略（`begin/endInteractive`、`setCachePolicy`）· GPU 资源生命周期与 context lost · 只读查询 · 预热
+几何组织与实例化 · 材质编译与缓存 · 光照/阴影/IBL · AO/体积雾/辉光/调色/DOF · 抗锯齿与分辨率策略 · **表现层挂载点**（`overlay`）· 缓存策略（`begin/endInteractive`、`setCachePolicy`）· GPU 资源生命周期与 context lost · 只读查询 · 预热
 
 ### 为什么这样切
 
 - **拾取归调用者**：家装物件拾取本质是"射线 vs OBB"，调用者手里有物件表和户型多边形，微秒级，还能故意忽略椅子腿这类细节。归库反而要多一张 ID buffer、一次 `readPixels` 停顿。
 - **碰撞归调用者**：判断"椅子能不能放这儿"需要墙的多边形、门洞、可通行区等**语义数据**，库只有三角形。在三角形上做这件事又贵又错。
-- **选中态归调用者**：库只接受 `setSelection(ids)` 这种**表现指令**，不提供 `getSelection()`。
+- **选中态与描边都归调用者**：库不提供 `setSelection` / `setHover`，也不提供 `getSelection()`。选中框、角标、悬停高亮一律由调用者往 `overlay` 挂载点里放对象自己画——库只负责挂载与渲染，不读、不改、不 dispose。理由与"拾取归调用者"同源：库不知道业务上的"选中"是单选、多选还是框选，也不该替调用者决定描边画多粗、什么颜色、要不要遮挡消隐。
 
 ---
 
@@ -218,8 +218,8 @@ setTransforms([{ id, matrix }])  // 高频，只写矩阵，不重建
 // ── 编辑态表现 ───────────────────────────────────
 setOverrides([{ id, params }])   // 逐实例参数覆盖，不拆组
 overlay                          // 已实现：挂在场景里的 Group，调用者往里放线框/标注
-setSelection(ids)                // 计划中：库自己画描边（比 overlay 更成品，但先不做）
-setHover(id | null)              // 计划中：只负责画（高亮）
+                                 // 描边、悬停高亮都在这里自绘；库不再提供 setSelection / setHover
+                                 // （原计划里的"库自己画描边"已取消，见 §1 职责划分）
 
 // ── 缓存提示（语义中立，不是"模式"）──────────────
 beginInteractive() / endInteractive()   // 拖动期冻结：不重建、不重烘
@@ -281,8 +281,8 @@ lib.describe() → {
 |---|---|---|
 | 打开户型 | 解析数据 → IR | `setScene(ir)` → `await warmup()` |
 | 空闲每帧 | 自己的 raf，相机交互 | `setCamera(cam)` → `render(dt)` |
-| 鼠标悬停 | **自己的** OBB 解析拾取 | `setHover(id ?? null)` |
-| pointerdown | 判定选中、记起始矩阵 | `setSelection([id])`（**不**冻结缓存） |
+| 鼠标悬停 | **自己的** OBB 解析拾取 | `overlay` 里的高亮对象由自己更新（库无 `setHover`） |
+| pointerdown | 判定选中、记起始矩阵 | `overlay` 里的描边由自己更新（库无 `setSelection`） |
 | pointermove < 3px | 什么都不做 | — |
 | pointermove ≥ 3px | 算新矩阵（吸附/约束都在调用者） | `beginInteractive()` → `setTransforms([{id,m}])` |
 | pointerup | 落地判定、提交撤销栈 | `endInteractive()`（内部补算一次） |
@@ -731,8 +731,8 @@ setLights({
 > **M3-1 落地情况**：`setTransforms` / `beginInteractive` / `endInteractive` 已实现，
 > 并新增 `overlay` 挂载点 —— 选中框这类必须和场景一起过相机的 UI，由调用者
 > 自己往 overlay 里放对象，库不判断「什么被选中」。
-> `setSelection` / `setHover` 仍在计划里：那是库自己画描边，属于更进一步的成品表现，
-> 与 overlay 不冲突（可以基于它实现）。
+> **`setSelection` / `setHover` 已取消（v1 不做，后续也不做）**：描边与高亮完全归调用者，
+> 示例侧用 overlay + 自定义着色器自绘（像素恒定粗细的三维角标、槽位示意框）。
 | **M4** | 管线：AO/雾/辉光/调色/抗锯齿 + `setQuality` + 光照（灯槽/IBL） | 浏览态 p95 ≤16.7ms |
 | **M5** | 生命周期 + context lost + `warmup` + `setCachePolicy` | 切换 20 次不涨、恢复不黑 |
 | **M6** | 契约测试套件（34 条） | 全绿 |

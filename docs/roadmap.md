@@ -222,6 +222,37 @@ mm 场景的 `fix[0] = 0.001` 且平移分量保持 1（验收 #21 的前置）�
 - 修掉 `aoRadius`：schema 标它 uniform，但原来只有重建管线才生效
 - 示例仓的参数面板完全由 describe() 生成，页面不写滑杆表；验收 #24 有独立测试
 
+### M2-4 贴图通道（`map` / `normal` / `ao` / `emissive.map`）⬜ 待做
+
+**入口早就铺好了，缺的只是最后一公里**：`IRTexture` 与 `textures` 表在 IR 里（`types.ts`），
+`normalizeIR` 已经校验并统计（`counts.textures`），`NormalizedMaterial` 一路带着
+`map / normal / ao / emissive.map / tint` 走到 `buildScene` 门口 —— `createMaterial()`
+没读它们而已。
+
+**口径（用户 2026-11-27 拍板，选 B）**：
+
+- 贴图平铺走**米制**：`repeat = uvMeters / texture.size`，与 `surface.size`（一块料多少米）同一套语义；
+- **`texture.size` 缺省不推算**，缺省 = 一张图铺满 UV 0~1（即 glTF 语义）。这条是硬要求：
+  GLB 自带贴图的美术就是按 0~1 做的，一旦默认按米平铺，沙发上的布纹会被重复成 2.1×0.9 次，
+  图案缩小还会露接缝。
+- **不越权覆盖加载器的成果**：`colorSpace` 只在 IR 显式声明时强制，未声明则保留 `Texture` 原值
+  （GLTFLoader 已经设对）；`wrap` / `aniso` 同理；**`flipY` 一律不碰**。
+- `normal.flipY` 落到 `normalScale.y *= -1`（three 没有贴图级 flipY 开关）。
+
+**仍需拍板的两条**：
+
+1. `pbr.tint: 'replace'` 的语义 —— ① 完全压平（纯色，丢掉贴图全部明暗）／② 保留明暗（`color × luminance(map)`）。
+   现状：`tint` 已被标准化但没实现，只有隐式 multiply。
+2. 贴图所有权 —— 建议照 §9.1 严格执行（调用者移交，库在 `setScene`/`dispose` 释放，
+   含 KTX2 的 `image.close()`）。代价：**同一张 `Texture` 对象不能跨场景复用**，否则黑图。
+
+**已预见的坑**：
+
+- `aoMap` 默认吃 `uv1`（第二套 UV），合并几何只有一套 `uv`，挂了也静默无效 → 要么复制 UV，要么显式设 channel
+- `patch({op:'materials'})` 的缓存键是 `JSON.stringify(desc)`，`map` 必须是 **id 字符串**不是 `Texture`，
+  否则键直接废掉（现在是对的，别改坏）
+- 实例化组按材质 hash 分组，所以不同贴图天然拆组；逐实例换贴图要靠材质图集 + 预留的 `aUvOffset`
+
 ### M3-1 高频变换通道 ✅ 已完成
 
 - `HomeRenderer.setTransforms([{id, matrix}])`：只写已有 Mesh 的 matrix，
@@ -233,8 +264,10 @@ mm 场景的 `fix[0] = 0.001` 且平移分量保持 1（验收 #21 的前置）�
 - `overlay` 挂载点：库把 Group 挂在渲染场景里，调用者往里放自己的对象
   （选中线框、标注）。库只负责挂载与渲染，不读不改不 dispose；
   不进 stats.meshes，但会计入 draw call；不参与包围盒与阴影拟合
-- 剩余：`patch` / `setOverrides` / `setSelection` / `setHover` 与实例化通道。
-  `setSelection` 仍是"库自己画描边"的成品能力，和 `overlay` 不冲突
+- 剩余：`patch` / `setOverrides` 与实例化通道。
+- **`setSelection` / `setHover` 不做**（用户 2026-11-27 拍板，长期有效）：描边、悬停高亮
+  全部由调用者经 `overlay` 自绘。库只提供挂载点与渲染，不判断"什么被选中"，也不提供
+  描边形状/粗细/颜色的配置面 —— 一旦做了，就要跟着业务语义（单选/多选/框选）一起长
 
 ### M3-2 patch 通道 ✅ 已完成
 
