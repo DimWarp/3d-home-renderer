@@ -70,7 +70,7 @@ export const DEFAULT_QUALITY: QualityParams = {
 /** 画质参数的合法范围；`describe()` 直接引用，不另写一份 */
 export const QUALITY_RANGES: Record<keyof QualityParams, [number, number]> = {
   dprCap: [0, 4],
-  shadowSize: [512, 4096],
+  shadowSize: [256, 4096],
   shadowDistance: [0, 100],
   castShadowMinHeight: [0, 5],
   shadowLights: [0, 2],

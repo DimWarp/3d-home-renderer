@@ -49,6 +49,7 @@ test('超范围会被 clamp，并如实告警', () => {
 });
 
 test('阴影贴图向下取 2 的幂（它是上限，不是目标值）', () => {
+  assert.equal(q.splitQuality({ shadowSize: 300 }).quality.shadowSize, 256);
   assert.equal(q.splitQuality({ shadowSize: 1000 }).quality.shadowSize, 512);
   assert.equal(q.splitQuality({ shadowSize: 1500 }).quality.shadowSize, 1024);
   assert.equal(q.splitQuality({ shadowSize: 3000 }).quality.shadowSize, 2048);
