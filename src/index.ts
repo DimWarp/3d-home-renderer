@@ -15,6 +15,7 @@ export type { StatsOptions, TimingSnapshot, WindowStats } from './pipeline/timin
 export type { TransformPatch } from './build/buildScene.js';
 export type { PatchOp, MaterialParamsPatch, OverrideParams } from './build/patch.js';
 export type { LightsPatch, LightSlotPatch } from './build/lights.js';
+export type { EnvPatch, EnvState } from './env/runtime.js';
 export type {
   DescribeResult, ParamSchema, ParamScope, ParamAffects, ParamType,
 } from './query/describe.js';

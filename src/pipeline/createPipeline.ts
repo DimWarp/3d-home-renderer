@@ -8,7 +8,8 @@
  */
 import {
   Color, DepthTexture, HalfFloatType, NearestFilter, UnsignedIntType, Vector2, Vector3, Vector4,
-  WebGLRenderTarget, type Camera, type PerspectiveCamera, type Scene, type WebGLRenderer,
+  WebGLRenderTarget,
+  type Camera, type Object3D, type PerspectiveCamera, type Scene, type WebGLRenderer,
 } from 'three';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
@@ -120,7 +121,12 @@ export interface PipelineContext {
 }
 
 export interface Pipeline {
-  render(dt: number): void;
+  /**
+   * 画一帧。`overlay` 是调用者的叠加层，**在主链输出之后、干净深度上**单独渲染：
+   * 它因此不被场景里任何东西遮挡，只被自己放进去的深度代理遮挡（自遮挡）。
+   * 叠加层不进 AO/雾/辉光/调色 —— 它本来就是"画在画面上的提示"，不是场景几何。
+   */
+  render(dt: number, overlay?: Object3D | null): void;
   setSize(width: number, height: number): void;
   /**
    * 就地改参数（不动缓冲与 pass 拓扑）。只能改 uniform 级的：
@@ -135,6 +141,14 @@ export interface Pipeline {
   setSun(sun: PipelineContext['sun']): void;
   /** 最近一帧的统计（composer 逐 pass 会重置 info，所以在末尾取一次） */
   readonly frame: { calls: number; triangles: number };
+  /**
+   * 主缓冲（composer 的 renderTarget1）的实际像素尺寸 —— **GPU 真正画了多大一张图**。
+   *
+   * 它和 `canvas.width` 不是一回事：canvas 是 CSS × 像素比，主缓冲由 composer 自己维护，
+   * 改 `dprCap` 时如果谁忘了把新比例传下去，两边就会分叉（画面被放大糊一屏，开销却一克没少）。
+   * 排查填充率问题时先看这个数。
+   */
+  readonly buffer: { width: number; height: number };
   /**
    * 帧耗时分段统计（M4-4）。`passes` 的键集随当时的 pass 链走
    * （关 bloom 就没有 bloom 段）；shadow / resize 由 HomeRenderer 在外面量好合并。
@@ -320,10 +334,14 @@ export function createPipeline(
 
   return {
     frame,
+    get buffer(): { width: number; height: number } {
+      /* 读活值：主缓冲会被 setSize 换掉，缓存一份就会报出旧尺寸 */
+      return { width: composer.renderTarget1.width, height: composer.renderTarget1.height };
+    },
     get timing(): TimingSnapshot {
       return timing.snapshot(segmentNames);
     },
-    render(dt: number): void {
+    render(dt: number, overlay?: Object3D | null): void {
       // 每帧更新相机相关量：AO 反投影、景深对焦、雾的时间与反投影矩阵
       const cam = camera as PerspectiveCamera;
       const u = ao.uniforms;
@@ -357,12 +375,41 @@ export function createPipeline(
       timing.submitBegin();
       timing.gpuFrameBegin();
       composer.render(dt);
+      /* 叠加层单独一遍：主链已经落到画布，这里**清掉深度**再画。
+         所以它不被场景里任何几何遮挡，只被自己放进来的深度代理遮挡（自遮挡）；
+         代价是不吃 AO/雾/辉光/调色 —— 对"画在画面上的提示"正是想要的。
+         阴影必须临时停掉，否则这遍 render 会把整套 shadow map 再跑一次。 */
+      if (overlay) {
+        const prevAutoClear = renderer.autoClear;
+        const prevShadowAuto = renderer.shadowMap.autoUpdate;
+        /* info.autoReset 默认 true：不关掉，这遍 render 会把主链的统计清空，
+           frame.calls / drawCalls 就只剩叠加层那两笔了 */
+        const prevInfoAuto = renderer.info.autoReset;
+        renderer.autoClear = false;
+        renderer.info.autoReset = false;
+        renderer.shadowMap.autoUpdate = false;
+        renderer.clearDepth();
+        renderer.render(overlay, camera);
+        renderer.shadowMap.autoUpdate = prevShadowAuto;
+        renderer.info.autoReset = prevInfoAuto;
+        renderer.autoClear = prevAutoClear;
+      }
       timing.gpuFrameEnd();
       timing.submitEnd();
       frame.calls = renderer.info.render.calls;
       frame.triangles = renderer.info.render.triangles;
     },
     setSize(width: number, height: number): void {
+      /* EffectComposer 在构造时把 pixelRatio **抄了一份**（`_pixelRatio`），之后 setSize
+         用的都是抄下来那份。改 `setQuality({dprCap})` 时 canvas 缩小了，这里仍按旧比例乘，
+         于是主缓冲、AO、雾、辉光全都停在旧分辨率上 —— 画面变糊，开销一点没省
+         （实测：3840² → 1920² 后 scene pass 依旧 13ms）。先把抄的那份对齐再算尺寸。
+         three 精确锁在 0.187.0，字段名稳定；真改了就在下面兜底重算。 */
+      const c = composer as unknown as { _pixelRatio?: number };
+      const pr = renderer.getPixelRatio();
+      if (typeof c._pixelRatio === 'number' && Math.abs(c._pixelRatio - pr) > 1e-6) {
+        c._pixelRatio = pr;
+      }
       composer.setSize(width, height);
       const s = renderer.getDrawingBufferSize(new Vector2());
       syncDepthSize(s.x, s.y);

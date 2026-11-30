@@ -260,11 +260,19 @@ function writeIntensity(entry: BuiltLight, value: number, built: BuiltScene): vo
   }
 }
 
-/** 太阳的位置 = 拟合中心 + 方向 × 60（与建场景时同一个口径，改方向才不会跳） */
+/** 太阳的位置：方向变了就沿新方向重摆，但**距离保持现状**。
+ *
+ * 为什么不能用固定距离（比如建场景时的 60）：`setScene` 之后 `fitShadowToScene`
+ * 已按场景尺寸把灯收到 `中心 + 方向 × radius×2` 处，near/far 也按这个距离配好
+ * （far = radius×4 ≈ 2×距离）。运行时若按 60 重摆，场景就落到阴影相机的 far
+ * 平面之外 —— 采样落在 [0,1] 之外按"无遮挡"算，**影子整体消失**。
+ * 环境时间滑轨第一次 `setLights({dir})` 就踩中了这个坑：画面一切正常，就是没影子。
+ */
 function placeSun(entry: BuiltLight, built: BuiltScene): void {
   const light = entry.light as DirectionalLight;
   const dir = entry.dir ?? new Vector3(0, 1, 0);
-  light.position.copy(built.shadowFocus).addScaledVector(dir, 60);
+  const dist = light.position.distanceTo(light.target.position) || 60;
+  light.position.copy(built.shadowFocus).addScaledVector(dir, dist);
   light.target.position.copy(built.shadowFocus);
   light.target.updateMatrixWorld();
   if (built.sun) built.sun.dir.copy(dir);

@@ -17,6 +17,7 @@ const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const { normalizeIR } = await import(pathToFileURL(path.join(ROOT, 'dist/ir/normalize.js')).href);
 const { buildScene } = await import(pathToFileURL(path.join(ROOT, 'dist/build/buildScene.js')).href);
 const { applyLights } = await import(pathToFileURL(path.join(ROOT, 'dist/build/lights.js')).href);
+const { fitShadowToScene } = await import(pathToFileURL(path.join(ROOT, 'dist/build/buildScene.js')).href);
 
 const geo = () => {
   const g = new BufferGeometry();
@@ -131,16 +132,43 @@ test('spot 的位置 / 目标 / 锥角 / 半影可以改，超限会 clamp 并�
   assert.ok(codes.includes('LIGHT_CLAMPED'));
 });
 
-test('太阳改方向：位置 = 拟合中心 + 方向 × 60，快照跟着走', () => {
+test('太阳改方向：沿新方向重摆但**距离保持现状**，快照跟着走', () => {
   const { built, apply, light } = run(scene([SUN]));
   const sun = light(0);
-  apply({ slots: [{ slot: 0, dir: [0, 90] }], shadowFocus: [1, 2, 3] });
-  assert.ok(Math.abs(sun.position.x - 1) < 1e-6);
-  assert.ok(Math.abs(sun.position.y - 62) < 1e-6, `期望 y=62，实际 ${sun.position.y}`);
-  assert.ok(Math.abs(sun.position.z - 3) < 1e-6);
-  assert.deepEqual(sun.target.position.toArray(), [1, 2, 3]);
+  /* 建场景把灯放在 focus + dir×60；fitShadowToScene（HomeRenderer.setScene 里调）
+     会把它收到 radius×2 并按这个距离配 near/far。这里手动模拟 fit 之后的状态。 */
+  sun.position.set(0, 12, 3);
+  sun.target.position.set(0, 2, 3);
+  sun.shadow.camera.left = -6; sun.shadow.camera.right = 6;
+  sun.shadow.camera.top = 6; sun.shadow.camera.bottom = -6;
+  sun.shadow.camera.near = 0.5; sun.shadow.camera.far = 24;
+  sun.shadow.camera.updateProjectionMatrix();
+  const distBefore = sun.position.distanceTo(sun.target.position);
+
+  apply({ slots: [{ slot: 0, dir: [0, 90] }], shadowFocus: [0, 2, 3] });
+  /* 距离不变（10），方向朝上 → 新位置 = focus + up×10 = (0, 12, 3)。
+     固定 60 会把灯甩到 far=24 之外 —— 场景落到阴影相机视锥外，影子整体消失
+     （环境时间滑轨第一次拖动踩中的 bug）。 */
+  assert.ok(Math.abs(sun.position.distanceTo(sun.target.position) - distBefore) < 1e-6,
+    `改方向后距离必须保持 ${distBefore}，实际 ${sun.position.distanceTo(sun.target.position)}`);
+  assert.ok(Math.abs(sun.position.y - 12) < 1e-6, `期望 y=12，实际 ${sun.position.y}`);
+  assert.deepEqual(sun.target.position.toArray(), [0, 2, 3]);
   assert.ok(Math.abs(built.sun.dir.y - 1) < 1e-6, '雾/光轴用的方向要同步');
   assert.equal(built.shadowDirty, true);
+});
+
+test('fitShadowToScene 之后改方向，灯仍在阴影相机的视锥内', () => {
+  const { built, apply, light } = run(scene([SUN]));
+  const sun = light(0);
+  fitShadowToScene(built.root);
+  const cam = sun.shadow.camera;
+  apply({ slots: [{ slot: 0, dir: [35, 20] }] });
+  /* 阴影相机挂在灯上、看向 target：场景中心到灯的距离必须落在 [near, far] 内，
+     否则整段深度被裁掉 —— 表现就是"灯亮着、画面正常、但没有影子"。 */
+  const center = sun.target.position;
+  const dist = sun.position.distanceTo(center);
+  assert.ok(dist > cam.near && dist < cam.far,
+    `灯到目标距离 ${dist.toFixed(1)} 必须在 near=${cam.near} far=${cam.far} 之内`);
 });
 
 test('改灯不碰材质：不产生任何 needsUpdate', () => {

@@ -1,17 +1,22 @@
 import {
   ACESFilmicToneMapping, Box3, Color, DirectionalLight, Group, InstancedMesh, Matrix4, Mesh,
   PCFShadowMap, PMREMGenerator, SRGBColorSpace, Scene, SpotLight, Vector3,
-  WebGLRenderer, type Camera, type Object3D, type Texture,
+  WebGLRenderer, type Camera, type Light, type Object3D, type Texture,
 } from 'three';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
 import { normalizeIR, type NormalizedIR, type Warning } from '../ir/normalize.js';
 import type { IR } from '../ir/types.js';
+import {
+  applyAnimationPatch, buildAnimations, updateAnimations,
+  type AnimationPatch, type AnimationStatus, type BuiltAnimations,
+} from '../build/animations.js';
 import {
   applyTransforms, buildScene, fitShadowToScene, type BuiltScene, type TransformPatch,
 } from '../build/buildScene.js';
 import { applyLights, type LightsPatch } from '../build/lights.js';
 import { applyOverrides, applyPatch, type OverrideParams, type PatchOp } from '../build/patch.js';
 import { createEnvTexture } from '../env/preset.js';
+import { applyEnv, writeEnv, type EnvPatch, type EnvState } from '../env/runtime.js';
 import { createPipeline, DEFAULT_PIPELINE, type Pipeline, type PipelineParams } from '../pipeline/createPipeline.js';
 import { RollWindow, type StatsOptions, type TimingSnapshot } from '../pipeline/timing.js';
 import {
@@ -60,14 +65,35 @@ export class HomeRenderer {
   #renderer: WebGLRenderer | null = null;
   #scene: Scene | null = null;
   #built: BuiltScene | null = null;
-  /* 调用者的叠加层：常驻，换场景时跟着挪过去 */
+  /** 动画时间轴：节点树仍归调用者，这里只持有 mixer 与播放状态 */
+  #animations: BuiltAnimations | null = null;
+  /* 调用者的叠加层：常驻，不进场景，由管线在主链之后用干净深度单独画一遍 */
   readonly #overlay = new Group();
+  /**
+   * 调用者的场景对象挂载点：和 overlay 一样常驻，但**参与主场景语义**
+   * （遮挡、阴影、stats.drawCalls、包围盒拟合）。
+   *
+   * 用来放"库 IR 表达不了、但必须和场景一起渲染"的对象，典型是带节点动画的
+   * GLB：几何层级与 AnimationMixer 归调用者，库只负责挂载与渲染。
+   * 不与 built.root 混在一起，是为了让 setScene 的所有权边界保持简单 ——
+   * 这里面的对象库不读、不改、不 dispose，谁放谁清。
+   */
+  readonly #actors = new Group();
   #camera: Camera | null = null;
 
   #pipeline: Pipeline | null = null;
   #pipelineKey = '';
   #pipelineTopology = '';
   #pipelineParams: PipelineParams = { ...DEFAULT_PIPELINE };
+  /**
+   * 管线（composer 的各个 render target）当前是按多大建的：CSS 尺寸 + 像素比。
+   *
+   * 为什么不能只看 `canvas.width`：`setPixelRatio()` 自己就会把 canvas 改到新像素尺寸，
+   * 于是"canvas 和 css×dpr 对不上"这个判断在改完 dpr 之后恒为 false ——
+   * 管线永远收不到 setSize，所有 pass 的缓冲还停在旧分辨率上（画面变糊但不省时间）。
+   * 所以尺寸要在这里记账，和"管线最后一次 setSize 用的是什么"比。
+   */
+  #pipelineSize = { w: 0, h: 0, dpr: 0 };
 
   #quality: QualityParams = { ...DEFAULT_QUALITY };
   /** 阴影节流的累积时间（秒） */
@@ -93,6 +119,10 @@ export class HomeRenderer {
   #pmrem: PMREMGenerator | null = null;
   #envPreset = '';
   #envTexture: Texture | null = null;
+  /** 画面底子的当前值（IBL 强度 / 曝光 / 旋转 / 底色）。`setEnv` 只改它 */
+  #env: EnvState = { intensity: 1, exposure: 1, rotation: 0, background: '#000000' };
+  /** 底色复用同一个 Color：setEnv 可能每帧调，不该每帧 new */
+  readonly #clearColor = new Color();
 
   #warnings: Warning[] = [];
   #disposed = false;
@@ -137,7 +167,11 @@ export class HomeRenderer {
   get stats(): {
     items: number; meshes: number; materials: number; lights: number; triangles: number;
     textures: number; instances: number; groups: number;
+    /** 动画物件数 / 正在播放的片段数 */
+    animations: { items: number; active: number };
     drawCalls: number; rebuilds: number;
+    /** 主缓冲的实际像素尺寸（= GPU 真正画的面积）。和 canvas.width 分叉就是 dpr 没传下去 */
+    buffer: { width: number; height: number };
     frame: { last: number; p50: number; p95: number; max: number; samples: number };
     segments: TimingSnapshot | null;
   } {
@@ -150,8 +184,13 @@ export class HomeRenderer {
       textures: this.#built?.counts.textures ?? 0,
       instances: this.#built?.counts.instances ?? 0,
       groups: this.#built?.counts.groups ?? 0,
+      animations: {
+        items: this.#animations?.count ?? 0,
+        active: this.#animations?.active ?? 0,
+      },
       drawCalls: this.#pipeline?.frame.calls ?? 0,
       rebuilds: this.#rebuilds,
+      buffer: this.#pipeline?.buffer ?? { width: 0, height: 0 },
       frame: this.#statsOn ? this.#frameStats() : { last: 0, p50: 0, p95: 0, max: 0, samples: 0 },
       segments: this.#statsOn ? this.#segments() : null,
     };
@@ -185,7 +224,15 @@ export class HomeRenderer {
    * `regroup` 会重建整条 pass 链，UI 应该在松手后再提交。
    */
   describe(): DescribeResult {
-    return describeRenderer(this.#pipelineParams, this.#quality);
+    /* clip 元数据取自当前场景的 IR；UI 不必再解析 GLB 一遍 */
+    const animations: Record<string, { key: string; name: string; duration: number; tracks: number }[]> = {};
+    for (const [id, asset] of this.#normalized?.assets ?? []) {
+      if (!asset.clips.length) continue;
+      animations[id] = asset.clips.map((c) => ({
+        key: c.key, name: c.name, duration: c.duration, tracks: c.tracks,
+      }));
+    }
+    return describeRenderer(this.#pipelineParams, this.#quality, animations);
   }
 
   /** 全量快照：替换一切，旧 id 立刻失效 */
@@ -199,11 +246,15 @@ export class HomeRenderer {
     scene.name = 'home-renderer';
 
     const built = buildScene(normalized);
+    /* 用当前这批 root/clip 建 mixer；节点树仍是调用者的对象 */
+    const animations = buildAnimations(normalized, (w) => this.#warnings.push(w));
     scene.add(built.root);
-    /* overlay 是常驻对象：add 到新场景会把它从旧场景摘下来。
-       放在 built.root 之后、旧场景 clear 之前，clear 就碰不到它。 */
+    /* overlay 不进 scene：它在主链输出之后单独渲染（见 Pipeline.render），
+       这样才拿得到"干净深度"，只被调用者自己放的深度代理遮挡。
+       也因此换场景不用搬它 —— clear 碰不到，它自己也不属于任何场景。 */
     this.#overlay.name = 'h3d-overlay';
-    scene.add(this.#overlay);
+    this.#actors.name = 'h3d-actors';
+    scene.add(this.#actors);
 
     /* 区域光要用 LTC 查找表（一次静态初始化，全局共享）。灯本身在 buildScene 里建，
        这样 setLights 才能按槽位寻址 —— 不用"场景里第几盏灯"那种会错位的位置寻址。 */
@@ -214,9 +265,11 @@ export class HomeRenderer {
     this.#applyEnvironment(renderer, scene, normalized);
     fitShadowToScene(built.root);
 
-    // 场景包围盒：体积雾的体积盒缺省就用它
+    // 场景包围盒：体积雾的体积盒缺省就用它。actors 参与场景语义，也要算进去
     built.root.updateMatrixWorld(true);
+    this.#actors.updateMatrixWorld(true);
     const box = new Box3().setFromObject(built.root);
+    if (this.#actors.children.length) box.union(new Box3().setFromObject(this.#actors));
     if (box.isEmpty()) {
       this.#boxMin.set(-1, -1, -1);
       this.#boxMax.set(1, 1, 1);
@@ -225,8 +278,10 @@ export class HomeRenderer {
       this.#boxMax.copy(box.max);
     }
 
+    this.#animations?.dispose();
     this.#built?.dispose();
     this.#scene?.clear();
+    this.#animations = animations;
     this.#built = built;
     this.#scene = scene;
     this.#normalized = normalized;
@@ -277,25 +332,66 @@ export class HomeRenderer {
   }
 
   /**
-   * 叠加层：库把它挂在渲染场景里，调用者往里放自己的 three 对象
-   * （选中线框、光标指示、测量标尺……）。
+   * 画面底子：IBL 强度 / 曝光 / 环境旋转 / 底色。**只写 uniform 级的值**，
+   * 不重建场景、不重建管线、不重编译材质 —— 可以每帧跟着滑杆调。
+   *
+   * 典型用法是"一天里的时间"：太阳的方向/颜色/强度走 `setLights`，
+   * 同一次操作里用它把环境压暗、把窗光调暖，两边必须一起动，
+   * 否则会出现"太阳落山了，屋里还是白天"的假夜景。
+   *
+   * 换 IBL preset **不在这里**：要重新生成等距柱状图并过一遍 PMREM，
+   * 属于 `setScene` 的范畴，写了只会得到 `ENV_PRESET_NEEDS_SCENE` 告警。
+   */
+  setEnv(patch: EnvPatch): readonly Warning[] {
+    this.#assertAlive();
+    const warnings = applyEnv(this.#env, patch, (w) => this.#warnings.push(w));
+    /* 还没 setScene 时只记状态：等场景建好，`#applyEnvironment` 会把它落进去 */
+    if (this.#renderer && this.#scene) writeEnv(this.#env, {
+      scene: this.#scene,
+      renderer: this.#renderer,
+    }, this.#clearColor);
+    return warnings;
+  }
+
+  /** 当前画面底子（只读快照）。"现在环境到底是什么样"以它为准，不要从 three 对象反查 */
+  get env(): Readonly<EnvState> {
+    return { ...this.#env };
+  }
+
+  /**
+   * 叠加层：调用者往里放自己的 three 对象（选中线框、光标指示、测量标尺……）。
    *
    * 为什么需要它：场景是库私有的，调用者没有别的办法把东西塞进渲染树；
-   * 而"选中框"这类东西必须和场景一起过相机、过遮挡，用 DOM 只能画平面框。
+   * 而"选中框"这类东西必须和场景一起过相机，用 DOM 只能画平面框。
    *
    * 契约：
-   * - 库只负责**挂载与渲染**，不读、不改、不 dispose 里面的对象。谁放谁清。
-   * - `setScene` 换场景时这个组会整体挪到新场景，内容保留 —— 旧 id 可能已经
-   *   失效，调用者要在 setScene 之后自己清掉过时的东西。
+   * - 库只负责**渲染**，不读、不改、不 dispose 里面的对象。谁放谁清。
+   * - **不在主场景里**：主链输出到画布之后，清掉深度再单独画一遍。所以它
+   *   不被场景几何遮挡，也不吃 AO/雾/辉光/调色。想在"只被自身遮挡"的半途，
+   *   自己放一个 `colorWrite:false` 的同几何深度代理（renderOrder 更小）。
+   * - 换场景不用挪：它不属于任何场景，`setScene` 碰不到它，内容原样保留 ——
+   *   旧 id 可能失效，调用者自己清。
    * - 不参与包围盒统计与阴影相机拟合，不进 `stats.meshes`。
    * - 渲染时仍会记进 `stats.drawCalls`（renderer.info 是全局计数），所以
    *   验收里的 draw call 预算要把它算进去。
-   * - 想让它永远压在其他物体上面，自己给材质设 `depthTest:false` 和
-   *   `renderOrder`；库不替调用者决定层级。
+   * - 想让它永远压在其他提示上面，自己设 `depthTest:false` 和 `renderOrder`；
+   *   库不替调用者决定层级。
    */
   get overlay(): Group {
     this.#assertAlive();
     return this.#overlay;
+  }
+
+  /**
+   * 场景对象挂载点（与 overlay 的区别见字段注释）：参与遮挡、阴影与 draw call 统计，
+   * 也会进场景包围盒；但**不进** `stats.meshes/triangles/items`（那是 IR 的账）。
+   *
+   * 契约与 overlay 相同：库只挂载与渲染，不读、不改、不 dispose；
+   * `setScene` 时整体挪到新场景，调用者要在换场景前清掉自己的旧对象。
+   */
+  get actors(): Group {
+    this.#assertAlive();
+    return this.#actors;
   }
 
   /** 是否处于交互预览。拖动过程里调用者驱动 raf，库只写矩阵 */
@@ -347,6 +443,59 @@ export class HomeRenderer {
   setOverrides(list: readonly { id: string; params?: OverrideParams }[]): readonly Warning[] {
     this.#assertAlive();
     return applyOverrides(this.#built, list, (w) => this.#warnings.push(w));
+  }
+
+  /**
+   * 动画运行时通道：改"谁在什么时候播哪段"，不重建场景。
+   *
+   * clip 集合在 `setScene` 时定死（与灯的类型/数量同理）；这里只能选、播、停、
+   * 改循环/速度/时间。`clip` 省略或 null 表示控制该物件的全部片段。
+   * 未知 id / clip 只告警不抛。`render(0)` 冻结时间轴。
+   *
+   * 播放语义（`on` 是目标状态，不是"播放一次"的按钮）：
+   * - `on:true`：没在播就从 0 起播；正在播则保持进度不变（幂等）。
+   * - `on:false`：停止并把时间归零，再开从头来。
+   * - `loop:false`（LoopOnce）：播完停在末帧（clamp），仍算 `on`；再发一次
+   *   `on:false` → `on:true` 即重播。之后把 `loop` 改回 true 也会从 0 续播。
+   */
+  setAnimations(patches: readonly AnimationPatch[]): readonly Warning[] {
+    this.#assertAlive();
+    return applyAnimationPatch(this.#animations, patches, (w) => this.#warnings.push(w));
+  }
+
+  /** 当前动画状态快照（只读）：每件正在播哪些片段、速度、mixer 时间 */
+  get animations(): readonly AnimationStatus[] {
+    this.#assertAlive();
+    return this.#animations?.status() ?? [];
+  }
+
+  /** 调试口：内建灯的运行时快照。示例的验收脚本要断言"投影真的开着"，
+   *  而灯对象是库私有的 —— 从外面只能看到"画面不对"，看不到为什么。 */
+  get lightsDebug(): readonly {
+    slot: number; type: string; visible: boolean; castShadow: boolean; intensity: number;
+    position: [number, number, number]; shadowMap: number | null;
+    shadowAutoUpdate: boolean | null; shadowNeedsUpdate: boolean | null;
+  }[] {
+    this.#assertAlive();
+    const built = this.#built;
+    if (!built) return [];
+    return built.lights.map((e) => {
+      if (!e) return null;
+      const l = e.light as Light & {
+        shadow?: { map?: { width: number } | null; autoUpdate: boolean; needsUpdate: boolean };
+      };
+      return {
+        slot: e.slot,
+        type: e.type,
+        visible: l.visible,
+        castShadow: (l as { castShadow?: boolean }).castShadow ?? false,
+        intensity: (l as { intensity?: number }).intensity ?? 0,
+        position: [l.position.x, l.position.y, l.position.z] as [number, number, number],
+        shadowMap: l.shadow?.map ? l.shadow.map.width : null,
+        shadowAutoUpdate: l.shadow ? l.shadow.autoUpdate : null,
+        shadowNeedsUpdate: l.shadow ? l.shadow.needsUpdate : null,
+      };
+    }).filter((x): x is NonNullable<typeof x> => x !== null);
   }
 
   /** 拖动开始：库进入轻量模式，调用者每帧 setTransforms 即可 */
@@ -457,11 +606,12 @@ export class HomeRenderer {
     const canvas = renderer.domElement;
     const w = canvas.clientWidth || canvas.width;
     const h = canvas.clientHeight || canvas.height;
-    /* 比的是"像素"而不是画布 CSS 尺寸：设了 pixelRatio（dprCap）之后
-       canvas.width = CSS × dpr，拿 CSS 去比会每帧都判成"要 resize"。 */
+    /* 和"管线最后一次 setSize 的样子"比，而不是和 canvas 比 —— 见 #pipelineSize 的注释：
+       改 dprCap 时 three 已经把 canvas 改到新尺寸了，跟 canvas 比会漏掉这一次 resize。 */
     const dpr = renderer.getPixelRatio();
-    const resized = w > 0 && h > 0
-      && (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr));
+    const resized = w > 0 && h > 0 && (
+      this.#pipelineSize.w !== w || this.#pipelineSize.h !== h
+      || Math.abs(this.#pipelineSize.dpr - dpr) > 1e-6);
     if (resized) {
       const r0 = performance.now();
       renderer.setSize(w, h, false);
@@ -492,8 +642,11 @@ export class HomeRenderer {
       this.#pipeline.setStats({ enabled: this.#statsOn, gpu: this.#statsGpu });
       this.#pipelineKey = key;
       this.#pipelineTopology = topologyKey(this.#pipelineParams);
+      /* 新管线是按当前尺寸建的（createPipeline 自己读 renderer.getSize 与像素比），记账 */
+      this.#pipelineSize = { w, h, dpr };
     } else if (resized) {
       this.#pipeline.setSize(w, h);
+      this.#pipelineSize = { w, h, dpr };
     }
 
     /* 阴影节流：影子本来就软，慢半拍肉眼几乎看不出，成本直接降到 hz/帧率。
@@ -512,9 +665,12 @@ export class HomeRenderer {
 
     this.#updateShadowDistance(camera);
 
-    // 内部时间交给管线累加（雾的漂移用它）：render(0) 表示"画一帧但不推进"，
-    // 用于出图与冻结测试。上限 0.1s，防止切标签页回来时雾跳一下。
-    this.#pipeline.render(Math.min(Math.max(dt, 0), 0.1));
+    // 内部时间同时交给动画与管线（雾的漂移）：render(0) 表示"画一帧但不推进"，
+    // 用于出图与冻结测试。上限 0.1s，防止切标签页回来时雾/动画跳一下。
+    updateAnimations(this.#animations, dt);
+    /* render(0) 冻结：dt 上限 0.1s，防切标签页回来时雾/动画跳一下。
+       overlay 一起交给管线，在主链之后单独画（干净深度，只受自遮挡）。 */
+    this.#pipeline.render(Math.min(Math.max(dt, 0), 0.1), this.#overlay);
 
     if (t0 && this.#statsOn) this.#pushFrame(performance.now() - t0);
   }
@@ -524,6 +680,8 @@ export class HomeRenderer {
     this.#disposed = true;
     this.#pipeline?.dispose();
     this.#pipeline = null;
+    this.#animations?.dispose();
+    this.#animations = null;
     this.#built?.dispose();
     this.#scene?.clear();
     this.#normalized = null;
@@ -726,10 +884,16 @@ export class HomeRenderer {
   }
 
   #applyEnvironment(renderer: WebGLRenderer, scene: Scene, ir: NormalizedIR): void {
-    renderer.toneMappingExposure = ir.env.exposure;
+    /* IR 给的是"这个场景的底子"，记进状态后由 writeEnv 统一落地；
+       之后 setEnv 改的就是同一份状态，不会出现"setScene 一半、setEnv 一半"的分裂。 */
+    this.#env = {
+      intensity: ir.env.intensity,
+      exposure: ir.env.exposure,
+      rotation: ir.env.rotation,
+      background: ir.env.background,
+    };
     /* 底色要经过色调映射与调色，所以"看起来和 CSS 里那个颜色一样"是做不到的：
        给 #000000 经 ACES + 抬阴影之后输出约 #0e0e0f，正好是深色片的观感。 */
-    renderer.setClearColor(new Color(ir.env.background), 1);
 
     if (ir.env.preset !== this.#envPreset || !this.#envTexture) {
       this.#pmrem ??= new PMREMGenerator(renderer);
@@ -743,7 +907,6 @@ export class HomeRenderer {
     }
 
     scene.environment = this.#envTexture;
-    scene.environmentIntensity = ir.env.intensity;
-    scene.environmentRotation.set(0, ir.env.rotation, 0);
+    writeEnv(this.#env, { scene, renderer }, this.#clearColor);
   }
 }

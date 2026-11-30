@@ -1,4 +1,4 @@
-import type { BufferGeometry, Texture } from 'three';
+import type { AnimationClip, BufferGeometry, Object3D, Texture } from 'three';
 
 /** 长度单位。内部一律米，只在入口换算 */
 export type LengthUnit = 'm' | 'mm' | 'cm';
@@ -142,9 +142,30 @@ export interface IROverlay {
   opacity?: number;
 }
 
+/**
+ * 资产级动画片段定义。clip 是 three 的 AnimationClip，和 geometry/texture 一样
+ * 由调用者现场构造并移交引用；库不解析 GLB、也不 dispose 它（没有 GPU 资源）。
+ * key 是资产内稳定 id（建议用 GLB 里的下标），name 只用于显示。
+ */
+export interface IRAnimationClip {
+  key: string;
+  clip: AnimationClip;
+  name?: string;
+}
+
+/** 物件级播放状态：只存引用与参数，不存采样出来的矩阵/权重 */
+export interface IRItemAnimation {
+  clips: { clip: string; on?: boolean; loop?: boolean }[];
+  speed?: number;
+  /** 秒；给了就从这一时刻起播，用于进度条 seek */
+  time?: number;
+}
+
 export interface IRAsset {
   /** v1 只支持 'mesh'；'skinned' 留 v2 */
   kind?: 'mesh';
+  /** 这个资产可用的动画片段（所有实例共享同一批 clip 定义） */
+  clips?: IRAnimationClip[];
   geometry: BufferGeometry;
   bounds?: [number[], number[]];
   slots?: number;
@@ -175,6 +196,13 @@ export interface IRItem {
   };
   /** true = 可动，永不进合批 */
   dynamic?: boolean;
+  /**
+   * 这件动画的节点树根。**每件必须独立一份**（同资产的两件不能共用 mixer），
+   * 调用者负责 clone 并挂到 renderer.actors；库只借引用推进，不读结构、不 dispose。
+   */
+  animationRoot?: Object3D;
+  /** 播放状态；必须有 animationRoot 才能真正驱动节点 */
+  animation?: IRItemAnimation;
 }
 
 export type LightType = 'sun' | 'area' | 'point' | 'spot' | 'hemi';

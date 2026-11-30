@@ -7,6 +7,7 @@
  *   2. **只做一次换算**。单位与轴向在这里转掉，之后全库只见"米 + Y-up"。
  *   3. **幂等**。同一份 IR 归一化两次结果相同，方便调用者反复 setScene。
  */
+import type { AnimationClip, Object3D } from 'three';
 import type {
   IR, IRAsset, IRItem, IRLight, IRLights, IRMaterial, LengthUnit, UpAxis,
 } from './types.js';
@@ -15,6 +16,15 @@ export interface Warning {
   code: string;
   path: string;
   message: string;
+}
+
+/** 资产级 clip：轨道内容归 three，库只记稳定 key 与显示元数据 */
+export interface NormalizedClip {
+  key: string;
+  name: string;
+  clip: AnimationClip;
+  duration: number;
+  tracks: number;
 }
 
 export interface NormalizedAsset {
@@ -28,6 +38,7 @@ export interface NormalizedAsset {
   uvMeters: [number, number] | null;
   normalFlipY: boolean;
   lods: IRAsset['lods'];
+  clips: NormalizedClip[];
   /** 构建期统计用 */
   triangles: number;
 }
@@ -71,6 +82,13 @@ export interface NormalizedMaterial {
   defaultOverlay: IRMaterial['defaultOverlay'];
 }
 
+export interface NormalizedItemAnimation {
+  clips: { clip: string; on: boolean; loop: boolean }[];
+  speed: number;
+  /** null = 不 seek */
+  time: number | null;
+}
+
 export interface NormalizedItem {
   id: string;
   asset: string;
@@ -82,6 +100,8 @@ export interface NormalizedItem {
   castShadow: boolean;
   receiveShadow: boolean;
   dynamic: boolean;
+  animationRoot: Object3D | null;
+  animation: NormalizedItemAnimation;
 }
 
 export interface NormalizedLight {
@@ -371,6 +391,37 @@ export function normalizeIR(ir: IR): { ir: NormalizedIR; warnings: Warning[] } {
     const { tris, slots } = countTriangles(raw.geometry, num(raw.slots, 1));
     totalTris += tris;
 
+    /* 动画片段：clip 是 three 的普通对象，没有 GPU 资源，库只借引用 */
+    const clips: NormalizedClip[] = [];
+    if (Array.isArray(raw.clips)) {
+      const seenKeys = new Set<string>();
+      raw.clips.forEach((entry, ci) => {
+        const path = `assets.${id}.clips[${ci}]`;
+        if (!isObj(entry) || typeof entry.key !== 'string' || entry.key === ''
+            || !isObj(entry.clip) || !Array.isArray(entry.clip.tracks)
+            || typeof entry.clip.duration !== 'number' || !Number.isFinite(entry.clip.duration)) {
+          warn('ANIM_BAD_CLIP', path, 'clip 需要非空 key 与 three AnimationClip，已跳过');
+          return;
+        }
+        if (seenKeys.has(entry.key)) {
+          warn('ANIM_DUP_CLIP_KEY', `${path}.key`, `重复 clip key ${entry.key}，已跳过`);
+          return;
+        }
+        seenKeys.add(entry.key);
+        const c = entry.clip;
+        const name = typeof entry.name === 'string' && entry.name
+          ? entry.name
+          : (typeof c.name === 'string' && c.name ? c.name : entry.key);
+        clips.push({
+          key: entry.key,
+          name,
+          clip: c as unknown as AnimationClip,
+          duration: c.duration as number,
+          tracks: (c.tracks as unknown[]).length,
+        });
+      });
+    }
+
     const b = Array.isArray(raw.bounds) && raw.bounds.length === 2 ? raw.bounds : null;
     assets.set(id, {
       geometry: raw.geometry,
@@ -384,6 +435,7 @@ export function normalizeIR(ir: IR): { ir: NormalizedIR; warnings: Warning[] } {
       uvMeters: num2(raw.uvMeters),
       normalFlipY: raw.normalFlipY === true,
       lods: Array.isArray(raw.lods) ? raw.lods : undefined,
+      clips,
       triangles: tris,
     });
   }
@@ -419,6 +471,60 @@ export function normalizeIR(ir: IR): { ir: NormalizedIR; warnings: Warning[] } {
       mats[si] = mid;
     }
 
+    /* 动画：root 是每件独立的 Object3D（由调用者挂进 actors），库只借引用 */
+    let animationRoot: Object3D | null = null;
+    if (raw.animationRoot != null) {
+      if (isObj(raw.animationRoot) && raw.animationRoot.isObject3D === true) {
+        animationRoot = raw.animationRoot as unknown as Object3D;
+      } else {
+        warn('ANIM_BAD_ROOT', `${path}.animationRoot`, 'animationRoot 必须是 three Object3D，已忽略');
+      }
+    }
+    const anim: NormalizedItemAnimation = { clips: [], speed: 1, time: null };
+    if (raw.animation != null) {
+      if (!isObj(raw.animation)) {
+        warn('ANIM_BAD_STATE', `${path}.animation`, 'animation 必须是对象，已忽略');
+      } else {
+        const a = raw.animation;
+        if (a.speed !== undefined) {
+          if (typeof a.speed === 'number' && Number.isFinite(a.speed)) anim.speed = a.speed;
+          else warn('ANIM_BAD_SPEED', `${path}.animation.speed`, 'speed 必须是有限数字，按 1 处理');
+        }
+        if (a.time !== undefined) {
+          if (typeof a.time === 'number' && Number.isFinite(a.time)) anim.time = a.time;
+          else warn('ANIM_BAD_TIME', `${path}.animation.time`, 'time 必须是有限数字，已忽略');
+        }
+        if (Array.isArray(a.clips)) {
+          const known = new Set(assets.get(raw.asset)!.clips.map((c) => c.key));
+          const seen = new Set<string>();
+          a.clips.forEach((c, ci) => {
+            const cp = `${path}.animation.clips[${ci}]`;
+            if (!isObj(c) || typeof c.clip !== 'string' || c.clip === '') {
+              warn('ANIM_BAD_STATE', cp, 'clip 必须是资产里的 clip key，已跳过');
+              return;
+            }
+            if (!known.has(c.clip)) {
+              warn('ANIM_UNKNOWN_CLIP', `${cp}.clip`, `资产没有 clip ${c.clip}，已跳过`);
+              return;
+            }
+            if (seen.has(c.clip)) {
+              warn('ANIM_DUP_STATE_CLIP', `${cp}.clip`, `重复 clip ${c.clip}，保留先出现的`);
+              return;
+            }
+            seen.add(c.clip);
+            anim.clips.push({
+              clip: c.clip,
+              on: c.on === true,
+              loop: c.loop !== false,
+            });
+          });
+        }
+        if (anim.clips.length && !animationRoot) {
+          warn('ANIM_NO_ROOT', `${path}.animationRoot`, '有播放状态但没有 animationRoot，不会驱动节点');
+        }
+      }
+    }
+
     const rs = isObj(raw.renderState) ? raw.renderState : {};
     items.push({
       id: raw.id,
@@ -431,6 +537,8 @@ export function normalizeIR(ir: IR): { ir: NormalizedIR; warnings: Warning[] } {
       castShadow: rs.castShadow !== false,
       receiveShadow: rs.receiveShadow !== false,
       dynamic: raw.dynamic !== false,
+      animationRoot,
+      animation: anim,
     });
   }
 

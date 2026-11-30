@@ -36,6 +36,13 @@ export interface ParamSchema {
   note?: string;
 }
 
+export interface DescribeAnimation {
+  key: string;
+  name: string;
+  duration: number;
+  tracks: number;
+}
+
 export interface DescribeResult {
   version: 1;
   capabilities: Record<string, 0 | 1>;
@@ -44,6 +51,8 @@ export interface DescribeResult {
   bases: string[];
   /** 每个基底的默认值与参数语义：调用者据此生成材质编辑器，不用自己抄一份 */
   baseParams: Record<string, BaseParams>;
+  /** 资产级动画片段清单：UI 从库拿，调用者不必再自己解析一遍 GLB */
+  animations: Record<string, DescribeAnimation[]>;
 }
 
 export interface BaseParams {
@@ -75,6 +84,8 @@ const CAPABILITIES: Record<string, 0 | 1> = {
      但已经有 overlay 挂载点，调用者可以自己把线框挂进渲染场景 */
   selection: 0,
   overlay: 1,
+  /* 动画时间轴在库内，节点树仍归调用者 */
+  animation: 1,
   /* M4：composer 主缓冲带 samples，运行时可切 0/2/4 */
   msaa: 1,
   /* M4：setQuality 的画质档位（像素比上限 + 阴影预算） */
@@ -166,6 +177,7 @@ function qualityParams(q: QualityParams): ParamSchema[] {
 export function describeRenderer(
   current: PipelineParams = DEFAULT_PIPELINE,
   currentQuality: QualityParams = DEFAULT_QUALITY,
+  animations: Record<string, DescribeAnimation[]> = {},
 ): DescribeResult {
   const bases = [...new Set([
     ...Object.keys(BASES),
@@ -265,5 +277,5 @@ export function describeRenderer(
     if (def) baseParams[alias] = fromDef(def);
   }
 
-  return { version: 1, capabilities: { ...CAPABILITIES }, params, bases, baseParams };
+  return { version: 1, capabilities: { ...CAPABILITIES }, params, bases, baseParams, animations };
 }

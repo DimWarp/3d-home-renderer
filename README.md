@@ -2,14 +2,14 @@
 
 > **把世界画成像素，其余的都归你。**
 
-家装三维软件的**纯渲染库**。调用者负责世界状态、交互、动画、资源加载；本库只负责把「一份场景快照 + 一串变更」画成像素。
+家装三维软件的**纯渲染库**。调用者负责世界状态、交互、动画资源与节点树；库负责按 `render(dt)` 推进已声明的播放状态，并把「一份场景快照 + 一串变更」画成像素。
 
 | 项 | 值 |
 |---|---|
 | 状态 | 方案闭合（v1.4）；**M1 已完成，M2 材质进行中**（基底 + 木材 + 世界空间颗粒已落地） |
 | 技术栈 | three.js **0.187.0**（精确锁定，`peerDependency`） |
 | 交付形态 | ESM + `.d.ts`，import 零副作用，不 export 任何 three 对象 |
-| 集成面 | 1 个构造 + 15 个方法 + 3 个只读查询 |
+| 集成面 | 1 个构造 + 一组通道方法（`setScene` / `setTransforms` / `setLights` / `setEnv` / `setAnimations` / `patch` / `setOverrides` …）+ 只读查询 |
 | 输入 | 只支持 glTF（调用者加载后传 `BufferGeometry` / `Texture`） |
 
 ## 三条边界原则
@@ -30,6 +30,33 @@
 | [`docs/roadmap.md`](docs/roadmap.md) | 里程碑 M1–M6、当前进度、M1 拆解、仓库结构约定 |
 | 配套仓库 `3d-home-renderer-example` | 示例工程 + 人审材料来源：固定机位截图、并排比对、集成示范 |
 
+## 动画接入
+
+- `IRAsset.clips: { key, clip, name? }[]`：资产级 clip 定义，`key` 是稳定 id，`clip` 是 three 的 `AnimationClip`；库不解析 GLB。
+- `IRItem.animationRoot: Object3D`：**每件独立**的节点树根（调用者 clone 后挂到 `renderer.actors`）。库只借引用推进，不读结构、不 dispose。
+- `IRItem.animation: { clips: [{ clip, on, loop }], speed?, time? }`：播放状态；只存引用，不存采样矩阵。
+- 运行时用 `setAnimations([...])` 改状态；`render(dt)` 统一推进 mixer；`describe().animations` 给 UI 列片段；`renderer.animations` 读回状态。
+- `on` 是**目标状态**，对应界面上的「播放 / 停止」：`on:true` 时没在播就从 0 起播、正在播则保持进度；`on:false` 停止并归零，再播从头来。`loop:false` 的片段播完停在末帧（clamp），仍保持 `on`，`status().clips[].playing` 会变成 false；播放同物件的另一条片段前，调用者应把其它条置 false（它们通常驱动同一棵节点树）。
+- clip 集合在 `setScene` 时定死（与灯同理）；`render(0)` 冻结时间轴，用于出图与回归。
+
+## 环境与时间
+
+- `setLights({ slots })` 改灯：太阳/月亮的 `dir`（方位角/仰角）、`color`、`intensity`；灯的数量与类型在 `setScene` 定死。
+- `setEnv({ intensity, exposure, rotation, background })` 改"画面底子"：IBL 强度、曝光、环境旋转、底色。同样只写 uniform，可每帧调。
+- 两条要一起用：只压灯不压环境，会得到"太阳落山了屋里还是白天"的假夜景。`renderer.env` 读回当前底子。
+- 换 IBL preset 仍要 `setScene`（要重新生成贴图并过 PMREM），`setEnv({preset})` 只告警。
+- "几点钟该是什么颜色/多亮"是业务语义，库里不写死；示例页的曲线在 `pages/mood.js`。
+
+## 叠加层（overlay）
+
+`renderer.overlay` 不是场景子节点：主链输出到画布之后，库清掉深度再单独画一遍。
+所以里面的东西**不被场景几何遮挡**，也不吃 AO / 雾 / 辉光 / 调色。
+
+- 要"只被自身遮挡"（选中框的常见诉求）：自己放一个 `colorWrite:false` 的同几何深度代理，
+  `renderOrder` 比线框小；不要用 AABB 顶替，会和框共面产生 z-fighting。
+- 换场景不用挪：它不属于任何场景，`setScene` 碰不到它，旧内容要调用者自己清。
+- 不参与包围盒与阴影相机拟合，会计进 `stats.drawCalls`（`renderer.info` 是全局计数）。
+
 ## 命名与约定
 
 包名必须以 3d-home 开头，但**标识符不能以数字开头**，所以代码里另有前缀：
@@ -45,7 +72,7 @@
 
 ## 不做什么
 
-房间/楼层概念 · 剖切补面 · 多选与框选 · 拾取 · 碰撞 · 资产内同材质合并 · 主视角 LOD · 自动降档 · 出图与全景 · 多视口 · 静止跳过重绘 · 折射/透射阴影 · depth prepass · 点光阴影 · 内置动画时间轴 · 粒子 · 贴花 · 网络加载 · UI
+房间/楼层概念 · 剖切补面 · 多选与框选 · 拾取 · 碰撞 · 资产内同材质合并 · 主视角 LOD · 自动降档 · 出图与全景 · 多视口 · 静止跳过重绘 · 折射/透射阴影 · depth prepass · 点光阴影 · GLB 解析与动画制作（库只推进已声明的 clip） · 粒子 · 贴花 · 网络加载 · UI
 
 ## 视觉验收
 

@@ -229,6 +229,7 @@ setCachePolicy('auto' | 'locked')       // 浏览态长期锁定
 // ── 运行时 ───────────────────────────────────────
 setCamera(camera)                // 调用者拥有相机
 setLights({ slots, shadowFocus })   // 固定灯槽只改数值；关灯 = intensity:0（不重编译）
+setEnv({ intensity, exposure, rotation, background })  // 画面底子：IBL 强度/曝光/旋转/底色（不重建）
 setQuality(params)               // 能力化参数集，不是 'high'|'low'
 render(dt)                       // 调用者 raf 调用；dt 单位秒，库内 clamp；dt=0 = 画但不推进内部时间
 warmup()                         // 返回 Promise，loading 屏里 await
@@ -409,6 +410,19 @@ setQuality({ msaa, aoScale, aoStrength, fogScale, bloom, dof,
 >
 > 一条新加的观察：`stats.drawCalls` 在开了 `shadowUpdateHz` 之后会随帧波动（没跑 shadow pass
 > 的那一帧更少）。这仍然是对的（它就是这一帧的数），但"预算判断"要取一段时间最大值。
+>
+> **`dprCap` 的两个坑（都已修）**：填率是这套管线唯一真正会拖垮帧率的东西（AO/雾/辉光/调色
+> 全是全屏 pass），所以 `dprCap` 是降档的第一杠杆，而它曾经**完全无效**：
+>
+> 1. `HomeRenderer` 原来拿 `canvas.width` 判断"要不要 resize"，而 `setPixelRatio()` 自己就把
+>    canvas 改到新尺寸了 —— 改完 dpr 之后那个判断恒为 false，管线收不到 `setSize`。
+>    现在按"管线最后一次 setSize 用的 CSS 尺寸 + 像素比"记账（`#pipelineSize`）。
+> 2. `EffectComposer` **在构造时把 pixelRatio 抄了一份**（`_pixelRatio`），之后 `setSize` 用的
+>    都是抄下来那份。不先对齐它，`composer.setSize()` 仍按旧倍数算尺寸。
+>
+> 两个坑叠在一起的表现是"画面变糊，但 GPU 一秒没省"（实测 3840²→1920²，scene pass 依旧 13ms）。
+> `stats.buffer` 就是为这类问题加的：它就是 composer 主缓冲的像素尺寸，跟 `canvas.width` 分叉
+> 即说明 dpr 没传下去。`perf-check` 有一节专门断言"改 dprCap 后 buffer 跟着变"。
 
 ### 7.7 动画通道
 
@@ -537,6 +551,21 @@ setLights({ slots: [
 | 增 / 删灯、改 `type`、改 `shadow` | **全场景重编译 → 禁止**，库只给 `LIGHT_FIXED_AT_SCENE` 告警 |
 | 换 IBL preset | 换纹理，不重编译（前提：**永远绑着一张 envMap，从不设 null**）。当前只能改 `IR.env` 后 `setScene` |
 | 投影灯数量 | 默认 1，上限 2；点光阴影是 cube map（6 遍）→ 不支持 |
+
+**画面底子另有一条通道 `setEnv`**：IBL 强度、曝光、环境旋转、底色。和灯一样只写 uniform，
+可以每帧跟着滑杆调；`renderer.env` 读回当前值（"现在环境到底是什么样"以它为准，不要从
+three 对象反查）。**换 preset 不在这条通道**：要重新数学生成等距柱状图再过一遍 PMREM，
+写了只会得到 `ENV_PRESET_NEEDS_SCENE` 告警。
+
+典型用法是"一天里的时间"：`setLights` 把太阳/月亮的方向、颜色、强度一起带过去，
+`setEnv` 把环境压暗、把曝光抬一点。这两件事必须同时发生 —— 只改灯会出现
+"太阳落山了，屋里还是白天"的假夜景。几点钟该是什么样（曲线、色温、室内灯何时亮）
+是家装业务语义，属于调用者，库里不写死；示例页把它收在 `pages/mood.js` 一个模块里。
+
+**改方向不改距离**：建场景时太阳摆在 `focus + dir×60`，`setScene` 末尾的 `fitShadowToScene`
+会把它收到 `中心 + dir×radius×2` 并按这个距离配阴影相机的 near/far。运行时 `setLights({dir})`
+只沿新方向重摆，**距离保持现状** —— 如果按固定距离重摆，灯会被甩到 far 平面之外，
+采样落在视锥外按"无遮挡"算，表现为灯亮着、画面正常、**影子整体消失**（有回归测试）。
 
 **投影预算与亮灭无关**：`shadow:true` 的灯即使 `intensity:0` 也占着一个预算（预算在 `setScene`
 时定，改它要重编译）。所以要"以后还会开"的灯就保持 `shadow:true`，关着时它的贴图被冻结、
@@ -893,6 +922,7 @@ CPU/GPU——GPU 查询还有驱动开销），`stats.frame` 读到全零、`sta
 | `warmup()` | 预热 | loading 屏里编译与上传，不是持久化 |
 | `dynamic` | 可动标记 | `true` = 永不进合批 |
 | `setLights` | 光照输入 | 按槽位增量改数值；关灯 = `intensity:0`，不重编译 |
+| `setEnv` | 画面底子 | IBL 强度 / 曝光 / 环境旋转 / 底色，只写 uniform；`renderer.env` 读回 |
 | 灯槽 `slot` | light slot | 数量与 type 在 `setScene` 定死；空槽 `null` |
 | `aGlow` | 逐实例自发光 | vec4 = rgb + 强度，灯具亮灭用，不拆组 |
 | IBL | 环境光照 | 全场景一张，只有方向没有位置，**不判断内外** |
