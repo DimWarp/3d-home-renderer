@@ -26,8 +26,8 @@
 
 | 文件 | 内容 |
 |---|---|
-| [`docs/architecture.md`](docs/architecture.md) | 架构方案 v1.2：边界、IR、接口、材质、光照、性能、生命周期、**34 条验收清单** |
-| [`docs/roadmap.md`](docs/roadmap.md) | 里程碑 M1–M6、当前进度、M1 拆解、仓库结构约定 |
+| [`docs/architecture.md`](docs/architecture.md) | 架构方案 v1.2：边界、IR、接口、材质（含 §8.8 内置材质参数·v2 规格已定）、光照、性能、生命周期、**34 条验收清单** |
+| [`docs/roadmap.md`](docs/roadmap.md) | 里程碑 M1–M6、当前进度、M1 拆解、M5 内置材质参数（规划）、仓库结构约定 |
 | 配套仓库 `3d-home-renderer-example` | 示例工程 + 人审材料来源：固定机位截图、并排比对、集成示范 |
 
 ## 动画接入

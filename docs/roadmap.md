@@ -489,6 +489,25 @@ quad pass 会进 shadowMap.render，必须按 `lights.length` 过滤，否则 18
 **开关**：`setStats({ enabled, gpu })` —— **统计默认关闭**（enabled 开 CPU 全套；
 gpu=false 只停 GPU 查询）；期望值活过管线重建。
 
+## M5 内置材质参数（规划，未排期）
+
+### M5-1 按六类基底组织的参数面板 + IR 扩展
+
+**规格已定、未实现**，唯一权威来源：[`architecture.md` §8.8](architecture.md)。
+要点：
+
+- 六类基底 `木 / 石 / 金属 / 织物 / 涂料 / 透明`，26 个参数按「有/无」矩阵暴露；
+  变量名（`baseColor` / `metallic` / `unevennessNormalTexture*` / `overlayTexture*` /
+  `clearcoat` / `sheen` / `anisotropy` / `transmission`…）会进调用者的场景 JSON，
+  **冻结前过调用者确认，冻结后不改名**。
+- 直接映射 `MeshPhysicalMaterial` 的项 = uniform 即时生效；换 `overlayTexture` 触发重编译
+  （走现有 `affects:'recompile'` 分类）。
+- `transmission/thickness/attenuationColor/ior` 必须显式 opt-in：启用即接受 §8.6.1 的
+  代价（+1 遍全场景、无彩色阴影、叠层互不可见）；默认玻璃仍走程序化 `base:'glass'`。
+- `unevennessNormalTexture*` 就是 §8.1 的 detail/bump 层的产品化命名（别名，不是新层）；
+  `overlayTexture*` 是新增的第三层（UV 空间纹样叠层）。
+- 按基底裁剪走 `describe().materialParams` 的 schema 过滤，矩阵进库不进 UI。
+
 ## 仓库结构约定
 
 ```
