@@ -230,7 +230,7 @@ test('材质：程序化基底的 surface 数据按上限收下', () => {
   const m = ir.materials.get('oak');
 
   assert.deepEqual(m.surface.size, [1.6, 0.4]);
-  assert.equal(m.surface.colors.length, 3, '配色最多收 3 个');
+  assert.equal(m.surface.colors.length, 4, '配色最多收 4 个（水磨石用第四色当骨料）');
   assert.equal(m.surface.params.length, 4, '参数最多收 4 个');
   assert.equal(m.surface.seed, 16);
   assert.deepEqual(m.bump, { scale: 30, amount: 0.16, aspect: [0.2, 1, 1] });

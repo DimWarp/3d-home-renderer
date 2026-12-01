@@ -12,7 +12,8 @@
  */
 import {
   Color, InstancedBufferAttribute, Matrix4, Mesh,
-  type InstancedMesh, type Material, type MeshStandardMaterial,
+  type InstancedMesh, type Material, type MeshPhysicalMaterial, type MeshStandardMaterial,
+  type Texture,
 } from 'three';
 import { normalizeMaterial, DEFAULT_MATERIAL, type Warning } from '../ir/normalize.js';
 import type { IRMaterial } from '../ir/types.js';
@@ -47,6 +48,35 @@ export interface MaterialParamsPatch {
   seamDepth?: number;
   seamTint?: number;
   seamAmount?: number;
+
+  /* ── §8.8 参数面（只写属性 / uniform，除标注 recompile 的跨 0 情形） ── */
+  /** 贴图层倍率 / 旋转（度） */
+  textureScale?: number;
+  textureRotation?: number;
+  /** 法线贴图强度（乘在已挂的 normalScale 上） */
+  normalScale?: number;
+  /** 整体凹凸：倍率 / 旋转（度）/ 强度倍率 */
+  unevennessScale?: number;
+  unevennessRotation?: number;
+  unevennessAmount?: number;
+  /** 纹样层：'none' | 'stripe' | 'checker' | 'plank' | 'tile' / 格子倍率 / 强度 0~100 */
+  overlayTexture?: 'none' | 'stripe' | 'checker' | 'plank' | 'tile';
+  overlayScale?: number;
+  overlayStrength?: number;
+  /** 物理属性；跨 0（或 specular ≠ 缺省）会重编译 three 的宏 */
+  clearcoat?: number;
+  clearcoatRoughness?: number;
+  sheen?: number;
+  sheenColor?: string | number;
+  sheenRoughness?: number;
+  anisotropy?: number;
+  anisotropyRotation?: number;
+  specularIntensity?: number;
+  specularColor?: string | number;
+  transmission?: number;
+  thickness?: number;
+  attenuationColor?: string | number;
+  ior?: number;
 }
 
 /** 逐实例参数覆盖。**整件**生效（不是单槽）—— 一个实例只有一个颜色/粗糙度/金属度 */
@@ -77,6 +107,45 @@ interface Handle {
   uniforms: Record<string, { value: unknown }>;
   base: string | null;
   baseBump: number;
+  /** 基底的出厂粗糙度（§8.8 的粗糙度是绝对值，落库时除以它） */
+  baseRough?: number;
+  overlay?: { kind: string; scale: number; strength: number } | null;
+  detail?: { scale: number; amount: number } | null;
+}
+
+/** 纹样层的出厂格子（与 normalize.OVERLAY_DEFAULTS 同一套，按 kind 取） */
+const OVERLAY_CELL: Record<string, [number, number]> = {
+  plank: [1.9, 0.4], tile: [0.6, 0.6], stripe: [4, 0.14], checker: [0.5, 0.5],
+};
+
+/**
+ * 贴图层变换（§8.8 textureScale/Rotation）：一个材质槽只养**一对**克隆，
+ * 拖滑杆时反复改 repeat/rotation（都是 uniform），不再克隆。
+ * ponytail: 这对克隆不进 texturePool，随材质一起留在场景里直到换场景；
+ * 每个槽最多一张，实际开销封顶在"材质槽数"。
+ */
+function applyTextureTransform(mat: Material, key: string, scale: number, rotation: number): void {
+  const ud = (mat.userData ??= {}) as { h3dTx?: Record<string, { src: Texture; tex: Texture | null }> };
+  const store = (ud.h3dTx ??= {});
+  const slot = store[key];
+  const current = (mat as unknown as Record<string, Texture | null>)[key];
+  if (!current) return;
+  const src = slot?.src ?? current;
+  if (!slot) store[key] = { src, tex: null };
+  if (scale === 1 && rotation === 0) {
+    (mat as unknown as Record<string, Texture | null>)[key] = src;
+    return;
+  }
+  let tex = store[key]!.tex;
+  if (!tex) {
+    tex = src.clone();
+    tex.needsUpdate = true;
+    store[key]!.tex = tex;
+  }
+  tex.repeat.set(src.repeat.x * scale, src.repeat.y * scale);
+  tex.center.set(0.5, 0.5);
+  tex.rotation = rotation;
+  (mat as unknown as Record<string, Texture | null>)[key] = tex;
 }
 
 function slotsOf(mesh: Mesh): Material[] {
@@ -112,9 +181,29 @@ function writeParams(mat: Material, patchIn: MaterialParamsPatch, path: string, 
   }
 
   if (!handle) {
-    /* 没注入扩展 = 纯 PBR 平色材质：只有 color / roughness / metalness 有意义 */
+    /* 没注入扩展 = 纯 PBR 材质（GLB 原材质那种）：没有程序化图案，
+       但**贴图是有的** —— 贴图缩放/旋转/法线强度仍然要生效。 */
     if (patchIn.roughness !== undefined && std.roughness !== undefined) {
       std.roughness = clamp01(patchIn.roughness);
+    }
+    if (patchIn.textureScale !== undefined || patchIn.textureRotation !== undefined) {
+      const state = ((mat.userData ??= {}) as { h3dTxState?: { scale?: number; rotation?: number } }).h3dTxState ?? {};
+      const scale = patchIn.textureScale ?? state.scale ?? 1;
+      const rotation = ((patchIn.textureRotation ?? ((state.rotation ?? 0) * 180) / Math.PI) * Math.PI) / 180;
+      state.scale = scale;
+      state.rotation = rotation;
+      ((mat.userData ??= {}) as { h3dTxState?: unknown }).h3dTxState = state;
+      for (const key of ['map', 'normalMap', 'aoMap', 'roughnessMap', 'metalnessMap', 'emissiveMap']) {
+        applyTextureTransform(mat, key, scale, rotation);
+      }
+    }
+    if (patchIn.normalScale !== undefined) {
+      const st = (mat as unknown as { normalScale?: { x: number; y: number } }).normalScale;
+      if (st) {
+        const sign = st.y < 0 ? -1 : 1;
+        st.x = Math.max(0, patchIn.normalScale);
+        st.y = Math.max(0, patchIn.normalScale) * sign;
+      }
     }
     const ignored = ['colors', 'size', 'params', 'seed', 'bump', 'detailScale', 'detailAmount',
       'seam', 'seamDepth', 'seamTint', 'seamAmount'].filter((k) => (patchIn as Record<string, unknown>)[k] !== undefined);
@@ -135,9 +224,11 @@ function writeParams(mat: Material, patchIn: MaterialParamsPatch, path: string, 
   };
 
   if (patchIn.roughness !== undefined) {
-    /* 有基底时粗糙度由基底给（uP.w），写材质自己的 roughness 不起作用 */
-    const p = need('uP');
-    if (p) p.value.w = clamp01(patchIn.roughness);
+    /* 有基底时粗糙度是一条曲线（导管孔、皮革裂纹都会扰动它），所以这里写的是
+       **偏移量**：§8.8 的绝对值 − 基底出厂值。基平面的起伏保留，整体挪到目标值。
+       平色材质没有曲线，直接写材质自己的 roughness（见上面的无 handle 分支）。 */
+    const add = need('uRoughAdd');
+    if (add) add.value = clamp01(patchIn.roughness) - (handle.baseRough ?? 1);
   }
   if (patchIn.colors?.length) {
     for (let i = 0; i < Math.min(3, patchIn.colors.length); i++) {
@@ -194,6 +285,122 @@ function writeParams(mat: Material, patchIn: MaterialParamsPatch, path: string, 
     const slot = need('uPatAmt');
     if (slot) slot.value = clamp01(patchIn.seamAmount);
   }
+
+  /* ── §8.8 的其余项 ─────────────────────────────────────────── */
+
+  /* 整体凹凸：倍率乘在基底的基准频率/强度上；旋转直接落 uniform */
+  if (patchIn.unevennessScale !== undefined) {
+    const slot = need('uDetScale');
+    if (slot) slot.value = Math.max(0, (handle.detail?.scale ?? Number(slot.value)) * Math.max(0, patchIn.unevennessScale));
+  }
+  if (patchIn.unevennessRotation !== undefined) {
+    const slot = need('uDetRot');
+    if (slot) slot.value = (patchIn.unevennessRotation * Math.PI) / 180;
+  }
+  if (patchIn.unevennessAmount !== undefined) {
+    const slot = need('uDetAmount');
+    if (slot) slot.value = Math.max(0, (handle.detail?.amount ?? Number(slot.value)) * Math.max(0, patchIn.unevennessAmount));
+  }
+
+  /* 纹样层：整层常驻，所以"从无到有"也只是把 uPatAmt 抬起来 */
+  const overlayKind = patchIn.overlayTexture;
+  if (overlayKind !== undefined) {
+    const amt = need('uPatAmt');
+    const kind = need('uPatKind');
+    const cell = need('uPatCell');
+    if (overlayKind === 'none') {
+      if (amt) amt.value = 0;
+      handle.overlay = null;
+    } else if (amt && kind && cell) {
+      const code = overlayKind === 'plank' ? 0 : overlayKind === 'tile' ? 1 : overlayKind === 'stripe' ? 2 : 3;
+      kind.value = code;
+      const d = OVERLAY_CELL[overlayKind]!;
+      const sc = handle.overlay?.scale ?? 1;
+      (cell.value as { x: number; y: number }).x = d[0] * sc;
+      (cell.value as { x: number; y: number }).y = d[1] * sc;
+      amt.value = (handle.overlay?.strength ?? 1);
+      handle.overlay = { kind: overlayKind, scale: sc, strength: handle.overlay?.strength ?? 1 };
+    }
+  }
+  if (patchIn.overlayScale !== undefined) {
+    const cell = need('uPatCell');
+    if (cell && handle.overlay) {
+      const sc = Math.min(5, Math.max(0.1, patchIn.overlayScale));
+      const d = OVERLAY_CELL[handle.overlay.kind] ?? [1, 1];
+      (cell.value as { x: number; y: number }).x = d[0] * sc;
+      (cell.value as { x: number; y: number }).y = d[1] * sc;
+      handle.overlay.scale = sc;
+    }
+  }
+  if (patchIn.overlayStrength !== undefined) {
+    const amt = need('uPatAmt');
+    if (amt && handle.overlay) {
+      const s = Math.min(100, Math.max(0, patchIn.overlayStrength)) / 100;
+      amt.value = s;
+      handle.overlay.strength = s;
+    }
+  }
+
+  /* 贴图层缩放 / 旋转：对已挂的 map / normal / orm(两槽) / ao / emissive 一起作用 */
+  if (patchIn.textureScale !== undefined || patchIn.textureRotation !== undefined) {
+    const ud = (mat.userData ?? {}) as { h3dTxState?: { scale?: number; rotation?: number } };
+    ud.h3dTxState = ud.h3dTxState ?? {};
+    const scale = patchIn.textureScale ?? ud.h3dTxState.scale ?? 1;
+    const rotation = ((patchIn.textureRotation ?? ((ud.h3dTxState.rotation ?? 0) * 180) / Math.PI) * Math.PI) / 180;
+    ud.h3dTxState.scale = scale;
+    ud.h3dTxState.rotation = rotation;
+    for (const key of ['map', 'normalMap', 'aoMap', 'roughnessMap', 'metalnessMap', 'emissiveMap']) {
+      applyTextureTransform(mat, key, scale, rotation);
+    }
+    /* 程序化基底没有贴图，但"第一层"是它的图案 —— 缩放/旋转移进 UV，
+       两者用同一组参数（§8.8 的贴图层本来就包含"调用者自带的图"和"内置图案"）。 */
+    const texScale = u.uTexScale as { value: number } | undefined;
+    const texRot = u.uTexRot as { value: number } | undefined;
+    if (texScale) texScale.value = Math.max(0, scale);
+    if (texRot) texRot.value = rotation;
+  }
+
+  if (patchIn.normalScale !== undefined) {
+    const st = (mat as unknown as { normalScale?: { x: number; y: number } }).normalScale;
+    if (st) {
+      const sign = st.y < 0 ? -1 : 1;
+      st.x = Math.max(0, patchIn.normalScale);
+      st.y = Math.max(0, patchIn.normalScale) * sign;
+      mat.needsUpdate = true;
+    }
+  }
+
+  /* 物理属性：直接写 three 的属性。跨 0 的项要 needsUpdate（宏变了） */
+  const phys = mat as MeshPhysicalMaterial;
+  if (patchIn.clearcoat !== undefined) {
+    const v = clamp01(patchIn.clearcoat);
+    if ((phys.clearcoat > 0) !== (v > 0)) mat.needsUpdate = true;
+    phys.clearcoat = v;
+  }
+  if (patchIn.clearcoatRoughness !== undefined) phys.clearcoatRoughness = clamp01(patchIn.clearcoatRoughness);
+  if (patchIn.sheen !== undefined) {
+    const v = clamp01(patchIn.sheen);
+    if ((phys.sheen > 0) !== (v > 0)) mat.needsUpdate = true;
+    phys.sheen = v;
+  }
+  if (patchIn.sheenColor !== undefined) (phys.sheenColor as unknown as Color).set(patchIn.sheenColor);
+  if (patchIn.sheenRoughness !== undefined) phys.sheenRoughness = clamp01(patchIn.sheenRoughness);
+  if (patchIn.anisotropy !== undefined) {
+    const v = clamp01(patchIn.anisotropy);
+    if ((phys.anisotropy > 0) !== (v > 0)) mat.needsUpdate = true;
+    phys.anisotropy = v;
+  }
+  if (patchIn.anisotropyRotation !== undefined) phys.anisotropyRotation = (patchIn.anisotropyRotation * Math.PI) / 180;
+  if (patchIn.specularIntensity !== undefined) phys.specularIntensity = clamp01(patchIn.specularIntensity);
+  if (patchIn.specularColor !== undefined) (phys.specularColor as unknown as Color).set(patchIn.specularColor);
+  if (patchIn.transmission !== undefined) {
+    const v = clamp01(patchIn.transmission);
+    if ((phys.transmission > 0) !== (v > 0)) mat.needsUpdate = true;
+    phys.transmission = v;
+  }
+  if (patchIn.thickness !== undefined) phys.thickness = Math.max(0, patchIn.thickness);
+  if (patchIn.attenuationColor !== undefined) (phys.attenuationColor as unknown as Color).set(patchIn.attenuationColor);
+  if (patchIn.ior !== undefined) phys.ior = Math.min(2.5, Math.max(1, patchIn.ior));
 }
 
 /**

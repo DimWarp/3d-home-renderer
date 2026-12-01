@@ -5,14 +5,28 @@ export type LengthUnit = 'm' | 'mm' | 'cm';
 /** 上方向。内部一律 Y-up，只在入口换算 */
 export type UpAxis = 'y' | 'z';
 
-/** 内建质感（封闭列表，随库版本走） */
+/**
+ * 内建材质（封闭列表，随库版本走）。
+ *
+ * 六类基底 + generic 兜底，参数面按架构 §8.8 的「有/无」矩阵裁剪
+ * （木 / 石 / 金属 / 织物 / 涂料 / 透明）。名字就是 legacy 材质目录的 id：
+ * 木 oak/whiteoak/walnut/smoked/ash/darkwood、石 concrete/terrazzo/travertine/marble/slate、
+ * 织物 linen/wool/boucle/rust/knit/velvet/ochre/leather/felt/rug、
+ * 涂料 paint/chalk/limewash/clay/plaster、金属 metal、透明 glass。
+ */
 export type SurfaceBase =
   | 'generic'
-  | 'oak' | 'walnut' | 'darkwood' | 'whiteoak'
-  | 'marble' | 'travertine' | 'terrazzo' | 'concrete'
-  | 'limewash' | 'clay' | 'paint' | 'plaster'
-  | 'fabric' | 'velvet' | 'boucle' | 'linen' | 'rug' | 'shortpile'
-  | 'metal' | 'glass';
+  /* 木 */
+  | 'oak' | 'whiteoak' | 'walnut' | 'smoked' | 'ash' | 'darkwood'
+  /* 石 */
+  | 'concrete' | 'terrazzo' | 'travertine' | 'marble' | 'slate'
+  /* 织物 */
+  | 'linen' | 'wool' | 'boucle' | 'rust' | 'knit' | 'velvet' | 'ochre'
+  | 'leather' | 'felt' | 'rug' | 'fabric' | 'shortpile'
+  /* 涂料 */
+  | 'paint' | 'chalk' | 'limewash' | 'clay' | 'plaster'
+  /* 金属 / 透明 */
+  | 'metal' | 'glass' | 'pane';
 
 export interface IRTexture {
   source: Texture;
@@ -43,7 +57,7 @@ export interface IRTexture {
 export interface IRSurface {
   /** 一块料铺多少米 [x, y]；缺省用基底的默认值 */
   size?: [number, number];
-  /** 调色板（sRGB），最多三个，语义由基底决定（木材：早材 / 晚材 / 导管） */
+  /** 调色板（sRGB），最多四个（水磨石的骨料用第四色），语义由基底决定（木材：早材 / 晚材 / 导管） */
   colors?: (string | number)[];
   /** 基底专属参数，语义见文档的材质表 */
   params?: number[];
@@ -61,8 +75,8 @@ export interface IRSurface {
  * 合一的话，换板长就得连木纹一起缩放，木纹会跟着变大变小。
  */
 export interface IRPattern {
-  /** 拼法：plank 错缝板条 / tile 方砖（齐缝） */
-  kind: 'plank' | 'tile';
+  /** 拼法：plank 错缝板条 / tile 方砖 / stripe 条纹 / checker 方格 */
+  kind: 'plank' | 'tile' | 'stripe' | 'checker';
   /** 一块料多大（米）[沿 u, 沿 v]；plank 是 [板长, 板宽] */
   cell?: [number, number];
   /** 错缝：每行相对上一行平移多少块（0 齐缝 / 0.5 错半块） */
@@ -97,6 +111,30 @@ export interface IRMaterial {
   surface?: IRSurface;
   /** 拼缝层（板条 / 方砖）。不给 = 不拼，就是这一块料铺满 */
   pattern?: IRPattern | null;
+  /**
+   * 整体凹凸层（§8.8 的 `unevennessNormalTexture*`）：世界空间噪声，三档旋钮。
+   * 它是 `bump`（内部频率）的产品化别名，不是第二层 —— `scale` 是倍率，
+   * `rotation` 是绕竖直轴的旋转角（度），`amount` 是强度倍率。
+   */
+  unevenness?: {
+    /** 0~4，倍率：乘在基底的凹凸频率上 */
+    scale?: number;
+    /** 0~360，度 */
+    rotation?: number;
+    /** 0~4，倍率：乘在 bump.amount 上 */
+    amount?: number;
+  } | null;
+  /**
+   * 纹样层（§8.8 的 `overlayTexture*`）：UV 空间的印花样，和 `pattern` 共用一条通道。
+   * - `texture`：'none' | 'stripe' | 'checker' | 'plank' | 'tile'
+   * - `scale`：0.1~5，格子倍率（乘在按 kind 取的缺省格子上）
+   * - `strength`：0~100，百分比（0 = 看不出）
+   */
+  overlay?: {
+    texture?: 'none' | 'stripe' | 'checker' | 'plank' | 'tile';
+    scale?: number;
+    strength?: number;
+  } | null;
   /** 颜色贴图 id */
   map?: string | null;
   pbr?: {
@@ -114,6 +152,28 @@ export interface IRMaterial {
     /** 独占的 AO 贴图；与 `orm` 同时给时以这条为准（只覆盖 AO 那一槽） */
     ao?: { map: string; strength?: number } | null;
     emissive?: { color?: string | number; map?: string | null; intensity?: number } | null;
+    /**
+     * 物理属性直映射 `MeshPhysicalMaterial`（§8.8）：给了任一项才升级成 physical，
+     * 否则仍是 `MeshStandardMaterial`（少一段 shader 变体）。
+     * 角度类（ anisotropyRotation ）单位是**度**（表格是这样写的），落库时转弧度。
+     */
+    clearcoat?: number;
+    clearcoatRoughness?: number;
+    sheen?: number;
+    sheenColor?: string | number;
+    sheenRoughness?: number;
+    anisotropy?: number;
+    anisotropyRotation?: number;
+    specularIntensity?: number;
+    specularColor?: string | number;
+    /** 真透射：走 three 的 transmission（+1 遍全场景），必须显式 opt-in */
+    transmission?: number;
+    thickness?: number;
+    attenuationColor?: string | number;
+    ior?: number;
+    /** 贴图层缩放倍率（0~4，乘在 texture.size 语义之上）与旋转（度） */
+    textureScale?: number;
+    textureRotation?: number;
     alpha?: 'opaque' | 'mask' | 'blend';
     alphaCutoff?: number;
     /**

@@ -44,7 +44,7 @@ export interface NormalizedAsset {
 }
 
 export interface NormalizedPattern {
-  kind: 'plank' | 'tile';
+  kind: 'plank' | 'tile' | 'stripe' | 'checker';
   cell: [number, number];
   offset: number;
   jitter: number;
@@ -65,10 +65,35 @@ export interface NormalizedMaterial {
     seed: number;
   } | null;
   pattern: NormalizedPattern | null;
+  /** 纹样层强度 0~1（§8.8 overlayStrength/100）；无纹样时 0 */
+  patternAmount: number;
+  /** 整体凹凸层（§8.8 unevenness*）：null = 用基底缺省 */
+  unevenness: { scale: number | null; rotation: number | null; amount: number | null };
+  /** 物理属性（null = 用基底缺省 / three 缺省） */
+  physical: {
+    clearcoat: number | null;
+    clearcoatRoughness: number | null;
+    sheen: number | null;
+    sheenColor: string | number | null;
+    sheenRoughness: number | null;
+    /** 各向异性（度 → 落库时已转弧度） */
+    anisotropy: number | null;
+    anisotropyRotation: number | null;
+    specularIntensity: number | null;
+    specularColor: string | number | null;
+    transmission: number | null;
+    thickness: number | null;
+    attenuationColor: string | number | null;
+    ior: number | null;
+  };
+  /** 贴图层缩放倍率与旋转（弧度） */
+  texture: { scale: number; rotation: number };
   map: string | null;
   color: string | number;
   tint: 'multiply' | 'replace';
   roughness: number;
+  /** 调用者是否显式写了 pbr.roughness（没有 = 用基底自己的曲线，不该被 1.0 覆盖） */
+  roughnessExplicit: boolean;
   metalness: number;
   normal: { map: string; scale: number; flipY: boolean } | null;
   orm: { map: string; aoStrength: number } | null;
@@ -205,16 +230,40 @@ function countTriangles(geometry: IRAsset['geometry'], fallbackSlots: number): {
   return { tris: Math.floor(count / 3), slots: Math.max(1, g?.groups?.length ?? fallbackSlots) };
 }
 
+/**
+ * 纹样层的"出厂格子"（§8.8 overlayTexture 只有一个下拉 + 缩放 + 强度，
+ * 缝宽/色差这些细节不暴露给调用者）。数值来自参考场景的板条/方砖参数。
+ */
+const OVERLAY_DEFAULTS = {
+  /* 地板板条：一块 1.9×0.35m，错缝；缝是棕黑（胶/灰） */
+  plank: { cell: [1.9, 0.35] as [number, number], offset: 0.5, jitter: 0.34, seam: 0.0055, depth: 0.58, tint: 0.05, color: '#2a1a0e' },
+  /* 方砖：30cm 见方太碎，取 60cm；缝宽 6mm 才在常规视距下读得出"砖" */
+  tile: { cell: [0.6, 0.6] as [number, number], offset: 0, jitter: 0, seam: 0.006, depth: 0.55, tint: 0.06, color: '#4a453e' },
+  /* 条纹：横向色带（一张料 4m 高、带高 16cm、实心 7cm） */
+  stripe: { cell: [4, 0.16] as [number, number], offset: 0, jitter: 0, seam: 0.07, depth: 0.10, tint: 0, color: '#6b5f4e' },
+  /* 方格：棋盘色差是主角，缝只做格边 */
+  checker: { cell: [0.45, 0.45] as [number, number], offset: 0, jitter: 0, seam: 0.008, depth: 0.22, tint: 0.22, color: '#3f3a33' },
+} as const;
+
 export const DEFAULT_MATERIAL = (id: string): NormalizedMaterial => ({
   id,
   base: 'generic',
   bump: { scale: 22, amount: 0, aspect: [1, 1, 1] },
   surface: null,
   pattern: null,
+  patternAmount: 0,
+  unevenness: { scale: null, rotation: null, amount: null },
+  physical: {
+    clearcoat: null, clearcoatRoughness: null, sheen: null, sheenColor: null, sheenRoughness: null,
+    anisotropy: null, anisotropyRotation: null, specularIntensity: null, specularColor: null,
+    transmission: null, thickness: null, attenuationColor: null, ior: null,
+  },
+  texture: { scale: 1, rotation: 0 },
   map: null,
   color: '#ffffff',
   tint: 'multiply',
   roughness: 1,
+  roughnessExplicit: false,
   metalness: 0,
   normal: null,
   orm: null,
@@ -257,7 +306,7 @@ export function normalizeMaterial(
     const sf = raw.surface;
     const sizeRaw = Array.isArray(sf.size) ? num2(sf.size) : null;
     const colors = Array.isArray(sf.colors)
-      ? sf.colors.filter((c): c is string | number => typeof c === 'string' || typeof c === 'number').slice(0, 3)
+      ? sf.colors.filter((c): c is string | number => typeof c === 'string' || typeof c === 'number').slice(0, 4)
       : [];
     const params = Array.isArray(sf.params)
       ? sf.params.filter((x): x is number => typeof x === 'number' && Number.isFinite(x)).slice(0, 4)
@@ -271,7 +320,10 @@ export function normalizeMaterial(
   }
   if (isObj(raw.pattern)) {
     const pt = raw.pattern;
-    const kind = pt.kind === 'tile' ? 'tile' : 'plank';
+    const kind = pt.kind === 'tile' ? 'tile'
+      : pt.kind === 'stripe' ? 'stripe'
+      : pt.kind === 'checker' ? 'checker'
+      : 'plank';
     const cellRaw = Array.isArray(pt.cell) ? num2(pt.cell) : null;
     if (!cellRaw) {
       warn('PAT_BAD_CELL', `materials.${id}.pattern.cell`, '拼缝层缺 cell，已忽略这一层');
@@ -290,10 +342,80 @@ export function normalizeMaterial(
       };
     }
   }
+  /* 纹样层（§8.8 overlayTexture*）：和 pattern 共用一条通道。
+     overlay 给了就按它重建（格子在按 kind 的缺省值上乘 scale），
+     pattern 单独给就原样用；两个都给时 overlay 说了算 —— 它是产品化的那套字段。 */
+  if (isObj(raw.overlay)) {
+    const ov = raw.overlay;
+    const KIND = ov.texture;
+    if (KIND === 'none' || KIND == null) {
+      m.pattern = null;
+      m.patternAmount = 0;
+    } else if (KIND === 'stripe' || KIND === 'checker' || KIND === 'plank' || KIND === 'tile') {
+      const d = OVERLAY_DEFAULTS[KIND];
+      const sc = Math.min(5, Math.max(0.1, num(ov.scale, 1)));
+      m.pattern = {
+        kind: KIND,
+        cell: [d.cell[0] * sc, d.cell[1] * sc],
+        offset: d.offset,
+        jitter: d.jitter,
+        seam: d.seam * Math.max(0.5, Math.min(2, sc)),
+        depth: d.depth,
+        tint: d.tint,
+        color: d.color,
+      };
+      m.patternAmount = Math.min(100, Math.max(0, num(ov.strength, 100))) / 100;
+    } else {
+      warn('OVERLAY_BAD', `materials.${id}.overlay.texture`, `未知纹样 ${String(KIND)}，已忽略`);
+    }
+  } else if (m.pattern) {
+    m.patternAmount = 1;
+  }
+
+  /* 整体凹凸（§8.8 unevenness*）：只存"调用者说了什么"，缺省在 createMaterial 落 */
+  if (isObj(raw.unevenness)) {
+    const un = raw.unevenness;
+    if (typeof un.scale === 'number' && Number.isFinite(un.scale)) m.unevenness.scale = Math.min(4, Math.max(0, un.scale));
+    if (typeof un.rotation === 'number' && Number.isFinite(un.rotation)) m.unevenness.rotation = (un.rotation * Math.PI) / 180;
+    if (typeof un.amount === 'number' && Number.isFinite(un.amount)) m.unevenness.amount = Math.min(4, Math.max(0, un.amount));
+  }
+
+  /* 物理属性：角度一律存弧度（表格写的是度） */
+  const ph = m.physical;
+  const numOrNull = (v: unknown): number | null =>
+    (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const colorOrNull = (v: unknown): string | number | null =>
+    (typeof v === 'string' || typeof v === 'number' ? v : null);
+  ph.clearcoat = numOrNull(p.clearcoat);
+  ph.clearcoatRoughness = numOrNull(p.clearcoatRoughness);
+  ph.sheen = numOrNull(p.sheen);
+  ph.sheenColor = colorOrNull(p.sheenColor);
+  ph.sheenRoughness = numOrNull(p.sheenRoughness);
+  ph.anisotropy = numOrNull(p.anisotropy);
+  ph.anisotropyRotation = numOrNull(p.anisotropyRotation);
+  if (ph.anisotropyRotation !== null) ph.anisotropyRotation = (ph.anisotropyRotation * Math.PI) / 180;
+  ph.specularIntensity = numOrNull(p.specularIntensity);
+  ph.specularColor = colorOrNull(p.specularColor);
+  ph.transmission = numOrNull(p.transmission);
+  ph.thickness = numOrNull(p.thickness);
+  ph.attenuationColor = colorOrNull(p.attenuationColor);
+  ph.ior = numOrNull(p.ior);
+
+  if (typeof p.textureScale === 'number' && Number.isFinite(p.textureScale)) {
+    m.texture.scale = Math.min(4, Math.max(0, p.textureScale));
+  }
+  if (typeof p.textureRotation === 'number' && Number.isFinite(p.textureRotation)) {
+    m.texture.rotation = (p.textureRotation * Math.PI) / 180;
+  }
+
   if (typeof raw.map === 'string') m.map = raw.map;
   if (typeof p.color === 'string' || typeof p.color === 'number') m.color = p.color;
   if (p.tint === 'replace') m.tint = 'replace';
   m.roughness = Math.min(1, Math.max(0, num(p.roughness, 1)));
+  /* glTF 的缺省粗糙度就是 1，所以"写了 1"等于"没写"：不能把它当成
+     "要把这块料调到最糙"（老场景里 `pbr.roughness:1` 全是这个意思）。
+     真要 1.0 的，走 §8.8 的参数面（面板/ patch 写的是绝对值偏移）。 */
+  m.roughnessExplicit = typeof p.roughness === 'number' && Number.isFinite(p.roughness) && p.roughness !== 1;
   m.metalness = Math.min(1, Math.max(0, num(p.metalness, 0)));
   if (isObj(p.normal) && typeof p.normal.map === 'string') {
     m.normal = {

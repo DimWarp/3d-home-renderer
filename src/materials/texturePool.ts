@@ -20,7 +20,11 @@ export type TextureMap = Map<string, IRTexture>;
 
 export interface TexturePool {
   /** 按 id 取图；未知 id 返回 null（setScene 时 normalize 已经报过 TEX_MISSING） */
-  resolve(id: string | null | undefined, uvMeters: [number, number]): Texture | null;
+  resolve(
+    id: string | null | undefined,
+    uvMeters: [number, number],
+    transform?: { scale: number; rotation: number },
+  ): Texture | null;
   /** 当前持有的贴图数（含克隆） */
   count(): number;
   dispose(): void;
@@ -58,22 +62,29 @@ export function createTexturePool(textures: TextureMap): TexturePool {
   };
 
   return {
-    resolve(id, uvMeters) {
+    resolve(id, uvMeters, transform) {
       if (!id) return null;
       const tex = textures.get(id);
       if (!tex) return null;
       const source = prime(id, tex);
       const size = tex.size;
-      if (!size) return source;                 // 缺省：原图，不碰 repeat
+      const scale = transform?.scale ?? 1;
+      const rotation = transform?.rotation ?? 0;
+      const touched = scale !== 1 || rotation !== 0;
+      /* 缺省：原图，不碰 repeat；没给 size 也不给变换时直接返回原图 */
+      if (!size && !touched) return source;
 
-      const rx = uvMeters[0] / size[0];
-      const ry = uvMeters[1] / size[1];
-      if (!Number.isFinite(rx) || !Number.isFinite(ry) || rx <= 0 || ry <= 0) return source;
-      const key = `${id}|${rx.toFixed(4)}|${ry.toFixed(4)}`;
+      /* repeat = 米制（给了 size）× 贴图层倍率（§8.8 textureScale） */
+      const rx = Math.max(1e-4, (size ? uvMeters[0] / size[0] : 1) * scale);
+      const ry = Math.max(1e-4, (size ? uvMeters[1] / size[1] : 1) * scale);
+      if (!Number.isFinite(rx) || !Number.isFinite(ry)) return source;
+      const key = `${id}|${rx.toFixed(4)}|${ry.toFixed(4)}|${rotation.toFixed(5)}`;
       let clone = clones.get(key);
       if (!clone) {
         clone = source.clone();
         clone.repeat.set(rx, ry);
+        clone.center.set(0.5, 0.5);
+        clone.rotation = rotation;
         clone.wrapS = RepeatWrapping;
         clone.wrapT = RepeatWrapping;
         clone.needsUpdate = true;

@@ -49,15 +49,18 @@ export const NOISE_GLSL = /* glsl */ `
       f.z);
   }
 
-  /* 周期性 Worley：圈绒的线圈 / 地毯的绒簇都靠它。
+  /* 周期性 Worley：圈绒的线圈 / 地毯的绒簇 / 皮革的裂纹 / 水磨石的石子都靠它。
      3×3 邻域取最近特征点；格心用 mod(g, per) 取 hash，所以跨过一块料的边界
      时相邻格还是同一批特征点，拼缝连续。jitter 0.9 接近满格，线圈才不排成方阵。
-     f1 是到最近格心的距离（格为单位），w 是该格的随机亮度。 */
-  void h3dWorley(vec2 p, vec2 per, float seed, out float f1, out float w) {
+     f1 是到最近格心的距离（格为单位），f2 是第二近（皮革用 f2-f1 勾细胞裂纹），
+     w 是该格的随机亮度，cv 是"该点到格心"的向量（水磨石按它转/拉石子）。 */
+  void h3dWorley(vec2 p, vec2 per, float seed, out float f1, out float f2, out float w, out vec2 cv) {
     vec2 ip = floor(p);
     vec2 q = fract(p);
     f1 = 1e9;
+    f2 = 1e9;
     w = 0.0;
+    cv = vec2(0.0);
     for (int y = -1; y <= 1; y++) {
       for (int x = -1; x <= 1; x++) {
         vec2 g = ip + vec2(float(x), float(y));
@@ -69,12 +72,17 @@ export const NOISE_GLSL = /* glsl */ `
         vec2 r = g + 0.5 + jit * 0.9 - (ip + q);
         float d = dot(r, r);
         if (d < f1) {
+          f2 = f1;
           f1 = d;
           w = h3dHash(cell + vec2(5.0, 11.0), seed);
+          cv = r;
+        } else if (d < f2) {
+          f2 = d;
         }
       }
     }
     f1 = sqrt(f1);
+    f2 = sqrt(f2);
   }
 
   /* 按像素足迹淡出：0 = 这个频率已经低于像素分辨率，只剩平均值；1 = 还能分辨。
@@ -151,8 +159,10 @@ export const SURFACE_HEADER = /* glsl */ `
   uniform vec3 uC0;
   uniform vec3 uC1;
   uniform vec3 uC2;
+  uniform vec3 uC3;
   uniform vec4 uP;
   uniform float uBump;
+  uniform float uRoughAdd;
   varying vec2 vUvM;
 
   /* col：线性空间颜色（会乘到 diffuse 上，调用者的 tint 仍然生效）

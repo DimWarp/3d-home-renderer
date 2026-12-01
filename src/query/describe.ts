@@ -9,7 +9,12 @@ import {
   DEFAULT_PIPELINE, type PipelineParams,
 } from '../pipeline/createPipeline.js';
 import { DEFAULT_QUALITY, QUALITY_RANGES, type QualityParams } from '../core/quality.js';
-import { BASES, BASE_ALIASES, resolveBase, type BaseDef } from '../materials/surface/bases.js';
+import {
+  BASES, BASE_ALIASES, resolveBase, type BaseDef, type MaterialCategory,
+} from '../materials/surface/bases.js';
+import {
+  materialParamsFor, materialParamMatrix, FILE_MATERIAL_PARAMS, type MaterialParamSchema,
+} from '../materials/params.js';
 
 export type ParamScope = 'material' | 'instance' | 'overlay' | 'render' | 'scene';
 export type ParamAffects = 'uniform' | 'regroup' | 'geometry' | 'recompile';
@@ -49,19 +54,39 @@ export interface DescribeResult {
   params: ParamSchema[];
   /** 可写进 IR.material.base 的名字（含别名） */
   bases: string[];
-  /** 每个基底的默认值与参数语义：调用者据此生成材质编辑器，不用自己抄一份 */
+  /**
+   * 每个基底的**内部**默认值（内核参数 / 配色 / 一块料多大）。
+   * 它不是对外可调的旋钮 —— 对外的那套是 `materialParams`（§8.8 的 27 项）。
+   */
   baseParams: Record<string, BaseParams>;
+  /**
+   * 每个基底的可调参数面，**已按类别裁剪**（木/石/金属/织物/涂料/透明）。
+   * 调用者据此生成材质编辑器，不用自己抄一份表，也不会给织物放出清漆滑杆。
+   */
+  materialParams: Record<string, MaterialParamSchema[]>;
+  /** §8.8 的「有/无」矩阵本体：参数键 → 暴露它的类别。给文档与审查用 */
+  materialParamMatrix: Record<string, MaterialCategory[]>;
+  /**
+   * **没有基底**的材质（GLB 原材质）的可调参数面。它不在六类矩阵里：
+   * 没有程序化图案，能调的只有颜色/粗糙度/金属度/自发光/贴图层。
+   */
+  fileMaterialParams: MaterialParamSchema[];
   /** 资产级动画片段清单：UI 从库拿，调用者不必再自己解析一遍 GLB */
   animations: Record<string, DescribeAnimation[]>;
 }
 
 export interface BaseParams {
+  category: MaterialCategory;
+  kernel: string;
   size: [number, number];
   colors: string[];
   params: number[];
   bump: number;
   labels: string[];
   ranges: [number, number, number][];
+  metalness: number;
+  sheen: number;
+  clearcoat: number;
 }
 
 /** 当前实现的能力。0 不表示"以后不做"，只表示现在没有，调用者别生成控件 */
@@ -92,8 +117,12 @@ const CAPABILITIES: Record<string, 0 | 1> = {
   quality: 1,
   /* M3-3：同几何同材质的物件并成 InstancedMesh */
   instancing: 1,
-  sheen: 0,
-  clearcoat: 0,
+  /* §8.8：清漆 / 柔光 / 各向异性 / 镜面 / 真折射都走 MeshPhysicalMaterial 直映射 */
+  sheen: 1,
+  clearcoat: 1,
+  anisotropy: 1,
+  specular: 1,
+  transmission: 1,
   triplanar: 0,
   /* 程序化玻璃：透明混合 + 菲涅耳 + IBL 反射（不走 three 的 transmission，
      那个一开就要把整个场景再渲一遍）。见 bases.glass */
@@ -101,33 +130,6 @@ const CAPABILITIES: Record<string, 0 | 1> = {
   /* 灯：按槽位改强度 / 颜色 / 位置 / 锥角。关灯用 intensity:0，不重编译 */
   lights: 1,
 };
-
-/** IR 材质层还没做运行时 patch；这些项先列出来给 UI 预留分组，不冒充可拖滑杆 */
-function materialParams(bases: string[]): ParamSchema[] {
-  return [
-    {
-      key: 'material.base', label: '材质基底', group: '材质', type: 'enum',
-      def: 'generic', options: bases, scope: 'material', affects: 'recompile', cost: 'medium',
-      note: "用 patch({op:'materials'}) 换槽位材质；换基底会新建材质实例（着色器有缓存）",
-    },
-    {
-      key: 'material.surface.size', label: '一块料多大', group: '材质', type: 'vec2',
-      def: [1, 1], unit: 'm', scope: 'material', affects: 'recompile', cost: 'medium',
-      note: '改变铺贴密度，纹理相位会整体重排',
-    },
-    {
-      key: 'material.bump.amount', label: '表面颗粒强度', group: '材质', type: 'float',
-      def: 0, min: 0, max: 1, step: 0.01, scope: 'material', affects: 'recompile', cost: 'medium',
-      note: 'IR 里是 material.bump.amount；改完需 setScene',
-    },
-    {
-      key: 'material.pattern.seam', label: '拼缝宽度', group: '叠加层', type: 'float',
-      def: 0, min: 0, max: 0.02, step: 0.0005, unit: 'm', scope: 'overlay',
-      affects: 'uniform', cost: 'cheap',
-      note: "patch({op:'materialParams', params:{seam}})：只写 uPatP.z，即时生效",
-    },
-  ];
-}
 
 /** `setQuality` 的画质档位：像素比与阴影预算。改它们不重建 composer，但会重建一次阴影贴图 */
 function qualityParams(q: QualityParams): ParamSchema[] {
@@ -259,23 +261,44 @@ export function describeRenderer(
       note: 'composer 主缓冲的采样数；改它要重建 render target（不是 renderer 的 antialias，那个创建后改不了）',
     },
     ...qualityParams(currentQuality),
-    ...materialParams(bases),
   ];
 
   const baseParams: Record<string, BaseParams> = {};
+  const materialParams: Record<string, MaterialParamSchema[]> = {};
   const fromDef = (def: BaseDef): BaseParams => ({
+    category: def.category,
+    kernel: def.kernel,
     size: [...def.size] as [number, number],
     colors: [...def.colors],
     params: [...def.params],
     bump: def.bump,
     labels: [...def.labels],
     ranges: def.ranges.map((r) => [...r] as [number, number, number]),
+    metalness: def.metalness ?? 0,
+    sheen: def.sheen ?? 0,
+    clearcoat: def.clearcoat ?? 0,
   });
-  for (const [name, def] of Object.entries(BASES)) baseParams[name] = fromDef(def);
+  for (const [name, def] of Object.entries(BASES)) {
+    baseParams[name] = fromDef(def);
+    materialParams[name] = materialParamsFor(def);
+  }
   for (const alias of Object.keys(BASE_ALIASES)) {
     const def = resolveBase(alias);
-    if (def) baseParams[alias] = fromDef(def);
+    if (def) {
+      baseParams[alias] = fromDef(def);
+      materialParams[alias] = materialParamsFor(def);
+    }
   }
 
-  return { version: 1, capabilities: { ...CAPABILITIES }, params, bases, baseParams, animations };
+  return {
+    version: 1,
+    capabilities: { ...CAPABILITIES },
+    params,
+    bases,
+    baseParams,
+    materialParams,
+    materialParamMatrix: materialParamMatrix(),
+    fileMaterialParams: FILE_MATERIAL_PARAMS,
+    animations,
+  };
 }

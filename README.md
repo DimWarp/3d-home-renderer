@@ -39,6 +39,33 @@
 - `on` 是**目标状态**，对应界面上的「播放 / 停止」：`on:true` 时没在播就从 0 起播、正在播则保持进度；`on:false` 停止并归零，再播从头来。`loop:false` 的片段播完停在末帧（clamp），仍保持 `on`，`status().clips[].playing` 会变成 false；播放同物件的另一条片段前，调用者应把其它条置 false（它们通常驱动同一棵节点树）。
 - clip 集合在 `setScene` 时定死（与灯同理）；`render(0)` 冻结时间轴，用于出图与回归。
 
+## 内置材质与可调参数
+
+材质目录**从参考场景 `legacy/scene.html` 迁入**（2026-11-30），共 29 个内建材质：
+
+| 类 | 材质 |
+|---|---|
+| 木 | `oak` 蜜色橡木 · `whiteoak` 白橡木 · `walnut` 胡桃木 · `smoked` 烟熏橡木 · `ash` 黑梣木 · `darkwood` 深色木器 |
+| 石 | `concrete` 混凝土 · `terrazzo` 水磨石 · `travertine` 洞石 · `marble` 大理石 · `slate` 板岩 |
+| 织物 | `linen` 亚麻 · `wool` 灰羊毛 · `boucle` 圈绒 · `rust` 锈红羊毛 · `knit` 燕麦针织 · `velvet` 藏青丝绒 · `ochre` 赭黄丝绒 · `leather` 干邑皮革 · `felt` 炭灰毛毡 · `rug` 短绒地毯 |
+| 涂料 | `paint` 乳胶漆 · `chalk` 白灰墙 · `limewash` 石灰洗 · `clay` 陶土 · `plaster` 石膏灰泥 |
+| 金属 / 透明 | `metal` · `glass` |
+| 兜底 | `generic`（只有颗粒，给"调用者自己带贴图/纯色"用） |
+
+每个内置材质**能调什么**由 [`docs/architecture.md` §8.8](docs/architecture.md) 的六类 × 27 项
+「有/无」矩阵决定，由库自己报出来（调用者不要抄表）：
+
+```js
+renderer.describe().materialParams.oak   // → [{ key:'material.clearcoat', label:'清漆', … }, …]
+renderer.describe().materialParams.boucle // → 没有 clearcoat（织物不清漆）
+```
+
+- 参数面按类别裁剪：木有柔光/清漆、金属有金属度与各向异性、透明只有透射四项（没有贴图旋转）。
+- `patch({ op:'materialParams', params:{ clearcoat:0.4, overlayTexture:'stripe' } })` 只写
+  uniform / 材质属性；`affects:'recompile'` 的项（清漆、柔光、各向异性、透射跨 0）才重编译。
+- `describe().baseParams` 里的 `params/labels/ranges` 是**内核内部**工艺参数
+  （年轮数、扭曲、导管孔……），不是对外旋钮。
+
 ## 环境与时间
 
 - `setLights({ slots })` 改灯：太阳/月亮的 `dir`（方位角/仰角）、`color`、`intensity`；灯的数量与类型在 `setScene` 定死。

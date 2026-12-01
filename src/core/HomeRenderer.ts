@@ -839,11 +839,15 @@ export class HomeRenderer {
        材质随即渲染成黑色，看起来像"灯没开"或"材质没设"。这里把它变成告警，
        调用者能从 warnings / 告警数里看见，不至于对着黑屏查半天。 */
     r.debug.onShaderError = (gl, program) => {
-      const log = (gl.getProgramInfoLog(program) ?? '').trim();
+      /* 程序信息日志在有些驱动上是空的（只有 "\0"），真正的语法错误在**每个 shader**
+         的 info log 里 —— 两个都拿，否则告警等于没说。 */
+      const parts = [gl.getProgramInfoLog(program) ?? ''];
+      for (const sh of gl.getAttachedShaders(program) ?? []) parts.push(gl.getShaderInfoLog(sh) ?? '');
+      const log = parts.map((t) => t.trim()).filter(Boolean).join('\n').trim();
       this.#warnings.push({
         code: 'SHADER_COMPILE',
         path: 'material',
-        message: (log || '着色器编译失败（详见控制台）').slice(0, 400),
+        message: (log || '着色器编译失败（详见控制台）').slice(0, 1200),
       });
     };
     r.setClearColor(new Color('#000000'), 1);

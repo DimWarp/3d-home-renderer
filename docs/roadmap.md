@@ -489,14 +489,33 @@ quad pass 会进 shadowMap.render，必须按 `lights.length` 过滤，否则 18
 **开关**：`setStats({ enabled, gpu })` —— **统计默认关闭**（enabled 开 CPU 全套；
 gpu=false 只停 GPU 查询）；期望值活过管线重建。
 
-## M5 内置材质参数（规划，未排期）
+## M5 内置材质参数 ✅（2026-11-30 落地）
 
-### M5-1 按六类基底组织的参数面板 + IR 扩展
+### M5-1 按六类基底组织的参数面板 + IR 扩展 ✅ 已完成
 
-**规格已定、未实现**，唯一权威来源：[`architecture.md` §8.8](architecture.md)。
-要点：
+**已实现**，唯一权威来源：[`architecture.md` §8.8](architecture.md)。
+落地内容：
+- **材质目录迁移**：`legacy/scene.html` 的 14 套程序化内核（木 1 / 石 5 / 织物 7 / 涂料 2）
+  全部搬进库的 GPU 实现（`materials/surface/bases.ts`），带限策略与既有基底一致；
+  加上平涂墙 / 白灰墙 / 深色木器 / 金属 / 玻璃，共 29 个内建材质 + 兼容别名。
+  内核自带的工艺参数（年轮数等）收进基底内部，**不进**对外参数面。
+- **参数面**：`materials/params.ts` 把 §8.8 的 27 项 × 六类「有/无」矩阵搬成数据，
+  `describe().materialParams` 按基底类别裁剪，`materialParamMatrix` 给矩阵本体。
+- **IR**：`pbr.{clearcoat,clearcoatRoughness,sheen,sheenColor,sheenRoughness,anisotropy,
+  anisotropyRotation,specularIntensity,specularColor,transmission,thickness,attenuationColor,
+  ior,textureScale,textureRotation}`、`material.unevenness`、`material.overlay`。
+  物理属性只声明了才升级成 `MeshPhysicalMaterial`。
+- **运行时**：`patch({op:'materialParams'})` 支持全部新参数 —— uniform / 材质属性，
+  不重建场景；跨 0 的宏（clearcoat/sheen/anisotropy/transmission/specular）标 `recompile`。
+- **纹样层**：`pattern` 扩成 plank/tile/stripe/checker，并在有基底时常驻
+  （`uPatAmt=0` 不生效），换纹样只写 uniform。
+- **示例**：showroom 的材质编辑器改成**完全由 `describe().materialParams` 驱动**，
+  不再暴露内核工艺参数；`npm run material:check` 通过。
+- **测试**：`test/material-params.mjs`（矩阵、IR 落点、物理类升级、patch 不重建）。
 
-- 六类基底 `木 / 石 / 金属 / 织物 / 涂料 / 透明`，26 个参数按「有/无」矩阵暴露；
+原始规划（保留作对照）：
+
+- 六类基底 `木 / 石 / 金属 / 织物 / 涂料 / 透明`，27 项参数按「有/无」矩阵暴露；
   变量名（`baseColor` / `metallic` / `unevennessNormalTexture*` / `overlayTexture*` /
   `clearcoat` / `sheen` / `anisotropy` / `transmission`…）会进调用者的场景 JSON，
   **冻结前过调用者确认，冻结后不改名**。

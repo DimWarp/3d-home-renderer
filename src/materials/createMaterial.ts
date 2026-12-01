@@ -9,11 +9,20 @@
  *   · `map` 乘在 `color` 上 → `baseColorFactor × 贴图`，也就是 glTF 的 tint 语义；
  *   · `orm` 一张图喂三个槽（R=AO / G=粗糙 / B=金属），`roughness`/`metalness` 退化成乘数；
  *   · 基底图案仍然叠进 diffuse —— 给"贴图 + 程序化微结构"留了路，也能只用其中一层。
+ *
+ * 物理属性（§8.8）：只有调用者真的声明了 clearcoat / sheen / anisotropy /
+ * specular / transmission 中的一项，才升级成 `MeshPhysicalMaterial`；
+ * 否则仍是 `MeshStandardMaterial` —— physical 的每一条宏都是白付的 shader 变体。
  */
-import { Color, DoubleSide, FrontSide, MeshStandardMaterial, Vector2, type Material } from 'three';
+import {
+  Color, DoubleSide, FrontSide, MeshPhysicalMaterial, MeshStandardMaterial, Vector2, type Material,
+} from 'three';
 import type { NormalizedMaterial } from '../ir/normalize.js';
 import { applyExtensions, applyInstanceParams } from './surface/inject.js';
+import { resolveBase } from './surface/bases.js';
 import type { TexturePool } from './texturePool.js';
+
+const WHITE = '#ffffff';
 
 export function createMaterial(
   m: NormalizedMaterial,
@@ -22,14 +31,40 @@ export function createMaterial(
   /** 会挂在 InstancedMesh 上：注入 `aSurf`，让粗糙度/金属度能逐实例给 */
   instanced = false,
 ): Material {
+  const base = resolveBase(m.base);
+  const ph = m.physical;
+
+  /* 基底目录里出厂就带的物理属性（legacy 的 sheen / cc），调用者没写才用 */
+  const clearcoat = ph.clearcoat ?? base?.clearcoat ?? 0;
+  const sheen = ph.sheen ?? base?.sheen ?? 0;
+  const sheenColor = ph.sheenColor ?? base?.sheenColor ?? WHITE;
+  const specularIntensity = ph.specularIntensity ?? 1;
+  const specularColor = ph.specularColor ?? WHITE;
+  const transmission = ph.transmission ?? 0;
+  const anisotropy = ph.anisotropy ?? 0;
+
+  const sf = m.surface;
+  const wantsSurface = m.base !== 'generic' || sf !== null;
+
+  /* 内建材质一律 MeshPhysicalMaterial：六类里每一类都至少有一项物理参数
+     （木/织物的柔光、石/涂料的清漆与镜面、金属的各向异性、透明的透射），
+     用 Standard 的话 `patch({op:'materialParams', params:{clearcoat}})` 会静默无效。
+     只有"没有基底的纯数据材质"（GLB 原材质那种）才走 Standard —— 那种材质
+     本来就没有这些滑杆。 */
+  const isPhysical = wantsSurface
+    || clearcoat > 0 || sheen > 0 || anisotropy > 0 || transmission > 0
+    || specularIntensity !== 1 || specularColor !== WHITE;
+
   /* 玻璃是个例外：它**必须**是透明混合 + 双面 + 不写深度，否则就不是玻璃。
-     这是"基底决定材质类"的唯一一处 —— 其余基底只在 shader 里做文章。 */
+     这是"基底决定材质类"的唯一一处 —— 其余基底只在 shader 里做文章。
+     （真折射 transmission 是另一条路，必须显式 opt-in，见 §8.8 的红线 1。） */
   const isGlass = m.base === 'glass';
-  const mat = new MeshStandardMaterial({
+
+  const common = {
     color: new Color(m.color),
     roughness: m.roughness,
     metalness: m.metalness,
-    side: isGlass || m.doubleSided ? DoubleSide : FrontSide,
+    side: (isGlass || m.doubleSided ? DoubleSide : FrontSide) as typeof FrontSide,
     transparent: isGlass || m.alpha === 'blend',
     alphaTest: m.alpha === 'mask' ? m.alphaCutoff : 0,
     /* 不写深度：两块玻璃交叠时不该互相切掉对方的像素。
@@ -39,11 +74,37 @@ export function createMaterial(
     // 画面走 composer：材质输出线性，色调映射交给末尾的 OutputPass，
     // 否则会映射两次（实测整体亮度 +13%）
     toneMapped: false,
-  });
+  };
+
+  const mat = isPhysical
+    ? new MeshPhysicalMaterial(common)
+    : new MeshStandardMaterial(common);
+
+  if (mat instanceof MeshPhysicalMaterial) {
+    /* §8.8 的直映射项。全部走 three 自己的属性，不另开 uniform 通道。 */
+    mat.clearcoat = Math.min(1, Math.max(0, clearcoat));
+    mat.clearcoatRoughness = Math.min(1, Math.max(0, ph.clearcoatRoughness ?? 0.3));
+    mat.sheen = Math.min(1, Math.max(0, sheen));
+    mat.sheenColor = new Color(sheenColor);
+    mat.sheenRoughness = Math.min(1, Math.max(0, ph.sheenRoughness ?? 0.5));
+    mat.specularIntensity = Math.min(1, Math.max(0, specularIntensity));
+    mat.specularColor = new Color(specularColor);
+    mat.anisotropy = Math.min(1, Math.max(0, anisotropy));
+    mat.anisotropyRotation = ph.anisotropyRotation ?? 0;
+    mat.transmission = Math.min(1, Math.max(0, transmission));
+    if (mat.transmission > 0) {
+      mat.thickness = Math.max(0, ph.thickness ?? 0);
+      mat.attenuationColor = new Color(ph.attenuationColor ?? WHITE);
+      mat.ior = Math.min(2.5, Math.max(1, ph.ior ?? 1.5));
+    }
+  }
 
   /* ── 贴图 ───────────────────────────────────────────────
-     所有权已随 setScene 移交，这里只赋值，不 dispose、不改调用者的原对象。 */
-  const resolve = (id: string | null | undefined) => textures.resolve(id, uvMeters);
+     所有权已随 setScene 移交，这里只赋值，不 dispose、不改调用者的原对象。
+     textureScale / textureRotation 的作用域是"这一件的所有贴图"（§8.8：贴图层）。 */
+  const tx = m.texture;
+  const resolve = (id: string | null | undefined) =>
+    textures.resolve(id, uvMeters, { scale: tx.scale, rotation: tx.rotation });
 
   /* tint:'replace' = 纯色压平：连贴图一起丢掉，只剩 baseColorFactor。
      注意 orm / normal 不受影响 —— "刷成纯色"不该把表面的凹凸也刷没。 */
@@ -101,10 +162,11 @@ export function createMaterial(
 
   /* 三层注入：
      - surface：UV 空间图案（只有声明了基底才有）
-     - pattern：米制拼缝（板条 / 方砖），叠在基底上面
-     - detail：世界空间微起伏（bump.amount > 0 就有，纯色材质也吃得到） */
-  const sf = m.surface;
-  const wantsSurface = m.base !== 'generic' || sf !== null;
+     - pattern：米制拼缝 / 纹样（板条、方砖、条纹、方格），有基底时常驻
+     - detail：世界空间微起伏（bump.amount > 0 就有，纯色材质也吃得到）；
+       §8.8 的 unevenness* 就是这一层的倍率/旋转/强度 */
+  const un = m.unevenness;
+  const detailAmount = m.bump.amount * (un.amount ?? 1);
   const injected = applyExtensions(mat, {
     instanced,
     glass: isGlass,
@@ -117,14 +179,25 @@ export function createMaterial(
           params: sf?.params?.length ? sf.params : [],
           seed: sf?.seed ?? 0,
           bump: m.bump.amount,
+          texScale: tx.scale,
+          texRotation: tx.rotation,
+          roughnessOffset: base && m.roughnessExplicit
+            ? Math.max(-1, Math.min(1, m.roughness - (base.roughness ?? 1)))
+            : 0,
           uvMeters,
         }
       : null,
     pattern: m.pattern,
+    patternAmount: m.patternAmount,
     /* 玻璃表面要么光、要么磨砂（磨砂走 roughness，IBL 反射被糊开），
        不该有世界空间的凹凸颗粒 —— 那不是玻璃，是毛玻璃纱窗 */
-    detail: !isGlass && m.bump.amount > 0
-      ? { scale: m.bump.scale, amount: m.bump.amount, aspect: m.bump.aspect }
+    detail: !isGlass && detailAmount > 0
+      ? {
+          scale: m.bump.scale * (un.scale ?? 1),
+          amount: Math.min(4, detailAmount),
+          aspect: m.bump.aspect,
+          rotation: un.rotation ?? 0,
+        }
       : null,
   });
   /* 没有任何程序化层、但要在实例组里用的材质（例如 GLB 原材质）：

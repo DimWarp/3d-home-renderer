@@ -15,7 +15,7 @@
  */
 import { Color, Vector2, Vector4, type MeshStandardMaterial } from 'three';
 import { NOISE_GLSL, SURFACE_HEADER } from './noise.js';
-import { resolveBase } from './bases.js';
+import { kernelOf, resolveBase } from './bases.js';
 import { PATTERN_GLSL, patternUniforms } from '../pattern.js';
 import type { NormalizedPattern } from '../../ir/normalize.js';
 
@@ -31,6 +31,16 @@ export interface SurfaceSpec {
   seed: number;
   /** 凹凸强度倍数（1 = 基底基准） */
   bump: number;
+  /** 贴图层缩放（§8.8 textureScale，乘在 UV 上；程序化基底也吃这一项） */
+  texScale?: number;
+  /** 贴图层旋转（弧度，绕 UV 中心；§8.8 textureRotation） */
+  texRotation?: number;
+  /**
+   * 粗糙度偏移（0 = 基底自己的曲线）。
+   * §8.8 的「粗糙度」是绝对值，但各种料的粗糙度不是常数（木有导管孔、皮革有裂纹），
+   * 所以落库时取"绝对值 − 基底出厂值"当偏移量：基平面仍是原来的起伏，整体挪到目标值。
+   */
+  roughnessOffset?: number;
   /** 这件物件的 UV：0~1 跨越多少米 */
   uvMeters: [number, number];
 }
@@ -42,12 +52,16 @@ export interface DetailSpec {
   amount: number;
   /** 各向异性：木纹沿板长方向拉成丝，不是圆斑 */
   aspect: [number, number, number];
+  /** 整体凹凸旋转（弧度，绕竖直轴转噪声体；§8.8 unevennessNormalTextureRotation） */
+  rotation: number;
 }
 
 export interface Extensions {
   surface?: SurfaceSpec | null;
   detail?: DetailSpec | null;
   pattern?: NormalizedPattern | null;
+  /** 纹样层强度 0~1（§8.8 overlayStrength/100）。缺省 1 */
+  patternAmount?: number;
   /** 几何 uv 一个单位等于多少米。基底和拼缝层共用 */
   uvMeters?: [number, number];
   /** 这个材质会挂在 InstancedMesh 上：注入 `aSurf`（逐实例粗糙度/金属度乘数） */
@@ -120,6 +134,11 @@ export function applyInstanceParams(mat: MeshStandardMaterial): boolean {
   return true;
 }
 
+/** 纹样层的"空"值：uPatAmt=0 时它算出来 cover=0 / height=0 / tint=1，画面无变化 */
+const EMPTY_PATTERN: NormalizedPattern = {
+  kind: 'tile', cell: [1, 1], offset: 0, jitter: 0, seam: 0.001, depth: 0, tint: 0, color: '#000000',
+};
+
 /** 补齐到 n 个，缺的用最后一个补（和参数表里的写法一致） */
 function pad<T>(arr: T[], n: number, fallback: T): T[] {
   const out = arr.slice(0, n);
@@ -134,6 +153,11 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
   const instanced = ext.instanced === true;
   const glass = ext.glass === true;
   if (!surface && !detail && !pattern) return false;
+  /* 纹样层在**有基底时始终注入**，只是缺省 uPatAmt=0（不生效）。
+     好处：`patch({op:'materialParams', params:{overlayTexture}})` 能把一个
+     现在"无纹样"的料直接改成条纹/方格，只改 uniform，不重建材质、不重编译。
+     代价：有基底的材质多一段 ~40 行的片元代码（纯色 generic 不付）。 */
+  const patternReady = surface !== null || pattern !== null;
 
   const def = surface ? resolveBase(surface.base) : null;
   if (surface && !def) return false;
@@ -144,7 +168,7 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
         surface.size[1] > 1e-4 ? surface.size[1] : def!.size[1],
       ]
     : [1, 1];
-  const colors = pad(surface?.colors.length ? surface.colors : (def?.colors ?? ['#ffffff']), 3, '#ffffff');
+  const colors = pad(surface?.colors.length ? surface.colors : (def?.colors ?? ['#ffffff']), 4, '#ffffff');
   const params = pad(surface?.params.length ? surface.params : (def?.params ?? [0]), 4, 0);
   /* 拼缝层和基底共用同一套米制 uv —— 一个表面只可能有一套物理尺寸 */
   const uvMet: [number, number] = ext.uvMeters ?? surface?.uvMeters ?? [1, 1];
@@ -154,14 +178,21 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
     uC0: { value: new Color(colors[0]!) },
     uC1: { value: new Color(colors[1]!) },
     uC2: { value: new Color(colors[2]!) },
+    uC3: { value: new Color(colors[3] ?? colors[2]!) },
     uP: { value: new Vector4(params[0]!, params[1]!, params[2]!, params[3]!) },
     uSeed: { value: surface?.seed ?? 0 },
     uBump: { value: (def?.bump ?? 0.01) * (surface?.bump ?? 1) },
+    uRoughAdd: { value: Math.max(-1, Math.min(1, surface?.roughnessOffset ?? 0)) },
+    uTexScale: { value: Math.max(0, surface?.texScale ?? 1) },
+    uTexRot: { value: surface?.texRotation ?? 0 },
     uUvMeters: { value: new Vector2(uvMet[0], uvMet[1]) },
     uDetScale: { value: detail?.scale ?? 0 },
     uDetAmount: { value: detail?.amount ?? 0 },
     uDetAspect: { value: new Vector4(...(detail?.aspect ?? [1, 1, 1]), 0) },
-    ...(patternUniforms(pattern) ?? {}),
+    uDetRot: { value: detail?.rotation ?? 0 },
+    ...(patternReady
+      ? patternUniforms(pattern ?? EMPTY_PATTERN, pattern ? (ext.patternAmount ?? 1) : 0) ?? {}
+      : {}),
   };
 
   mat.defines = { ...(mat.defines ?? {}), H3D_SURFACE: '' };
@@ -173,10 +204,18 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
     uniforms,
     base: surface?.base ?? null,
     baseBump: def?.bump ?? 0.01,
+    baseRough: def?.roughness ?? 1,
     uvMeters: uvMet,
     size,
     colors,
     params,
+    pattern,
+    /** 纹样层是否常驻（有基底就常驻，只是 uPatAmt=0 时不生效，patch 才能直接开） */
+    patternReady: pattern !== null,
+    /** 当前纹样（patch 换算 overlayScale 时要按 kind 的出厂格子算） */
+    overlay: pattern ? { kind: pattern.kind, scale: 1, strength: ext.patternAmount ?? 1 } : null,
+    /** 整体凹凸的基准频率 / 强度（unevenness* 是它们的倍率） */
+    detail: detail ? { scale: detail.scale, amount: detail.amount } : null,
   };
 
   mat.onBeforeCompile = (shader) => {
@@ -185,22 +224,32 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
-        '#include <common>\n  varying vec3 vH3dWPos;\n  varying vec2 vUvM;\n  uniform vec2 uUvMeters;'
+        '#include <common>\n  varying vec3 vH3dWPos;\n  varying vec2 vUvM;\n  uniform vec2 uUvMeters;\n  uniform float uTexScale;\n  uniform float uTexRot;'
           + (instanced ? INST_VERT_PARS : ''),
       )
       /* `uv` 属性由 three 无条件声明，不需要 USE_UV，所以没有贴图的材质也能拿到；
          世界坐标在 begin_vertex 之后算，合批过的几何本来就是世界坐标，乘单位阵不变 */
       .replace(
         '#include <begin_vertex>',
-        '#include <begin_vertex>\n  vUvM = uv * uUvMeters;\n  vH3dWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;'
+        `#include <begin_vertex>
+        /* §8.8 贴图层缩放 / 旋转：作用在**整个 UV** 上（基底图案与拼缝/纹样一起动），
+           绕 0.5 中心转 —— 是"整块料在转"，不是每个格子各转各的。
+           放在顶点里做一次，比在片元里每处 st 各转一遍省，也不会漏掉拼缝层。 */
+        vec2 h3dUvC = uv - 0.5;
+        float h3dTc = cos(uTexRot);
+        float h3dTs = sin(uTexRot);
+        vec2 h3dUvR = vec2(h3dTc * h3dUvC.x - h3dTs * h3dUvC.y,
+                           h3dTs * h3dUvC.x + h3dTc * h3dUvC.y) + 0.5;
+        vUvM = h3dUvR * uUvMeters * uTexScale;
+        vH3dWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`
           + (instanced ? INST_VERT_SET : ''),
       );
 
-    const head = `${NOISE_GLSL}\n${surface ? SURFACE_HEADER : ''}\n${surface ? def!.glsl : ''}\n${pattern ? PATTERN_GLSL : ''}`;
+    const head = `${NOISE_GLSL}\n${surface ? SURFACE_HEADER : ''}\n${surface ? kernelOf(def!).glsl : ''}\n${patternReady ? PATTERN_GLSL : ''}`;
 
     let fs = shader.fragmentShader.replace(
       '#include <common>',
-      `#include <common>\n  varying vec3 vH3dWPos;\n  uniform float uSeed;\n  uniform float uDetScale;\n  uniform float uDetAmount;\n  uniform vec4 uDetAspect;\n${head}`
+      `#include <common>\n  varying vec3 vH3dWPos;\n  uniform float uSeed;\n  uniform float uDetScale;\n  uniform float uDetAmount;\n  uniform float uDetRot;\n  uniform vec4 uDetAspect;\n${head}`
         + (instanced ? INST_FRAG_PARS : '')
         + (glass ? GLASS_FRAG_PARS : ''),
     );
@@ -217,7 +266,7 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
           h3dSurf(h3dSt, h3dCol, h3dRough, h3dH);
           diffuseColor.rgb *= h3dCol;`;
     }
-    if (pattern) {
+    if (patternReady) {
       colorBlock += `
           float h3dPatCover;
           float h3dPatHalo;
@@ -238,10 +287,11 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
       fs = fs.replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-          roughnessFactor = clamp(h3dRough, 0.02, 1.0);`,
+          /* 基底给曲线，uRoughAdd 是 §8.8「粗糙度」的偏移（0 = 原样） */
+          roughnessFactor = clamp(h3dRough + uRoughAdd, 0.02, 1.0);`,
       );
     }
-    if (pattern) {
+    if (patternReady) {
       fs = fs.replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
@@ -253,14 +303,14 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
        远处几乎看不见、近处炸开。dFdx 必须无条件求值（非一致控制流里是未定义行为）。
        基底和拼缝各贡献一份高度，加在一起求一次导 —— 分开求导再相加是等价的，
        但只除一次 h3dFp 更省，也不容易出现两份坡度各自爆掉。 */
-    if (surface || pattern) {
+    if (surface || patternReady) {
       const height = [
         surface ? 'dFdx(h3dH) * uBump' : null,
-        pattern ? 'dFdx(h3dPatHeight)' : null,
+        patternReady ? 'dFdx(h3dPatHeight)' : null,
       ].filter(Boolean).join(' + ');
       const heightY = [
         surface ? 'dFdy(h3dH) * uBump' : null,
-        pattern ? 'dFdy(h3dPatHeight)' : null,
+        patternReady ? 'dFdy(h3dPatHeight)' : null,
       ].filter(Boolean).join(' + ');
       fs = fs.replace(
         '#include <normal_fragment_maps>',
@@ -288,9 +338,15 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
              拿最大轴一起淡出会把还能分辨的方向也糊掉；反过来，只按基频淡出，
              第二层 3.7× 的高频还在超采样，就是远处地板那块"编织网格"的来源。
              所以两层各算各的 LOD，最后按剩余权重归一化，收敛到均值而不是褪色。 */
+          /* 整体凹凸旋转：绕竖直轴转"噪声体"的采样坐标。
+             噪声本身是 3D 的，所以墙上、地上都成立；转到哪儿都不会拉断平铺。 */
+          float h3dCr = cos(uDetRot);
+          float h3dSr = sin(uDetRot);
+          vec3 h3dWp0 = vec3(h3dCr * vH3dWPos.x - h3dSr * vH3dWPos.z, vH3dWPos.y,
+                             h3dSr * vH3dWPos.x + h3dCr * vH3dWPos.z);
           vec3 h3dFq = uDetScale * uDetAspect.xyz;
-          vec3 h3dSx = abs(dFdx(vH3dWPos)) * h3dFq;
-          vec3 h3dSy = abs(dFdy(vH3dWPos)) * h3dFq;
+          vec3 h3dSx = abs(dFdx(h3dWp0)) * h3dFq;
+          vec3 h3dSy = abs(dFdy(h3dWp0)) * h3dFq;
           float h3dCpp = max(max(h3dSx.x, h3dSy.x), max(h3dSx.y, h3dSy.y));
           h3dCpp = max(h3dCpp, max(h3dSx.z, h3dSy.z));
           float h3dL1 = 1.0 - smoothstep(0.18, 0.52, h3dCpp);
@@ -300,7 +356,7 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
           float h3dWt = h3dW1 + h3dW2;
           float h3dD = uDetAmount * min(h3dWt, 1.0);
 
-          vec3 h3dWp = vH3dWPos * uDetScale * uDetAspect.xyz;
+          vec3 h3dWp = h3dWp0 * uDetScale * uDetAspect.xyz;
           float h3dN1 = h3dVNoise3(h3dWp, uSeed);
           float h3dN2 = h3dVNoise3(h3dWp * 3.7 + 19.3, uSeed);
           float h3dHh = (h3dN1 * h3dW1 + h3dN2 * h3dW2) / max(h3dWt, 1e-4);
@@ -335,7 +391,7 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
 
   /* 同一套注入代码共用同一个编译产物；参数走 uniform，改参数不触发重编译 */
   mat.customProgramCacheKey = () =>
-    `h3d:${surface ? surface.base : 'none'}:${detail ? 'd' : '-'}:${pattern ? 'p' : '-'}`
+    `h3d:${surface ? def!.kernel : 'none'}:${detail ? 'd' : '-'}:${patternReady ? 'p' : '-'}`
     + `${glass ? ':g' : ''}${instanced ? ':i' : ''}`;
   mat.needsUpdate = true;
   return true;

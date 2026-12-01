@@ -263,7 +263,20 @@ lib.describe() → {
     { key:'map', label:'贴图', group:'基础', type:'texture',
       scope:'material', affects:'recompile', cost:'medium' }
   ],
-  bases: ['oak','walnut','marble','travertine','limewash','clay','fabric',...,'generic']
+  bases: ['oak','walnut','marble','travertine','limewash','clay','fabric',...,'generic'],
+
+  /* §8.8：每个基底的**可调参数面**，已按类别裁剪（木/石/金属/织物/涂料/透明）。
+     调用者的材质面板直接用它生成控件；`baseParams` 里的 params/labels 是内核内部参数，
+     不是对外旋钮。 */
+  materialParams: {
+    oak: [ /* color, roughness, textureScale/Rotation, normalScale,
+             unevenness{Scale,Rotation,Amount}, overlay{Texture,Scale,Strength},
+             clearcoat(+Roughness), sheen(+Color/Roughness), specular(+Color) */ ],
+    boucle: [ /* 同上，但没有 clearcoat —— 织物不清漆 */ ],
+    glass: [ /* transmission/thickness/attenuationColor/ior + specular；没有贴图旋转 */ ],
+    ...
+  },
+  materialParamMatrix: { color: [...六类], metalness: ['metal'], ... }
 }
 ```
 
@@ -487,7 +500,7 @@ setQuality({ msaa, aoScale, aoStrength, fogScale, bloom, dof,
 ```
 
 - `bump.scale` 是**每米多少个噪声周期**（涂料 22 / 木 30 / 石 26 / 地毯 85），`amount` 是强度，0 = 不注入（省一次着色器编译）；
-- `surface.size` 是**一块料多少米**，`colors` 最多 3 个、`params` 最多 4 个，语义由基底定义（写在 README 的材质表里）；
+- `surface.size` 是**一块料多少米**，`colors` 最多 4 个（水磨石的骨料用第四色）、`params` 最多 4 个，语义由基底定义（写在 README 的材质表里）；
 - 内建基底表随**库版本**走，调用者不能注册新基底；
 - **必须有 `base:'generic'` 兜底**：只有 PBR 参数 + 细节层，没有图案。否则调用者拿来的每张木纹贴图都得硬塞一个 `'oak'`，反而失真；
 - 基底 id 必须**稳定、语义化**——改名会破坏调用者已存的数据。
@@ -683,11 +696,39 @@ CPU/GPU——GPU 查询还有驱动开销），`stats.frame` 读到全零、`sta
    （主场景 + 各全屏 pass），全屏 quad 的场景没有投影灯，three 立即早退 ——
    库按 `lights.length` 过滤，否则 18 个 0 会把真实值淹成 p50=0。
 
-### 8.8 内置材质参数（规划，未实现 —— v2 参数面板与 IR 扩展的产品规格）
+### 8.8 内置材质参数（**已实现** —— v1.5 参数面板与 IR 扩展）
 
-> **状态：规格已定、未排期**（roadmap M5）。本节是"每个基底暴露哪些参数"的唯一权威来源：
-> UI 参数面板按它生成，IR 扩展字段按它命名。落地前改动此表要过调用者确认 —— 变量名会进
-> 调用者已存档的场景 JSON，改名等于破坏他们的数据（同 §8.1 基底 id 的稳定性要求）。
+> **状态：已实现**（roadmap M5-1）。本节是"每个基底暴露哪些参数"的唯一权威来源：
+> UI 参数面板按它生成（`describe().materialParams`），IR 扩展字段按它命名。
+> **改动此表要过调用者确认** —— 变量名会进调用者已存档的场景 JSON，改名等于
+> 破坏他们的数据（同 §8.1 基底 id 的稳定性要求）。
+>
+> 落地形态（三条与初稿的对应关系，实现前定死在本节）：
+> 1. **材质目录**来自参考场景 `legacy/scene.html` 的 14 套内核（木 1 / 石 5 / 织物 7 /
+>    涂料 2）+ 平涂墙、白灰墙、深色木器、金属、玻璃 = **29 个内建材质**（另有若干兼容别名）。
+>    每个内核自带的四个工艺参数（年轮数 / 扭曲 / 导管孔 / 基准粗糙……）**不进参数面**，
+>    只作为基底内部缺省；对外就是下面这张表。
+> 2. **`unevennessNormalTexture*`** = §8.1 的 detail/bump 层，IR 字段名是
+>    `material.unevenness.{scale,rotation,amount}`：`scale` 是频率倍率、`rotation` 绕
+>    竖直轴转噪声体（度）、`amount` 是强度倍率；`material.bump` 仍是"每米多少周期"的
+>    内部频率，两者是倍数关系，不是两层。
+> 3. **`overlayTexture*` = 拼缝/纹样层**（§4 的 `pattern` 通道扩展成四种：板条 / 方砖 /
+>    条纹 / 方格）。`overlayTexture` 是下拉值、`overlayScale` 乘在按 kind 取的出厂格子上、
+>    `overlayStrength` 是 0~100% 的 `uPatAmt`。这一层**在有基底时始终注入**
+>    （`uPatAmt=0` 不生效），所以"从无到有"只写 uniform，不重编译 —— 与 legacy 的做法一致。
+> 4. **`textureScale/Rotation` 作用在"整个 UV"上**（§8.5.1 的口径不变：没给 size 仍是
+>    一张图铺满 0~1）。语义是 legacy 材质面板那根"尺度"滑杆：
+>    - 程序化基底与拼缝/纹样层共用一条 UV，所以**缩放/旋转连板条、方砖一起动**
+>      （顶点里做一次：绕 UV 0.5 中心转，再乘 `uvMeters × scale`）；
+>    - 调用者自带的贴图（map/normal/orm/ao/emissive）克隆一张 `Texture` 共享 source，
+>      改 repeat/rotation；放回 1/0 时还原成原来那张，不重建材质、不重编译。
+> 5. **物理属性走 `MeshPhysicalMaterial` 直映射**。内建材质（有基底的）**一律**是 physical：
+>    六类里每一类都至少有一项物理参数（木/织物柔光、石/涂料清漆与镜面、金属各向异性、
+>    透明透射），用 Standard 会让 `patch(clearcoat/transmission…)` 静默无效。只有"没有基底的
+>    纯数据材质"（GLB 原材质那种）才走 `MeshStandardMaterial`。`transmission` 仍按红线 1
+>    必须显式 opt-in。跨 0 的项（`USE_CLEARCOAT` / `USE_SHEEN` / `USE_ANISOTROPY` /
+>    `USE_TRANSMISSION` / `USE_SPECULAR`）在 `describe()` 里诚实标 `affects:'recompile'`。
+> 6. **`generic` 按"涂料"这一类裁剪参数**（它就是没有专属结构的平涂）。
 
 **定位**：v1 的材质模型是「基底（程序化图案）+ 细节（世界空间颗粒）」（§8.1）+ 贴图槽（§8.5.1），
 参数零散；这一节把它收敛成**按六类基底组织的统一参数面**：`木 / 石 / 金属 / 织物 / 涂料 / 透明`。
