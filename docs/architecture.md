@@ -265,6 +265,12 @@ lib.describe() → {
   ],
   bases: ['oak','walnut','marble','travertine','limewash','clay','fabric',...,'generic'],
 
+  /* 每个基底属于六大类里的哪一类。UI 用它给下拉加前缀（"木-蜜色橡木"）、分组、配色——
+     调用者不必自己抄一张 base→类别 的表，也不会和 materialParams 的裁剪口径漂移。
+     `generic` 在这里是 'paint'（声明写的是 generic，但参数面按涂料给）。 */
+  baseCategory: { oak:'wood', marble:'stone', metal:'metal', boucle:'fabric',
+                  plaster:'paint', glass:'transparent', generic:'paint', ... },
+
   /* §8.8：每个基底的**可调参数面**，已按类别裁剪（木/石/金属/织物/涂料/透明）。
      调用者的材质面板直接用它生成控件；`baseParams` 里的 params/labels 是内核内部参数，
      不是对外旋钮。 */
@@ -398,12 +404,14 @@ lib.describe() → {
 ```js
 setQuality({ msaa, aoScale, aoStrength, fogScale, bloom, dof,
              shadowSize, shadowDistance, castShadowMinHeight, shadowLights,
-             shadowUpdateHz, dprCap })
+             shadowUpdateHz, shadowSoftness, shadowRadius, dprCap })
 ```
 
 `shadowLights` 是硬预算（默认 1，上限 2）：每盏投影灯 = 一次全场景 pass。点光阴影是 cube map（6 遍），直接不支持。
 
 `shadowUpdateHz` 是**阴影节流**（默认 0 = 每帧）：动画期间阴影更新频率可以低于渲染帧率（建议 15）。影子本来就软，慢半拍肉眼几乎看不出，成本降到 1/4。
+
+`shadowSoftness` / `shadowRadius` 是**阴影类型**（默认 `0` = PCF 硬边；`1` = VSM + `shadowRadius` 像素半径）。three r187 废弃了 `PCFSoftShadowMap`（用了会退化成 PCF 并告警），VSM 是唯一还能做宽半影的类型。但 VSM 有代价：每盏投影灯多两遍高斯模糊、有 light bleeding（实测 `radius≥2` 时窗框上冒亮线）、且 receiver 也会 cast shadow。默认 PCF 是实测后的选择——**画面"影子硬"的大头往往不是滤波核，而是阴影区太暗**：阴影区亮度由天光（hemi/IBL）决定，主光只照照亮区，两者对比度才是观感的主因。先把天光给足、降低 AO，再考虑 VSM。
 
 不做 `'high'|'low'` 这种黑盒枚举——不同低端设备的瓶颈不一样（有的怕填充，有的怕顶点），枚举档位总有一档不合适。**库不做自动降档**，只暴露 `stats`（draw call / 帧耗时 / 顶点数 / 显存估算）让调用者自己决定何时换档。
 
@@ -509,9 +517,29 @@ setQuality({ msaa, aoScale, aoStrength, fogScale, bloom, dof,
 重写等于把 three 的 IBL、区域光、阴影、色调映射全复制一遍还得跟着升级；字符串替换虽然脆，
 但它脆在编译期——换版本立刻报错，不会悄悄画错。
 
-**程序化材质必须自己做抗锯齿**：解析式求值没有 mipmap，远处的年轮会退化成噪声（摩尔纹）。
-每一项都按像素足迹 `fwidth(st)` 淡出到它的**平均值**（不是淡出到 0），这样远处收敛成
-"这块料平均是什么颜色"，与贴图 mipmap 的行为一致。
+**抗锯齿：烘焙成贴图，不靠 `fwidth` 硬扛**（v2 起，见 §8.1.1）。
+
+### 8.1.1 基底烘焙（GPU 离屏 → 贴图）
+
+解析式求值每像素要跑几十次 hash，而且**没有 mipmap**：掠射角下高频（顺纹 40 周期、导管孔
+520 周期）残留成摩尔纹/锯齿，MSAA 也管不了片元函数内部的走样。做法改成**烘焙**：
+
+- **用现有的内核 GLSL 离屏渲染**到 render target，读回成贴图。内核代码一行不改，
+  逐像素与解析式一致；不把 GLSL 翻译成 JS（16 个内核、上千行，翻译必然漂移）。
+- 产出 **2 张贴图**：`color`（RGB，sRGB 编码）与 `aux`（G = 粗糙度）；法线在 CPU 端
+  从高度场中心差分得到第三张 `normalMap`。三张都带 mipmap + `anisotropy=8`。
+- **绕过带限**：烘焙时整段 shader 的 `fwidth(` 替换成恒 0，否则 512 分辨率下 520 周期的
+  导管孔会被判成"采不动"而提前淡掉。
+- **坐标口径不变**：颜色/粗糙度在 shader 里用 `vUvM / uSize` 采样（和解析式同一个坐标），
+  所以不需要为每件不同的 `uvMeters` 去 clone 贴图改 repeat；法线走 three 的 `normalMap`
+  槽，按 `repeat = uvMeters / size` 换算。
+- **参数仍然实时**：颜色/粗糙度/清漆/凹凸/缩放全是 uniform 或 `uRoughAdd` 偏移，改了就生效；
+  只有"换基底"与"改 `surface.size`"才重烘焙（首次用到某块料时烤一次，按
+  `内核|colors|params|seed|bump` 缓存，上限 48 条）。
+- **代价**：显存约 4MB/块料；512² 铺 1.6×0.4m 时一像素 3.1mm×0.78mm，导管孔级别的
+  细节采不住（会被 mipmap 平均掉）——这是"用细节换抗锯齿"的明确取舍。
+
+没有 `WebGLRenderer` 时（node 单测）自动退回解析式路径，行为与 v1 相同。
 
 ### 8.2 颜色覆盖两种语义
 
@@ -716,6 +744,30 @@ CPU/GPU——GPU 查询还有驱动开销），`stats.frame` 读到全零、`sta
 >    条纹 / 方格）。`overlayTexture` 是下拉值、`overlayScale` 乘在按 kind 取的出厂格子上、
 >    `overlayStrength` 是 0~100% 的 `uPatAmt`。这一层**在有基底时始终注入**
 >    （`uPatAmt=0` 不生效），所以"从无到有"只写 uniform，不重编译 —— 与 legacy 的做法一致。
+>    **工艺量只有一份**：格子 / 缝宽 / 缝深 / 块间色差 / 缝色 全在 `materials/pattern.ts`
+>    的 `OVERLAY_DEFAULT` 里，`normalize`（场景 JSON 的 `overlay`）与 `patch`（面板换纹样）
+>    都从它取。换纹样**必须整套写**（`uPatP` / `uPatTint` / `uPatColor` 一起）——
+>    只写 kind + 格子的话，原本没有纹样的料会沿用"空纹样"的 1mm 缝 + 缝深 0，
+>    症状是"选了纹样但画面没反应"，而自带 `pattern` 的地板看着又是好的（踩过）。
+>    另：`pattern`（工艺级手写）与 `overlay`（产品级）是同一个渲染层的两种写法，
+>    归一化统一折成 `NormalizedMaterial.overlay`（没写 `overlay` 就按 `pattern` 反推）——
+>    否则面板会在有板缝的地板上显示"纹样：无"，看起来像关不掉。
+>    **抗锯齿照 legacy 的做法，不做"亚像素面积收敛"**：缝的覆盖率只用 `fwidth(dC)`
+>    加宽过渡带（下限封到半个缝宽，因为 dC 在缝上是 V 形尖角，导数本身不稳）。
+>    早期加过一层"缝小于 N 像素就收敛成整块暗 1.7%"，听着更正确，实际是走样主因——
+>    收敛与否逐像素判，过渡区里相邻像素一个走面积、一个还在画线，缝就成了明暗点串。
+>    实测（1× 渲染 vs 2× 降采样的逐像素差，纯地板区）：去掉这层后 p99 从 11/12 → 2/2，
+>    对照"整层关掉"是 1。验收脚本 `tools/pattern-aa-check.mjs`（`npm run pattern:aa`）。
+>    **法线照 legacy 用解析梯度**（`h3dPattern` 的 `gradQ`），不再 `dFdx(height)`：
+>    槽只有五六个像素宽，dFdx 的 2×2 差分在相邻 quad 之间行列不同，缝边会出一排
+>    2px 周期的亮暗齿（"拉链"）；这个图案解析可导，`dh/dd = πH/(2W)·sin(πt)`，
+>    直接求导就是逐像素精确的坡度。注入段再用切基（`dp/dq` 的逆，含镜像行列式
+>    符号与退化 UV 收敛）把它换算到世界→视图空间。两个必守的前提：
+>    ① **高度公式与梯度公式必须同步改**（改倒角 W/H 就得重推 sin 项）；
+>    ② **解析梯度不随距离淡出**（dFdx 是白捡的：高度差除以大足迹自然趋 0），
+>    所以要自己按"缝有几个像素宽"收掉（`gLod`），否则远景地板会闪。
+>    另外 `vH3dWPos` 必须乘 `instanceMatrix` / `batchingMatrix`（three 到
+>    `project_vertex` 才乘）：漏了它，合批实例的世界坐标是错的，切基会集体歪。
 > 4. **`textureScale/Rotation` 作用在"整个 UV"上**（§8.5.1 的口径不变：没给 size 仍是
 >    一张图铺满 0~1）。语义是 legacy 材质面板那根"尺度"滑杆：
 >    - 程序化基底与拼缝/纹样层共用一条 UV，所以**缩放/旋转连板条、方砖一起动**
@@ -728,7 +780,10 @@ CPU/GPU——GPU 查询还有驱动开销），`stats.frame` 读到全零、`sta
 >    纯数据材质"（GLB 原材质那种）才走 `MeshStandardMaterial`。`transmission` 仍按红线 1
 >    必须显式 opt-in。跨 0 的项（`USE_CLEARCOAT` / `USE_SHEEN` / `USE_ANISOTROPY` /
 >    `USE_TRANSMISSION` / `USE_SPECULAR`）在 `describe()` 里诚实标 `affects:'recompile'`。
-> 6. **`generic` 按"涂料"这一类裁剪参数**（它就是没有专属结构的平涂）。
+> 6. **`generic` 不是"第七类"**：它没有程序化层（库对 `base:'generic'` 不注入任何 shader，
+>    实物是一条平色 PBR），所以参数面按**无基底材质**那一份给（颜色 / 金属度 / 粗糙度 /
+>    自发光 / 贴图缩放旋转 / 法线强度），不露纹样、整体凹凸与物理属性 ——
+>    露出来也点不动，比不露更糟。想要纹样的门 / 墙，把槽位换成真正的基底（涂料 / 木 / 石…）。
 
 **定位**：v1 的材质模型是「基底（程序化图案）+ 细节（世界空间颗粒）」（§8.1）+ 贴图槽（§8.5.1），
 参数零散；这一节把它收敛成**按六类基底组织的统一参数面**：`木 / 石 / 金属 / 织物 / 涂料 / 透明`。
@@ -787,7 +842,8 @@ CPU/GPU——GPU 查询还有驱动开销），`stats.frame` 读到全零、`sta
    （`describe()` 返回每个材质可用的参数键），调用者的面板只负责渲染。
 3. **颜色进 IR 是 sRGB 十六进制，落 uniform 前转 linear**（与现有 `pbr.color` 同口径）；
    所有数值补丁走 `patch({op:'materialParams'})`，是否触发重编译由现有
-   `affects:'recompile'` 分类决定（换 overlayTexture = 重编译，调强度 = uniform）。
+   `affects:'recompile'` 分类决定。**实测结论**：纹样层的四条（种类/缩放/强度）都是
+   `uniform` —— 这一层在有基底时始终注入，换种类只是把 `uPat*` 整套重写一遍，不重编译。
 
 **六类基底与 IR `base` id 的对应**（初稿，落地时随基底表一起冻结）：木/石走程序化基底
 （`oak` 等 + `generic`）；金属/织物/涂料以 `generic` + 参数为主；透明走 `base:'glass'`。

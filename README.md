@@ -65,6 +65,11 @@ renderer.describe().materialParams.boucle // → 没有 clearcoat（织物不清
   uniform / 材质属性；`affects:'recompile'` 的项（清漆、柔光、各向异性、透射跨 0）才重编译。
 - `describe().baseParams` 里的 `params/labels/ranges` 是**内核内部**工艺参数
   （年轮数、扭曲、导管孔……），不是对外旋钮。
+- **基底是烘焙成贴图的**（GPU 离屏渲染，512² + mipmap + aniso 8）：远处不再有摩尔纹/锯齿，
+  每像素成本从"几十次 hash"降到"两次采样"；颜色/粗糙度/清漆/凹凸/缩放仍是 uniform，
+  改了就生效。首次用到某块料时烤一次并缓存（`内核|colors|params|seed|bump`），
+  换基底或改 `surface.size` 才重烤。没有 `WebGLRenderer`（node 单测）时退回解析式。
+  细节口径见 `docs/architecture.md` §8.1.1。
 
 ## 环境与时间
 

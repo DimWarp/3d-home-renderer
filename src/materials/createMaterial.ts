@@ -20,6 +20,7 @@ import {
 import type { NormalizedMaterial } from '../ir/normalize.js';
 import { applyExtensions, applyInstanceParams } from './surface/inject.js';
 import { resolveBase } from './surface/bases.js';
+import type { BakedSurface, BakeSpec } from './surface/bake.js';
 import type { TexturePool } from './texturePool.js';
 
 const WHITE = '#ffffff';
@@ -30,6 +31,11 @@ export function createMaterial(
   textures: TexturePool,
   /** 会挂在 InstancedMesh 上：注入 `aSurf`，让粗糙度/金属度能逐实例给 */
   instanced = false,
+  /**
+   * 基底烘焙器。有它时内建基底的图案不再逐像素求值，而是采样烘焙贴图
+   * （mipmap + 各向异性，远处不再有摩尔纹）。没有它（node 环境）退回解析式。
+   */
+  bake?: (spec: BakeSpec) => BakedSurface,
 ): Material {
   const base = resolveBase(m.base);
   const ph = m.physical;
@@ -139,6 +145,42 @@ export function createMaterial(
     mat.normalScale = new Vector2(s, m.normal?.flipY ? -s : s);
   }
 
+  /* ── 基底烘焙 ──────────────────────────────────────────
+     把"每像素跑几十次 hash"换成两次纹理采样（mipmap + 各向异性），
+     远处的高频自动收敛，不再有摩尔纹/锯齿。通用材质没有图案，跳过。 */
+  let baked: BakedSurface | null = null;
+  if (bake && base && wantsSurface && m.base !== 'generic') {
+    baked = bake({
+      def: base,
+      colors: (sf?.colors?.length ? sf.colors : base.colors).map(String),
+      params: sf?.params?.length ? sf.params : base.params,
+      seed: sf?.seed ?? base.seed,
+      bump: base.bump,
+    });
+    /* 颜色/粗糙度不挂 mat.map/roughnessMap：注入段用 `vUvM / uSize` 采样，
+       和解析式那条路径**同一个坐标**（米制 UV ÷ 一块料多少米），
+       也就不用为每件不同的 uvMeters 去 clone 贴图、改 repeat。
+       three 的 sRGB 解码是按纹理格式走的，手采样照样生效。 */
+    mat.roughness = 1;
+    /* 法线必须走 three 的 normalMap 槽（切线空间变换、normalScale 都靠它），
+       它的 UV 是 `uv × repeat`，所以要把"米制 ÷ 一块料"换算成 repeat。 */
+    /* 和 applyExtensions 里 uSize 的口径一致：surface.size 没给/非法就退回基底出厂尺寸 */
+    const sz: [number, number] = [
+      sf?.size?.[0] && sf.size[0] > 1e-4 ? sf.size[0] : base.size[0],
+      sf?.size?.[1] && sf.size[1] > 1e-4 ? sf.size[1] : base.size[1],
+    ];
+    const texScale = tx.scale || 1;
+    const nm = baked.normalMap.clone();
+    nm.repeat.set(
+      Math.max(1e-4, (uvMeters[0] / sz[0]) * texScale),
+      Math.max(1e-4, (uvMeters[1] / sz[1]) * texScale),
+    );
+    nm.needsUpdate = true;
+    mat.normalMap = nm;
+    const ns = baked.normalScale * (m.normal?.scale ?? 1);
+    mat.normalScale.set(ns, ns);
+  }
+
   if (m.emissive.intensity > 0) {
     mat.emissive = new Color(m.emissive.color);
     mat.emissiveIntensity = m.emissive.intensity;
@@ -171,6 +213,7 @@ export function createMaterial(
     instanced,
     glass: isGlass,
     uvMeters,
+    baked,
     surface: wantsSurface
       ? {
           base: m.base,
@@ -189,6 +232,7 @@ export function createMaterial(
       : null,
     pattern: m.pattern,
     patternAmount: m.patternAmount,
+    patternScale: m.overlay?.scale ?? 1,
     /* 玻璃表面要么光、要么磨砂（磨砂走 roughness，IBL 反射被糊开），
        不该有世界空间的凹凸颗粒 —— 那不是玻璃，是毛玻璃纱窗 */
     detail: !isGlass && detailAmount > 0

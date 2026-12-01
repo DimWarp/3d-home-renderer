@@ -180,12 +180,21 @@ export const MATERIAL_PARAM_DEFS: MaterialParamDef[] = [
 ];
 
 /**
- * **没有基底**的材质（GLB 原材质那种纯数据描述符）能调什么。
+ * **没有程序化层**的材质能调什么（IR 里没写 `base`、写的就是兜底的 `generic`、
+ * 或者干脆是 GLB 原材质那种纯数据描述符）。
  *
- * 它不走六类矩阵：它没有程序化图案，"整体凹凸/纹样/清漆/柔光/各向异性/透射"都不存在
- * （材质的类是 `MeshStandardMaterial`）。能用的只有：颜色、粗糙度、金属度、自发光、
- * 贴图层（缩放/旋转）与法线强度 —— 这些要么是 material 属性、要么是贴图属性。
- * 调用者（UI）拿这一份生成控件，不用自己猜。
+ * 这类材质在库里的实物是"一条平色 PBR"（`createMaterial` 对 `base:'generic'`
+ * 不注入任何 shader，零成本）。所以下面这些一律**不存在**，不能放给调用者：
+ *   · 纹样层（`overlayTexture*`）—— 没有 `uPat*` 那组 uniform，选了也写不进去；
+ *   · 整体凹凸（`unevenness*`）—— 世界空间噪声层只有 `bump.amount>0` 才建；
+ *   · 清漆 / 柔光 / 各向异性 / 镜面 / 透射 —— 材质是 `MeshStandardMaterial`。
+ * 能用的只有：颜色、粗糙度、金属度、自发光、贴图层（缩放/旋转）与法线强度 ——
+ * 这些要么是 material 属性、要么是贴图属性。
+ *
+ * 以前 `generic` 按「涂料」一类露出了全套 27 项，点了没有任何反应也没有告警
+ * （`patch` 只对"有基底"的材质生效）—— 面板看起来是坏的，其实是那一层压根没有。
+ * 想要纹样的门/墙，把槽位换成真正的基底（涂料/木/石…）。
+ * 表格上的 27 项仍然只描述六类基底；`generic` 本来就不在那六类里。
  */
 const FILE_ONLY = new Set([
   'color', 'metalness', 'roughness',
@@ -193,34 +202,43 @@ const FILE_ONLY = new Set([
   'textureScale', 'textureRotation', 'normalScale',
 ]);
 
-export const FILE_MATERIAL_PARAMS: MaterialParamSchema[] = MATERIAL_PARAM_DEFS
-  .filter((p) => FILE_ONLY.has(p.ir))
-  .map((p) => {
-    const out: MaterialParamSchema = {
-      key: p.key,
-      ir: p.ir,
-      label: p.label,
-      group: p.group,
-      type: p.type,
-      def: p.ir === 'roughness' ? 1 : p.ir === 'metalness' ? 0
-        : p.ir === 'textureScale' ? 1 : p.ir === 'textureRotation' ? 0
-        : p.ir === 'normalScale' ? 1 : p.ir === 'color' ? '#cccccc'
-        : p.ir === 'emissive.color' ? '#000000' : 0,
-      affects: p.affects,
-      cost: p.cost,
-      scope: 'material',
-    };
-    if (p.min !== undefined) out.min = p.min;
-    if (p.max !== undefined) out.max = p.max;
-    if (p.step !== undefined) out.step = p.step;
-    if (p.unit !== undefined) out.unit = p.unit;
-    if (p.options !== undefined) out.options = [...p.options];
-    if (p.note !== undefined) out.note = p.note;
-    return out;
-  });
+/** 无基底材质的出厂值（三种状态：材质属性原值 / 贴图倍率 / 自发光黑） */
+const fileDefault = (ir: string): unknown =>
+  ir === 'roughness' ? 1 : ir === 'metalness' ? 0
+    : ir === 'textureScale' ? 1 : ir === 'textureRotation' ? 0
+    : ir === 'normalScale' ? 1 : ir === 'color' ? '#cccccc'
+    : ir === 'emissive.color' ? '#000000' : 0;
 
-/** 兜底类别按涂料给（generic 就是"没有专属结构的平涂"） */
-const categoryOf = (def: BaseDef): MaterialCategory =>
+function flatParams(def: BaseDef | null): MaterialParamSchema[] {
+  return MATERIAL_PARAM_DEFS
+    .filter((p) => FILE_ONLY.has(p.ir))
+    .map((p) => {
+      const out: MaterialParamSchema = {
+        key: p.key,
+        ir: p.ir,
+        label: p.label,
+        group: p.group,
+        type: p.type,
+        def: def ? defaultValue(p.ir, def) : fileDefault(p.ir),
+        affects: p.affects,
+        cost: p.cost,
+        scope: 'material',
+      };
+      if (p.min !== undefined) out.min = p.min;
+      if (p.max !== undefined) out.max = p.max;
+      if (p.step !== undefined) out.step = p.step;
+      if (p.unit !== undefined) out.unit = p.unit;
+      if (p.options !== undefined) out.options = [...p.options];
+      if (p.note !== undefined) out.note = p.note;
+      return out;
+    });
+}
+
+export const FILE_MATERIAL_PARAMS: MaterialParamSchema[] = flatParams(null);
+
+/** 兜底类别按涂料给（generic 就是"没有专属结构的平涂"）。
+ *  对外的 `describe().baseCategory` 也从这里取，别在别处再写一遍这个映射。 */
+export const categoryOf = (def: BaseDef): MaterialCategory =>
   def.category === 'generic' ? 'paint' : def.category;
 
 export interface MaterialParamSchema {
@@ -277,6 +295,9 @@ function defaultValue(ir: string, def: BaseDef): unknown {
 
 /** 按基底类别裁剪后的参数面：调用者的材质编辑器直接用它生成控件 */
 export function materialParamsFor(def: BaseDef): MaterialParamSchema[] {
+  /* 兜底基底没有程序化层（见 FILE_ONLY 上的注释）：给它的不是"第六类"，
+     而是与文件材质同一份"平色 PBR 能调什么"的清单。 */
+  if (def.category === 'generic') return flatParams(def);
   const cat = categoryOf(def);
   return MATERIAL_PARAM_DEFS
     .filter((p) => p.categories.includes(cat))

@@ -71,4 +71,28 @@ test('describe() 自报的能力与已有基底一致', () => {
   assert.equal(oak.ranges.length, 4, '每个参数都要有建议范围');
   assert.deepEqual(oak.colors.length, 3);
   assert.ok(d.baseParams.walnut, '别名也要有 baseParams，否则下拉里出现空白项');
+
+  /* baseCategory：UI 靠它给下拉加前缀（"木-蜜色橡木"）。必须覆盖每一个可写的名字，
+     否则那一项在界面上没有分类前缀；兜底基底归到 paint（和参数面裁剪同一口径）。 */
+  const SIX = new Set(['wood', 'stone', 'metal', 'fabric', 'paint', 'transparent']);
+  for (const name of d.bases) {
+    assert.ok(SIX.has(d.baseCategory[name]), `${name} 缺分类（或不是六类之一：${d.baseCategory[name]}）`);
+  }
+  assert.equal(d.baseCategory.oak, 'wood');
+  assert.equal(d.baseCategory.terrazzo, 'stone');
+  assert.equal(d.baseCategory.plaster, 'paint');
+  assert.equal(d.baseCategory.generic, 'paint', 'generic 的声明是 generic，但对外的类别口径是 paint');
+});
+
+test('describe() 给出纹样出厂参数（调用者不该自己抄一张表）', () => {
+  const d = describeMod.describeRenderer();
+  assert.deepEqual(Object.keys(d.overlayDefault).sort(), ['checker', 'plank', 'stripe', 'tile']);
+  for (const [kind, v] of Object.entries(d.overlayDefault)) {
+    assert.ok(v.cell[0] > 0 && v.cell[1] > 0, `${kind} 没有格子`);
+    assert.ok(v.seam > 0, `${kind} 没有缝宽（0 的缝等于不画）`);
+    assert.ok(v.depth > 0, `${kind} 没有缝深（缝色混不进去）`);
+    assert.match(String(v.color), /^#[0-9a-f]{6}$/i, `${kind} 缝色不是十六进制`);
+  }
+  /* 地板（scenes 里手写的板条）与出厂格子一致 → 面板上"缩放 1 倍"不是谎报 */
+  assert.deepEqual(d.overlayDefault.plank.cell, [1.9, 0.4]);
 });

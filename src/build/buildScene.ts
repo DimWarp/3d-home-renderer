@@ -13,6 +13,7 @@ import { DEFAULT_MATERIAL, type NormalizedIR, type Warning } from '../ir/normali
 import type { LightType } from '../ir/types.js';
 import { createMaterial } from '../materials/createMaterial.js';
 import { createTexturePool, type TexturePool } from '../materials/texturePool.js';
+import type { BakedSurface, BakeSpec } from '../materials/surface/bake.js';
 
 /**
  * 一盏已建出来的灯。
@@ -82,6 +83,15 @@ export interface BuiltScene {
   uvByItem: Map<string, [number, number]>;
   /** patch 建出来的材质：按 (物件#槽位#描述符) 缓存，dispose 时统一释放 */
   patchMats: Map<string, Material>;
+  /**
+   * 基底烘焙器（调用者给的那一个，原样带出来）。
+   *
+   * **patch 换材质必须用它**：烘焙是"把内核离屏渲成贴图 + mipmap/aniso"，
+   * 不传它建出来的是解析式材质 —— 颜色/粗糙度回到逐像素 hash、法线没有 mipmap，
+   * 木纹在掠射角立刻长回锯齿。这块地板只要换过一次材质就再也回不到烘焙路径，
+   * 看起来像"烘焙只对初始那一份材质生效"。
+   */
+  bake?: (spec: BakeSpec) => BakedSurface;
   /** 贴图池：patch 换材质时也要按同一套 repeat / 所有权解析贴图 */
   textures: TexturePool;
   /** 当前材质总数（含 patch 新建的） */
@@ -167,7 +177,10 @@ export function directionFromAngles(azimuthDeg: number, elevationDeg: number): V
   ).normalize();
 }
 
-export function buildScene(ir: NormalizedIR): BuiltScene {
+export function buildScene(
+  ir: NormalizedIR,
+  bake?: (spec: BakeSpec) => BakedSurface,
+): BuiltScene {
   const root = new Group();
   root.name = 'home-renderer/scene';
 
@@ -234,7 +247,7 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
           metalness: fast.metalness ? 1 : desc.metalness,
         }
       : desc;
-    const mat = createMaterial(src, uv, textures, inst);
+    const mat = createMaterial(src, uv, textures, inst, bake);
     mat.userData.h3dFast = fast ?? null;
     matCache.set(key, mat);
     return mat;
@@ -592,13 +605,14 @@ export function buildScene(ir: NormalizedIR): BuiltScene {
       return handle.matIds.map((mid, i) => {
         const desc = descFor(mid);
         const src = Object.keys(over).length ? { ...desc, ...over } : desc;
-        const mat = createMaterial(src, handle.uvMeters, textures);
+        const mat = createMaterial(src, handle.uvMeters, textures, false, bake);
         patchMats.set(`priv:${id}:${i}:${patchMats.size}`, mat);
         return mat;
       });
     },
     patchMats,
     textures,
+    bake,
     materialCount: () => matCache.size + patchMats.size,
     counts: {
       get items() { return stat.objectCount; },

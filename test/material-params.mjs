@@ -273,3 +273,97 @@ test('patch 关掉纹样：uPatAmt 归零（层常驻，所以不重编译）', 
   assert.deepEqual(warnings, []);
   assert.equal(h.uniforms.uPatAmt.value, 0);
 });
+
+/* ── 纹样层：从"原本没有"到"有"必须写全套 ───────────────────────────────
+ * 回归的是"选了纹样但画面没反应"：layer 常驻，参数是一组 uniform，
+ * 只写 kind/cell 会让新开的纹样沿用空值（1mm 缝、缝深 0 → 完全不可见）。
+ * 只有自带 pattern 的地板看起来正常，这就是这个 bug 的迷惑之处。 */
+test('换纹样写的是**全套**工艺参数，不是只改 kind 与格子', () => {
+  const built = builtFor({ base: 'plaster' });
+  const h = built.objects.get('b').material.userData.h3d;
+  /* 出厂没有纹样：层在（uPatAmt=0），参数是"空纹样" */
+  assert.equal(h.uniforms.uPatAmt.value, 0);
+  assert.equal(h.overlay, null);
+
+  const warnings = applyPatch(built, [{
+    op: 'materialParams', id: 'b', slot: 0, params: { overlayTexture: 'plank' },
+  }], () => {});
+  assert.deepEqual(warnings, []);
+
+  const u = h.uniforms;
+  assert.equal(u.uPatAmt.value, 1, '强度没抬起来');
+  assert.equal(u.uPatKind.value, 0, 'plank 的 kind 码是 0');
+  assert.deepEqual([u.uPatCell.value.x, u.uPatCell.value.y], [1.9, 0.4], '格子不是板条的出厂格子');
+  assert.equal(u.uPatP.value.z, 0.0055, '缝宽还是空纹样的 1mm（画面因此不可见）');
+  assert.equal(u.uPatP.value.w, 0.58, '缝深还是 0（缝色根本混不进去）');
+  assert.equal(u.uPatTint.value, 0.12, '每块色差没写');
+  assert.equal(u.uPatColor.value.getHexString(), '2a1a0e', '缝色没写');
+  assert.deepEqual(h.overlay, { kind: 'plank', scale: 1, strength: 1 });
+});
+
+test('纹样缩放：格子与缝宽一起放大，强度不受影响', () => {
+  const built = builtFor({ base: 'concrete' });
+  const h = built.objects.get('b').material.userData.h3d;
+  applyPatch(built, [{
+    op: 'materialParams', id: 'b', slot: 0, params: { overlayTexture: 'tile', overlayScale: 2 },
+  }], () => {});
+  assert.deepEqual([h.uniforms.uPatCell.value.x, h.uniforms.uPatCell.value.y], [1.2, 1.2]);
+  assert.equal(Number(h.uniforms.uPatP.value.z.toFixed(4)), 0.012, '格子放大一倍，缝宽也该跟着走');
+  assert.equal(h.overlay.scale, 2);
+
+  /* 只动强度：格子不许跳回出厂值（这才是"缩放已设过的料"该有的行为） */
+  applyPatch(built, [{
+    op: 'materialParams', id: 'b', slot: 0, params: { overlayStrength: 40 },
+  }], () => {});
+  assert.deepEqual([h.uniforms.uPatCell.value.x, h.uniforms.uPatCell.value.y], [1.2, 1.2]);
+  assert.equal(Number(h.uniforms.uPatAmt.value.toFixed(2)), 0.4);
+  assert.equal(h.overlay.strength, 0.4);
+});
+
+test('无基底材质上写纹样：给明确 warning，不再静默丢弃', () => {
+  const built = builtFor({ pbr: { color: '#353b45', roughness: 0.4 } });
+  const warnings = applyPatch(built, [{
+    op: 'materialParams', id: 'b', slot: 0, params: { overlayTexture: 'plank', clearcoat: 0.3 },
+  }], () => {});
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0].code, 'PATCH_PARAM_UNSUPPORTED');
+  assert.match(warnings[0].message, /overlayTexture/);
+  assert.match(warnings[0].message, /clearcoat/);
+});
+
+test('兜底基底 generic：参数面与"无基底"一致（没有纹样/整体凹凸/物理属性）', async () => {
+  const d = await describeOf();
+  const generic = new Set(d.materialParams.generic.map((p) => p.ir));
+  const file = new Set(d.fileMaterialParams.map((p) => p.ir));
+  assert.deepEqual([...generic].sort(), [...file].sort(), 'generic 与文件材质的可调项应该一样');
+  for (const k of ['overlayTexture', 'overlayScale', 'overlayStrength',
+    'unevennessScale', 'unevennessAmount', 'clearcoat', 'sheen', 'transmission', 'anisotropy']) {
+    assert.equal(generic.has(k), false, `generic 不该露出 ${k}（实物是平色 PBR，点了没反应）`);
+  }
+  /* 六类基底照旧按矩阵给（generic 不是"第七类"） */
+  assert.ok(new Set(d.materialParams.paint.map((p) => p.ir)).has('overlayTexture'));
+  assert.equal(Object.keys(d.materialParamMatrix).length, OBJECT_KEYS.length);
+});
+
+test('老场景只写 pattern：归一化后也能读到纹样状态（面板不再说"无"）', () => {
+  const mk = (material) => normalizeIR({
+    version: 1, assets: {}, materials: { m: material }, items: [],
+  }).ir.materials.get('m');
+
+  /* 只写工艺级 pattern 的地板：overlay 按它反推 */
+  const legacy = mk({ base: 'oak', pattern: { kind: 'plank', cell: [1.9, 0.4] } });
+  assert.deepEqual(legacy.overlay, { texture: 'plank', scale: 1, strength: 100 });
+  assert.equal(legacy.patternAmount, 1);
+
+  /* 产品级 overlay 优先，并按出厂格子重建 pattern */
+  const product = mk({ base: 'oak', overlay: { texture: 'tile', scale: 2, strength: 60 } });
+  assert.deepEqual(product.overlay, { texture: 'tile', scale: 2, strength: 60 });
+  assert.deepEqual(product.pattern.cell, [1.2, 1.2]);
+  assert.equal(product.patternAmount, 0.6);
+
+  /* 显式 none：这一层关掉，overlay 记成 none（面板显示"无"，画面也确实没有） */
+  const none = mk({ base: 'oak', pattern: { kind: 'plank', cell: [1.9, 0.4] }, overlay: { texture: 'none' } });
+  assert.equal(none.pattern, null);
+  assert.deepEqual(none.overlay, { texture: 'none', scale: 1, strength: 0 });
+  assert.equal(none.patternAmount, 0);
+});

@@ -1,6 +1,6 @@
 import {
   ACESFilmicToneMapping, Box3, Color, DirectionalLight, Group, InstancedMesh, Matrix4, Mesh,
-  PCFShadowMap, PMREMGenerator, SRGBColorSpace, Scene, SpotLight, Vector3,
+  PCFShadowMap, PMREMGenerator, SRGBColorSpace, Scene, SpotLight, Vector3, VSMShadowMap,
   WebGLRenderer, type Camera, type Light, type Object3D, type Texture,
 } from 'three';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
@@ -15,6 +15,7 @@ import {
 } from '../build/buildScene.js';
 import { applyLights, type LightsPatch } from '../build/lights.js';
 import { applyOverrides, applyPatch, type OverrideParams, type PatchOp } from '../build/patch.js';
+import { createSurfaceBaker, type SurfaceBaker } from '../materials/surface/bake.js';
 import { createEnvTexture } from '../env/preset.js';
 import { applyEnv, writeEnv, type EnvPatch, type EnvState } from '../env/runtime.js';
 import { createPipeline, DEFAULT_PIPELINE, type Pipeline, type PipelineParams } from '../pipeline/createPipeline.js';
@@ -116,6 +117,7 @@ export class HomeRenderer {
   #boxMin = new Vector3();
   #boxMax = new Vector3();
 
+  #baker: SurfaceBaker | null = null;
   #pmrem: PMREMGenerator | null = null;
   #envPreset = '';
   #envTexture: Texture | null = null;
@@ -245,7 +247,10 @@ export class HomeRenderer {
     const scene = new Scene();
     scene.name = 'home-renderer';
 
-    const built = buildScene(normalized);
+    /* 基底烘焙器：懒建一次，整个渲染器生命周期复用（缓存跨 setScene 保留，
+       换场景时同一个 oak 不必重烤）。 */
+    this.#baker ??= createSurfaceBaker(renderer);
+    const built = buildScene(normalized, (spec) => this.#baker!.bake(spec));
     /* 用当前这批 root/clip 建 mixer；节点树仍是调用者的对象 */
     const animations = buildAnimations(normalized, (w) => this.#warnings.push(w));
     scene.add(built.root);
@@ -685,6 +690,8 @@ export class HomeRenderer {
     this.#built?.dispose();
     this.#scene?.clear();
     this.#normalized = null;
+    this.#baker?.dispose();
+    this.#baker = null;
     this.#envTexture?.dispose();
     this.#pmrem?.dispose();
     this.#renderer?.dispose();
@@ -728,7 +735,14 @@ export class HomeRenderer {
     const q = this.#quality;
     const renderer = this.#renderer;
 
+    /* PCF（硬边但便宜）↔ VSM（宽半影，多两遍模糊）。r187 已废弃 PCFSoftShadowMap，
+       VSM 是唯一能做出 sense 那种柔和半影的类型。切类型要让所有灯的 map 重建。 */
     if (renderer) {
+      const wantType = q.shadowSoftness >= 0.5 ? VSMShadowMap : PCFShadowMap;
+      if (renderer.shadowMap.type !== wantType) {
+        renderer.shadowMap.type = wantType;
+        renderer.shadowMap.needsUpdate = true;
+      }
       const dpr = typeof devicePixelRatio === 'number' ? devicePixelRatio : 1;
       const want = q.dprCap > 0 ? Math.min(dpr, q.dprCap) : dpr;
       if (Math.abs(renderer.getPixelRatio() - want) > 1e-6) {
@@ -768,6 +782,12 @@ export class HomeRenderer {
         /* 旧 map 必须显式释放并置空：three 只在 map 为 null 时按新尺寸重建 */
         l.shadow.map?.dispose();
         l.shadow.map = null;
+      }
+      /* VSM 的半影宽度：radius（像素）越大越软。blurSamples 固定 8 足够平滑，
+         three 的 VSM 用两遍可分离高斯，samples 超过 8 收益极小。 */
+      if (q.shadowSoftness >= 0.5) {
+        l.shadow.radius = q.shadowRadius;
+        l.shadow.blurSamples = 8;
       }
     });
 

@@ -56,6 +56,19 @@ export interface QualityParams {
    * 成本直接降到 `hz / 帧率`。
    */
   shadowUpdateHz: number;
+  /**
+   * 阴影柔化：0 = PCF（默认，硬边、便宜）；1 = VSM（方差阴影，宽半影）。
+   *
+   * three r187 废弃了 PCFSoftShadowMap（用了会退化成 PCF），想要柔和阴影只剩 VSM。
+   * VSM 的代价：每盏投影灯多两遍高斯模糊、有 light bleeding 风险，且 receiver 也
+   * 会投阴影；所以默认关，由调用者按美术需求开。
+   */
+  shadowSoftness: number;
+  /**
+   * VSM 半影半径（像素，只在 shadowSoftness=1 时生效）。0 = three 默认 1。
+   * 调大 = 影子更软、边缘过渡更宽。
+   */
+  shadowRadius: number;
 }
 
 export const DEFAULT_QUALITY: QualityParams = {
@@ -65,6 +78,8 @@ export const DEFAULT_QUALITY: QualityParams = {
   castShadowMinHeight: 0,
   shadowLights: 2,
   shadowUpdateHz: 0,
+  shadowSoftness: 0,
+  shadowRadius: 1,
 };
 
 /** 画质参数的合法范围；`describe()` 直接引用，不另写一份 */
@@ -75,6 +90,8 @@ export const QUALITY_RANGES: Record<keyof QualityParams, [number, number]> = {
   castShadowMinHeight: [0, 5],
   shadowLights: [0, 2],
   shadowUpdateHz: [0, 120],
+  shadowSoftness: [0, 1],
+  shadowRadius: [0, 16],
 };
 
 /** `setQuality` 能收的键 = 画质 + 管线的全部键；两组在这里交汇 */

@@ -13,8 +13,10 @@ import {
   BASES, BASE_ALIASES, resolveBase, type BaseDef, type MaterialCategory,
 } from '../materials/surface/bases.js';
 import {
-  materialParamsFor, materialParamMatrix, FILE_MATERIAL_PARAMS, type MaterialParamSchema,
+  materialParamsFor, materialParamMatrix, FILE_MATERIAL_PARAMS, categoryOf,
+  type MaterialParamSchema,
 } from '../materials/params.js';
+import { OVERLAY_DEFAULT } from '../materials/pattern.js';
 
 export type ParamScope = 'material' | 'instance' | 'overlay' | 'render' | 'scene';
 export type ParamAffects = 'uniform' | 'regroup' | 'geometry' | 'recompile';
@@ -55,6 +57,13 @@ export interface DescribeResult {
   /** 可写进 IR.material.base 的名字（含别名） */
   bases: string[];
   /**
+   * 每个基底属于**六大类**里的哪一类（木 / 石 / 金属 / 织物 / 涂料 / 透明）。
+   * UI 拿它给下拉加前缀（"木-蜜色橡木"）、分组、配色，不用自己抄一张 base→类别 的表；
+   * 和 `materialParams` 的裁剪口径同源（`generic` 兜底按 `paint` 归）。
+   * 别名也在表里，值与它指向的基底一致。
+   */
+  baseCategory: Record<string, MaterialCategory>;
+  /**
    * 每个基底的**内部**默认值（内核参数 / 配色 / 一块料多大）。
    * 它不是对外可调的旋钮 —— 对外的那套是 `materialParams`（§8.8 的 27 项）。
    */
@@ -71,8 +80,26 @@ export interface DescribeResult {
    * 没有程序化图案，能调的只有颜色/粗糙度/金属度/自发光/贴图层。
    */
   fileMaterialParams: MaterialParamSchema[];
+  /**
+   * 四种纹样（`overlayTexture` 的下拉值）的**出厂工艺参数**：格子 / 缝宽 / 缝深 /
+   * 块间色差 / 缝色。给两件事用：UI 拿它把老场景里手写的 `pattern` 反推成
+   * "缩放几倍"（`pattern.cell ÷ 出厂格子`），以及审查"这条缝是从哪来的"。
+   * 调用者不该自己抄这张表 —— 库内 normalize 与 patch 用的就是同一份。
+   */
+  overlayDefault: Record<string, OverlayDefault>;
   /** 资产级动画片段清单：UI 从库拿，调用者不必再自己解析一遍 GLB */
   animations: Record<string, DescribeAnimation[]>;
+}
+
+/** 一种纹样的出厂工艺参数（米制） */
+export interface OverlayDefault {
+  cell: [number, number];
+  offset: number;
+  jitter: number;
+  seam: number;
+  depth: number;
+  tint: number;
+  color: string;
 }
 
 export interface BaseParams {
@@ -265,6 +292,10 @@ export function describeRenderer(
 
   const baseParams: Record<string, BaseParams> = {};
   const materialParams: Record<string, MaterialParamSchema[]> = {};
+  /* 六类归口：和 materialParams 的裁剪用同一个映射（generic → paint）。
+     BaseParams.category 是基底**声明**的原值（兜底基底写的是 generic），
+     这里是"它按哪一类的参数面走"，UI 要的是后者。 */
+  const baseCategory: Record<string, MaterialCategory> = {};
   const fromDef = (def: BaseDef): BaseParams => ({
     category: def.category,
     kernel: def.kernel,
@@ -281,12 +312,14 @@ export function describeRenderer(
   for (const [name, def] of Object.entries(BASES)) {
     baseParams[name] = fromDef(def);
     materialParams[name] = materialParamsFor(def);
+    baseCategory[name] = categoryOf(def);
   }
   for (const alias of Object.keys(BASE_ALIASES)) {
     const def = resolveBase(alias);
     if (def) {
       baseParams[alias] = fromDef(def);
       materialParams[alias] = materialParamsFor(def);
+      baseCategory[alias] = categoryOf(def);
     }
   }
 
@@ -295,10 +328,14 @@ export function describeRenderer(
     capabilities: { ...CAPABILITIES },
     params,
     bases,
+    baseCategory,
     baseParams,
     materialParams,
     materialParamMatrix: materialParamMatrix(),
     fileMaterialParams: FILE_MATERIAL_PARAMS,
+    overlayDefault: Object.fromEntries(Object.entries(OVERLAY_DEFAULT).map(([k, d]) => [
+      k, { ...d, cell: [...d.cell] as [number, number] },
+    ])),
     animations,
   };
 }

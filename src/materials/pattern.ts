@@ -1,17 +1,28 @@
 /**
  * 拼缝 / 纹样层（§8.8 的 `overlayTexture`）：板条 / 方砖 / 条纹 / 方格。
  *
- * 和基底分开的理由见 `IRPattern` 的注释。这里只强调四件跟"画得对不对"有关的事：
+ * 和基底分开的理由见 `IRPattern` 的注释。这里只强调五件跟"画得对不对"有关的事：
  *
  * 1. **缝宽按米算**。q 是米（`uv × uvMeters`），所以地板上一道 5.5mm 的缝，
  *    铺到茶几上还是 5.5mm。用 uv 0~1 的话同一套参数会在不同大小的面上变成不同的缝。
  * 2. **抗锯齿宽度必须用缝的 SDF 求导**（`fwidth(dC)`），不是 `fwidth(q)`。
  *    dC 是"到最近一条缝的距离"，它每像素变化多少正是过渡带该有多宽；
  *    拿 q 的导数只在缝正对 x/y 轴时对得上，斜缝会宽窄估错。
- * 3. **缝是"线"，采样不足时会碎成断续的点**。所以远处的覆盖率收敛到**面积比**
- *    （`seam × (1/len + 1/wid)`），不是 0 也不是 1。这是这层不产生摩尔纹的全部秘密，
- *    也是参考场景没有、我们必须加的一步（它是靠 mipmap 的白捡）。
- * 4. **每块色差、缝宽的抖动都要跟着 lod 一起淡**。它们都是高频，留着就是噪点。
+ *    **但这个导数必须封底**（`max(fwidth(dC), seam/2)`）：dC 在缝上是 V 形尖角，
+ *    它的导数在 2×2 quad 里忽大忽小，缝只有一两个像素宽时覆盖率会逐像素跳，
+ *    画出来是一串"虚线点"（动起来就是闪）。过渡带至少和缝本身同量级才连续。
+ * 3. **缝是"线"，但不做"面积平均"收敛**。缝只有一两个像素宽时唯一的依靠是
+ *    fwidth 的软边（加上面的过渡带封底），远处它会自然摊平成一条发虚的带子。
+ *    早期加过"亚像素 → 收敛到面积比（seam × (1/len + 1/wid)）"的一层，
+ *    看着更"正确"，实际是这种点位抖动的主因：收敛与否是逐像素判的，
+ *    过渡区里相邻像素一个走面积、一个还在画线，缝就成了一串明暗点。
+ *    参考场景（legacy 的 patGrid）没有这一步，这也是它看着更干净的原因之一。
+ * 4. **每块色差要跟着 lod 淡**。它是高频，留着就是噪点。
+ * 5. **法线用解析梯度**（`gradQ`），不用 `dFdx(height)`。槽只有五六个像素宽，
+ *    dFdx 的 2×2 差分在相邻 quad 之间行列不同，缝边会出一排 2px 周期的亮暗齿
+ *    （"拉链"）；这个图案解析可导，直接求导就得到逐像素精确的坡度。
+ *    代价是**高度公式和梯度公式必须同步改**，而且解析梯度不会随距离淡出，
+ *    得自己按"缝有几个像素宽"收掉（见函数尾部的 gLod）。
  *
  * 四种 kind 共用一套数学，差别只在"哪些边有缝、色差怎么给"：
  *   plank   错缝板条：竖缝跟着行错开，横缝贯穿
@@ -21,6 +32,59 @@
  */
 import { Color, Vector2, Vector4 } from 'three';
 import type { NormalizedPattern } from '../ir/normalize.js';
+
+/**
+ * 四种纹样的**出厂参数**：§8.8 只给调用者一个下拉 + 缩放 + 强度，
+ * 缝宽/色差/缝色这些工艺量按下拉值取这里。
+ *
+ * 这张表必须只有一份：`normalize`（场景 JSON 的 `overlay`）与 `patch`
+ * （运行时换纹样）都从这里取格子 —— 两边各抄一份的话，"选一次纹样"和
+ * "保存后重新加载"会得到两种不同的缝，属于最难查的那种不一致。
+ */
+export const OVERLAY_DEFAULT = {
+  /* 地板板条：一块 1.9×0.4m，错缝；缝是棕黑（胶/灰）。格子取自示例场景的地板。
+     tint（每块色差）比缝更"远距离可见"：5.5mm 的缝在 2m 外就成了一条发虚的细线，
+     真正让人读出"这是一块块拼的"是每块深浅不同 —— 0.05 在常规视距下几乎读不出来，
+     所以给到 0.12（±12% 的深浅差，真实板料本来就不齐平）。 */
+  plank: { cell: [1.9, 0.4], offset: 0.5, jitter: 0.34, seam: 0.0055, depth: 0.58, tint: 0.12, color: '#2a1a0e' },
+  /* 方砖：30cm 见方太碎，取 60cm；缝宽 6mm 才在常规视距下读得出"砖"。同理给一点块间色差 */
+  tile: { cell: [0.6, 0.6], offset: 0, jitter: 0, seam: 0.006, depth: 0.55, tint: 0.1, color: '#4a453e' },
+  /* 条纹：横向色带（一张料 4m 高、带高 16cm、实心 7cm） */
+  stripe: { cell: [4, 0.16], offset: 0, jitter: 0, seam: 0.07, depth: 0.1, tint: 0, color: '#6b5f4e' },
+  /* 方格：棋盘色差是主角，缝只做格边 */
+  checker: { cell: [0.45, 0.45], offset: 0, jitter: 0, seam: 0.008, depth: 0.22, tint: 0.22, color: '#3f3a33' },
+} as const;
+
+export type OverlayKind = keyof typeof OVERLAY_DEFAULT;
+
+export const OVERLAY_KINDS: OverlayKind[] = ['plank', 'tile', 'stripe', 'checker'];
+
+export const isOverlayKind = (v: unknown): v is OverlayKind =>
+  typeof v === 'string' && (OVERLAY_KINDS as string[]).includes(v);
+
+const clampNum = (v: number, lo: number, hi: number): number => (v < lo ? lo : v > hi ? hi : v);
+
+/**
+ * 下拉值 + 缩放 → 一条完整的纹样描述。
+ *
+ * **缩放必须连缝宽一起放大**：格子放大一倍而缝不动，等于把 5.5mm 的板缝
+ * 铺成 2m 宽的木板却只留一条发丝缝 —— 远看是纯色，近看像划痕。
+ * 但有上下限（0.5×~2×），缝宽本来就不该跟着无限变。
+ */
+export function overlayPattern(kind: OverlayKind, scale = 1): NormalizedPattern {
+  const d = OVERLAY_DEFAULT[kind];
+  const sc = clampNum(scale, 0.1, 5);
+  return {
+    kind,
+    cell: [d.cell[0] * sc, d.cell[1] * sc] as [number, number],
+    offset: d.offset,
+    jitter: d.jitter,
+    seam: d.seam * clampNum(sc, 0.5, 2),
+    depth: d.depth,
+    tint: d.tint,
+    color: d.color,
+  };
+}
 
 export const PATTERN_GLSL = /* glsl */ `
   uniform vec2 uPatCell;    // 一块料多少米 [沿 u, 沿 v]
@@ -32,10 +96,10 @@ export const PATTERN_GLSL = /* glsl */ `
 
   /* cover ：缝口的覆盖率   → 用缝色替换多少
      halo  ：缝外围的软暗带 → 只给 10% 权重，倒角不该被染成实心色
-     height：缝的深度（**米**）→ 直接进法线
+     gradQ ：高度对 q（米）的**解析梯度**（无量纲）→ 直接进法线，不用 dFdx
      tint  ：这一块的亮度乘数
      q     ：米 */
-  void h3dPattern(vec2 q, out float cover, out float halo, out float height, out float tint) {
+  void h3dPattern(vec2 q, out float cover, out float halo, out vec2 gradQ, out float tint) {
     float len = max(uPatCell.x, 1e-3);
     float wid = max(uPatCell.y, 1e-3);
     float seam = max(uPatP.z, 1e-4);
@@ -59,19 +123,28 @@ export const PATTERN_GLSL = /* glsl */ `
 
     float dA = min(fu, 1.0 - fu) * len;      // 到最近一条竖缝（米）
     float dB = min(fv, 1.0 - fv) * wid;      // 到最近一条横缝（米）
-    /* 条纹没有竖缝：把 dA 抬到无穷远，缝只在 v 方向出现 */
-    if (uPatKind > 1.5 && uPatKind < 2.5) dA = 1e3;
+    /* 两个方向的单位方向场，指向板内 —— 也就是 ∇d 的方向。
+       解析梯度要用它：距离场是分段线性的，方向只有 ±x / ±y 四种取值。 */
+    vec2 gA = vec2(fu < 0.5 ? 1.0 : -1.0, 0.0);
+    vec2 gB = vec2(0.0, fv < 0.5 ? 1.0 : -1.0);
+    /* 条纹没有竖缝：把 dA 抬到无穷远、方向场也归零，缝只在 v 方向出现。
+       方向场必须一起归零 —— 只把距离抬高的话，mix(gB, gA, hm) 在 hm 不严格为 0
+       时仍会掺进一个横向量，条纹的法线就会斜着倒。 */
+    if (uPatKind > 1.5 && uPatKind < 2.5) {
+      dA = 1e3;
+      gA = vec2(0.0);
+    }
 
     /* 先算"缝宽有几个像素"，再决定要不要给缝加宽窄起伏。
        缝只有一两个像素时，抖一下就会让像素中心一会儿落在缝里、一会儿落在
        板面，缝被切成一串虚线。参考场景没这一步（它不放大到这种掠射角）。 */
     float dC0 = max(min(dA, dB), 0.0);
-    float fd = max(fwidth(dC0), 1e-6);
-    /* 缝宽比一个像素还细时，再精确的 SDF 抗锯齿也只能让少数像素"抓到"缝，
-       画出来是一条断续的点线。此时必须直接换成面积平均：整块板稍微暗 1~2%，
-       而不是一条虚线。这一条才是根治，wob 的开关只是次要因素。 */
-    float seamLod = smoothstep(1.0, 3.0, seam / fd);
-    float wobAmt = seamLod * lod;
+    /* 过渡带（AA 斜坡）的宽度：取"像素在缝上跨过多远"与**半个缝宽**里的大者。
+       只靠 fwidth(dC0) 不行：dC0 在缝上是 V 形尖角，它的导数在 2×2 quad 里忽大忽小，
+       同一个缝在不同像素上的覆盖率就会一跳一跳 —— 5.5mm 板缝在 2~4m 处被画成
+       一串"虚线点"就是这么来的。把下限抬到半个缝宽，过渡带至少和缝同量级，覆盖率连续。 */
+    float fd = max(fwidth(dC0), seam * 0.5);
+    float wobAmt = lod;
     float wob = 1.0 + (sin(q.x * 8.3 + q.y * 5.7) * 0.5 + sin(q.x * 17.1 - q.y * 11.9) * 0.22) * 0.07 * wobAmt;
 
     /* 几何用二次 smooth-min 把十字口磨圆。
@@ -81,6 +154,10 @@ export const PATTERN_GLSL = /* glsl */ `
     float hm = clamp(0.5 + 0.5 * (dB - dA) / k, 0.0, 1.0);
     float dGeo = max(mix(dB, dA, hm) - k * hm * (1.0 - hm), 0.0) * wob;
     float dC = max(min(dA, dB), 0.0) * wob;
+    /* 几何方向场：和 smooth-min 用同一个权重混，十字口处法线连续地转过去。
+       它是 ∇dGeo 的方向（wob 的链式项省掉：幅度只有 ±7%，且只在 d/W 很小时
+       起作用，看不见）。 */
+    vec2 gd = normalize(mix(gB, gA, hm) + vec2(1e-5));
 
     /* fd 是上面按未抖动的 dC0 求出来的：用抖动后的 dC 求导会把 wob 的
        高频一起算进软边宽度，掠射角下软边忽宽忽窄，缝又变回虚线。 */
@@ -95,7 +172,9 @@ export const PATTERN_GLSL = /* glsl */ `
        坡深封顶 —— 真实板边倒角只有一两毫米。 */
     float W = seam * 0.90 + 0.0025;
     float H = min(0.0016 + max(0.0, seam - 0.005) * 0.08, 0.0026) * smoothstep(0.0, 0.35, uPatP.w);
-    float groove = 0.5 + 0.5 * cos(3.14159265 * clamp(dGeo / W, 0.0, 1.0));
+    float pt = clamp(dGeo / W, 0.0, 1.0);
+    /* 高度剖面 h(t) = -H·(0.5 + 0.5·cos(πt))，t=0 缝底、t=1 板面。
+       这里只留 t：颜色那一步早定了形状（cover/halo），高度只用来出梯度。 */
 
     /* 每块板自己的深浅：地板是一块块拼的，不可能齐平。
        checker 用格子的奇偶取正负：同一格永远同一个方向，拼出来才是棋盘。 */
@@ -105,15 +184,31 @@ export const PATTERN_GLSL = /* glsl */ `
     }
     tint = 1.0 + (hsh - 0.5) * 2.0 * uPatTint;
 
-    /* ── 远了：全部收敛到"这一块料的平均值" ────────────────────────────
-       缝 → 面积比；色差 → 1；倒角 → 0（板面是平的）。 */
-    float area = clamp(seam * (1.0 / len + 1.0 / wid), 0.0, 0.6);
-    float visible = seamLod * lod;
-    cover = mix(area, cover, visible);
-    halo = mix(area, halo, visible);
+    /* ── 远了：只把"每块色差"收回 1（它是高频，留着就是噪点） ────────────
+       缝**不做**面积收敛。这里曾经有一段 cover = mix(area, cover, seamLod)：
+       想把亚像素的缝换成"整块料暗 1.7%"，避免画成断线。结果是反的 ——
+       seamLod 本身按屏幕导数逐像素算，在过渡区里这个像素走面积、旁边那个像素
+       还画线，缝就成了忽明忽暗的一串点（实测走样误差 p99 11~12/255，全落在缝上）。
+       参考场景（legacy/scene.html 的 patGrid）从来不这么干：它就靠 fwidth 的软边，
+       让远处的缝自然摊平成一条发虚的带子。照它做 + 上面的最小过渡带，
+       同一机位 p99 降到 2（对照：整层关掉是 1）。 */
     tint = mix(1.0, tint, lod);
 
-    height = -groove * H * visible * uPatAmt;
+    /* ── 解析梯度（scene 的做法）──────────────────────────────────────
+       height = -H·groove，groove = 0.5+0.5cos(πt)，所以
+       dh/dd = +πH/(2W)·sin(πt)（正：离缝越远越高），方向就是 gd。
+       为什么手推而不用 dFdx：dFdx 是 2×2 quad 内的差分，槽只有五六个像素宽，
+       相邻 quad 的差分行列不同 —— 缝边会有一排 2px 周期的亮暗齿（"拉链"）。
+       这个图案解析可导，直接求导得到逐像素精确的坡度，齿从源头消失。
+
+       幅度必须再按"缝有几个像素宽"收掉：一像素盖住多条缝时，正确的滤波结果
+       是"平"，而解析梯度与距离无关 —— 不收的话远处地板会闪。
+       （dFdx 这条路是白捡这个淡出的：高度差除以大足迹自然趋 0。换成解析就得自己补。）
+       注意 gate 用的是**未封底的** fwidth(dC0)：它才代表真实的像素足迹。 */
+    float gpx = max(fwidth(dC0), 1e-6);
+    float gLod = smoothstep(0.7, 1.8, seam / gpx);
+    gradQ = (1.5707963 * H / W) * sin(3.14159265 * pt) * gd * (uPatAmt * gLod);
+
     cover *= uPatAmt;
     halo *= uPatAmt;
     tint = mix(1.0, tint, uPatAmt);
@@ -133,14 +228,28 @@ const KIND_CODE: Record<NormalizedPattern['kind'], number> = {
   plank: 0, tile: 1, stripe: 2, checker: 3,
 };
 
+/** 把一条纹样写进已有的 uniform 槽（不换对象：材质已经编译过，换对象等于没写） */
+export function writePatternUniforms(
+  u: PatternUniforms, p: NormalizedPattern, amount: number,
+): void {
+  u.uPatCell.value.set(p.cell[0], p.cell[1]);
+  u.uPatP.value.set(p.offset, p.jitter, p.seam, p.depth);
+  u.uPatTint.value = p.tint;
+  u.uPatColor.value.set(p.color);
+  u.uPatAmt.value = clampNum(amount, 0, 1);
+  u.uPatKind.value = KIND_CODE[p.kind] ?? 0;
+}
+
 export function patternUniforms(p: NormalizedPattern | null, amount = 1): PatternUniforms | null {
   if (!p) return null;
-  return {
-    uPatCell: { value: new Vector2(p.cell[0], p.cell[1]) },
-    uPatP: { value: new Vector4(p.offset, p.jitter, p.seam, p.depth) },
+  const u: PatternUniforms = {
+    uPatCell: { value: new Vector2() },
+    uPatP: { value: new Vector4() },
     uPatTint: { value: p.tint },
-    uPatColor: { value: new Color(p.color) },
+    uPatColor: { value: new Color() },
     uPatAmt: { value: amount },
     uPatKind: { value: KIND_CODE[p.kind] ?? 0 },
   };
+  writePatternUniforms(u, p, amount);
+  return u;
 }

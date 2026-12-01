@@ -18,6 +18,7 @@ import {
 import { normalizeMaterial, DEFAULT_MATERIAL, type Warning } from '../ir/normalize.js';
 import type { IRMaterial } from '../ir/types.js';
 import { createMaterial } from '../materials/createMaterial.js';
+import { isOverlayKind, overlayPattern, writePatternUniforms, type PatternUniforms } from '../materials/pattern.js';
 import type { BuiltScene } from './buildScene.js';
 
 /** 材质参数补丁。字段缺省 = 不改；基底没实现的字段忽略并给一条 warning */
@@ -113,11 +114,6 @@ interface Handle {
   detail?: { scale: number; amount: number } | null;
 }
 
-/** 纹样层的出厂格子（与 normalize.OVERLAY_DEFAULTS 同一套，按 kind 取） */
-const OVERLAY_CELL: Record<string, [number, number]> = {
-  plank: [1.9, 0.4], tile: [0.6, 0.6], stripe: [4, 0.14], checker: [0.5, 0.5],
-};
-
 /**
  * 贴图层变换（§8.8 textureScale/Rotation）：一个材质槽只养**一对**克隆，
  * 拖滑杆时反复改 repeat/rotation（都是 uniform），不再克隆。
@@ -205,8 +201,19 @@ function writeParams(mat: Material, patchIn: MaterialParamsPatch, path: string, 
         st.y = Math.max(0, patchIn.normalScale) * sign;
       }
     }
-    const ignored = ['colors', 'size', 'params', 'seed', 'bump', 'detailScale', 'detailAmount',
-      'seam', 'seamDepth', 'seamTint', 'seamAmount'].filter((k) => (patchIn as Record<string, unknown>)[k] !== undefined);
+    /* 名单必须覆盖**所有**走程序化层的项：以前漏了纹样/整体凹凸/物理属性，
+       调用者在"没有基底的材质"上选纹样会**静默无效**（没有 warning、没有画面变化），
+       面板看起来坏了，其实是这一层根本不存在。 */
+    const ignored = [
+      'colors', 'size', 'params', 'seed', 'bump', 'detailScale', 'detailAmount',
+      'seam', 'seamDepth', 'seamTint', 'seamAmount',
+      'overlayTexture', 'overlayScale', 'overlayStrength',
+      'unevennessScale', 'unevennessRotation', 'unevennessAmount',
+      'clearcoat', 'clearcoatRoughness', 'sheen', 'sheenColor', 'sheenRoughness',
+      'anisotropy', 'anisotropyRotation',
+      'specularIntensity', 'specularColor',
+      'transmission', 'thickness', 'attenuationColor', 'ior',
+    ].filter((k) => (patchIn as Record<string, unknown>)[k] !== undefined);
     if (ignored.length) {
       push(warn, 'PATCH_PARAM_UNSUPPORTED', path,
         `材质没有程序化基底，忽略 ${ignored.join('/')}（先选一个有基底的材质）`);
@@ -302,42 +309,40 @@ function writeParams(mat: Material, patchIn: MaterialParamsPatch, path: string, 
     if (slot) slot.value = Math.max(0, (handle.detail?.amount ?? Number(slot.value)) * Math.max(0, patchIn.unevennessAmount));
   }
 
-  /* 纹样层：整层常驻，所以"从无到有"也只是把 uPatAmt 抬起来 */
+  /* 纹样层：整层常驻（`uPatAmt=0` 不生效），所以"从无到有"只是把参数写上去。
+     **必须写全套**：缝宽 / 缝深 / 每块色差 / 缝色分别在 `uPatP`/`uPatTint`/`uPatColor` 里，
+     只改 kind 和 cell 的话，原本没有纹样的料会沿用"空纹样"的 1mm 缝 + 缝深 0 ——
+     画面上就是"选了纹样却什么都没发生"（原本只有地板（自带 pattern）看起来是好的）。
+     厂值从 `materials/pattern.ts` 的 `OVERLAY_DEFAULT` 取，与 normalize 同一张表，
+     所以"面板换一次纹样"和"存盘再读"得到的是同一条缝。 */
   const overlayKind = patchIn.overlayTexture;
-  if (overlayKind !== undefined) {
-    const amt = need('uPatAmt');
-    const kind = need('uPatKind');
-    const cell = need('uPatCell');
-    if (overlayKind === 'none') {
-      if (amt) amt.value = 0;
-      handle.overlay = null;
-    } else if (amt && kind && cell) {
-      const code = overlayKind === 'plank' ? 0 : overlayKind === 'tile' ? 1 : overlayKind === 'stripe' ? 2 : 3;
-      kind.value = code;
-      const d = OVERLAY_CELL[overlayKind]!;
-      const sc = handle.overlay?.scale ?? 1;
-      (cell.value as { x: number; y: number }).x = d[0] * sc;
-      (cell.value as { x: number; y: number }).y = d[1] * sc;
-      amt.value = (handle.overlay?.strength ?? 1);
-      handle.overlay = { kind: overlayKind, scale: sc, strength: handle.overlay?.strength ?? 1 };
-    }
-  }
-  if (patchIn.overlayScale !== undefined) {
-    const cell = need('uPatCell');
-    if (cell && handle.overlay) {
-      const sc = Math.min(5, Math.max(0.1, patchIn.overlayScale));
-      const d = OVERLAY_CELL[handle.overlay.kind] ?? [1, 1];
-      (cell.value as { x: number; y: number }).x = d[0] * sc;
-      (cell.value as { x: number; y: number }).y = d[1] * sc;
-      handle.overlay.scale = sc;
-    }
-  }
-  if (patchIn.overlayStrength !== undefined) {
-    const amt = need('uPatAmt');
-    if (amt && handle.overlay) {
-      const s = Math.min(100, Math.max(0, patchIn.overlayStrength)) / 100;
-      amt.value = s;
-      handle.overlay.strength = s;
+  const touchOverlay = overlayKind !== undefined
+    || patchIn.overlayScale !== undefined || patchIn.overlayStrength !== undefined;
+  if (touchOverlay) {
+    /* 六个 uniform 是一组：有基底的内建材质全都注入了，只注入了 detail 的没有 */
+    const pat = (u.uPatCell && u.uPatP && u.uPatTint && u.uPatColor && u.uPatAmt && u.uPatKind)
+      ? (u as unknown as PatternUniforms)
+      : null;
+    if (!pat) {
+      push(warn, 'PATCH_PARAM_UNSUPPORTED', path,
+        '这个材质没有纹样层（没有程序化基底），先把槽位换成内建材质再叠纹样');
+    } else {
+      const prev = handle.overlay;
+      const kind = overlayKind === undefined ? prev?.kind : overlayKind;
+      const scale = patchIn.overlayScale === undefined
+        ? (prev?.scale ?? 1)
+        : Math.min(5, Math.max(0.1, patchIn.overlayScale));
+      const strength = patchIn.overlayStrength === undefined
+        ? (prev?.strength ?? 1)
+        : Math.min(100, Math.max(0, patchIn.overlayStrength)) / 100;
+      if (kind === 'none' || kind === undefined) {
+        /* 关掉：只归零强度，整套参数留着 —— 再选一个 kind 时不必反推厂值 */
+        pat.uPatAmt.value = 0;
+        handle.overlay = null;
+      } else if (isOverlayKind(kind)) {
+        writePatternUniforms(pat, overlayPattern(kind, scale), strength);
+        handle.overlay = { kind, scale, strength };
+      }
     }
   }
 
@@ -610,7 +615,10 @@ export function applyPatch(built: BuiltScene | null, ops: readonly PatchOp[], wa
           const key = `${op.id}#${i}#${JSON.stringify(desc)}`;
           let mat = built.patchMats.get(key);
           if (!mat) {
-            mat = createMaterial(desc!, uv as [number, number], built.textures);
+            /* `built.bake` 必须一路传下去：漏了它，换一次材质就从"烘焙贴图"
+               退回解析式 shader —— 木纹的锯齿/摩尔纹当场回来，而且切回原来的
+               基底也救不回（换回走的是新描述符 → 新材质 → 还是解析式）。 */
+            mat = createMaterial(desc!, uv as [number, number], built.textures, false, built.bake);
             built.patchMats.set(key, mat);
           }
           if (next[i] !== mat) {

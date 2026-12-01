@@ -16,6 +16,7 @@
 import { Color, Vector2, Vector4, type MeshStandardMaterial } from 'three';
 import { NOISE_GLSL, SURFACE_HEADER } from './noise.js';
 import { kernelOf, resolveBase } from './bases.js';
+import type { BakedSurface } from './bake.js';
 import { PATTERN_GLSL, patternUniforms } from '../pattern.js';
 import type { NormalizedPattern } from '../../ir/normalize.js';
 
@@ -58,10 +59,18 @@ export interface DetailSpec {
 
 export interface Extensions {
   surface?: SurfaceSpec | null;
+  /**
+   * 烘焙好的基底贴图。有它时**不再注入内核 GLSL**，颜色/粗糙度走采样 ——
+   * 像素成本从「几十次 hash」降到「两次采样」，并拿到硬件 mipmap/aniso。
+   * 没有它（例如 node 环境没有 WebGLRenderer）时退回解析式，行为不变。
+   */
+  baked?: BakedSurface | null;
   detail?: DetailSpec | null;
   pattern?: NormalizedPattern | null;
   /** 纹样层强度 0~1（§8.8 overlayStrength/100）。缺省 1 */
   patternAmount?: number;
+  /** 纹样缩放（§8.8 overlayScale）：`patch` 按它把纹样重新算一遍时要用 */
+  patternScale?: number;
   /** 几何 uv 一个单位等于多少米。基底和拼缝层共用 */
   uvMeters?: [number, number];
   /** 这个材质会挂在 InstancedMesh 上：注入 `aSurf`（逐实例粗糙度/金属度乘数） */
@@ -148,6 +157,7 @@ function pad<T>(arr: T[], n: number, fallback: T): T[] {
 
 export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boolean {
   const surface = ext.surface ?? null;
+  const baked = ext.baked ?? null;
   const detail = ext.detail && ext.detail.amount > 0 && ext.detail.scale > 0 ? ext.detail : null;
   const pattern = ext.pattern ?? null;
   const instanced = ext.instanced === true;
@@ -190,6 +200,10 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
     uDetAmount: { value: detail?.amount ?? 0 },
     uDetAspect: { value: new Vector4(...(detail?.aspect ?? [1, 1, 1]), 0) },
     uDetRot: { value: detail?.rotation ?? 0 },
+    /* 烘焙贴图：有它时基底走采样，内核 GLSL 整段不注入（见 head） */
+    ...(baked
+      ? { uBakedColor: { value: baked.map }, uBakedAux: { value: baked.aux } }
+      : {}),
     ...(patternReady
       ? patternUniforms(pattern ?? EMPTY_PATTERN, pattern ? (ext.patternAmount ?? 1) : 0) ?? {}
       : {}),
@@ -207,13 +221,21 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
     baseRough: def?.roughness ?? 1,
     uvMeters: uvMet,
     size,
+    /** 基底是不是走烘焙贴图（诊断/验收用：区分"解析式"和"烘焙"两条路径） */
+    baked: Boolean(baked),
     colors,
     params,
     pattern,
     /** 纹样层是否常驻（有基底就常驻，只是 uPatAmt=0 时不生效，patch 才能直接开） */
-    patternReady: pattern !== null,
+    patternReady,
     /** 当前纹样（patch 换算 overlayScale 时要按 kind 的出厂格子算） */
-    overlay: pattern ? { kind: pattern.kind, scale: 1, strength: ext.patternAmount ?? 1 } : null,
+    overlay: pattern
+      ? {
+          kind: pattern.kind,
+          scale: Math.max(0.1, Math.min(5, ext.patternScale ?? 1)),
+          strength: ext.patternAmount ?? 1,
+        }
+      : null,
     /** 整体凹凸的基准频率 / 强度（unevenness* 是它们的倍率） */
     detail: detail ? { scale: detail.scale, amount: detail.amount } : null,
   };
@@ -241,11 +263,32 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
         vec2 h3dUvR = vec2(h3dTc * h3dUvC.x - h3dTs * h3dUvC.y,
                            h3dTs * h3dUvC.x + h3dTc * h3dUvC.y) + 0.5;
         vUvM = h3dUvR * uUvMeters * uTexScale;
-        vH3dWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`
+        /* 世界位置。three 是到 project_vertex 才乘 instanceMatrix / batchingMatrix，
+           begin_vertex 之后 transformed 还只是"实例前的局部坐标" —— 漏了它们，
+           合批实例的世界位置会全叠在原点附近：细节层（世界空间噪声）按实例错位，
+           解析梯度反解出来的切基（Tv/Bv）也会集体歪掉。 */
+        vec4 h3dWp4 = vec4(transformed, 1.0);
+        #ifdef USE_INSTANCING
+          h3dWp4 = instanceMatrix * h3dWp4;
+        #endif
+        #ifdef USE_BATCHING
+          h3dWp4 = batchingMatrix * h3dWp4;
+        #endif
+        vH3dWPos = (modelMatrix * h3dWp4).xyz;`
           + (instanced ? INST_VERT_SET : ''),
       );
 
-    const head = `${NOISE_GLSL}\n${surface ? SURFACE_HEADER : ''}\n${surface ? kernelOf(def!).glsl : ''}\n${patternReady ? PATTERN_GLSL : ''}`;
+    /* 烘焙过的基底不再注入 SURFACE_HEADER + 内核：颜色/粗糙度改成两次纹理采样。
+       NOISE_GLSL 仍要留 —— detail（世界空间凹凸）和 pattern 用的是它里面的噪声。 */
+    const head = `${NOISE_GLSL}\n`
+      /* 烘焙路径不注入 SURFACE_HEADER（那里面还有 h3dSurf 原型，没有定义会链接失败），
+         所以它声明的那几项要自己补：uSize/uRoughAdd 给采样段用，vUvM 给拼缝层用。 */
+      + (baked
+        ? 'uniform sampler2D uBakedColor;\nuniform sampler2D uBakedAux;\n'
+          + 'uniform vec2 uSize;\nuniform float uRoughAdd;\nvarying vec2 vUvM;\n'
+        : '')
+      + (surface && !baked ? `${SURFACE_HEADER}\n${kernelOf(def!).glsl}\n` : '')
+      + (patternReady ? PATTERN_GLSL : '');
 
     let fs = shader.fragmentShader.replace(
       '#include <common>',
@@ -258,7 +301,12 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
        拼缝放在基底之后：缝要压在木纹上面，而不是被木纹调制。 */
     let colorBlock = '#include <color_fragment>';
     if (surface) {
-      colorBlock += `
+      /* h3dSt 在下面粗糙度段还要用，所以放在这个作用域（同一个 main 里，两者之间没有块） */
+      colorBlock += baked
+        ? `
+          vec2 h3dSt = vUvM / uSize;
+          diffuseColor.rgb *= texture2D(uBakedColor, h3dSt).rgb;`
+        : `
           vec2 h3dSt = vUvM / uSize;
           vec3 h3dCol;
           float h3dRough;
@@ -270,9 +318,9 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
       colorBlock += `
           float h3dPatCover;
           float h3dPatHalo;
-          float h3dPatHeight;
+          vec2 h3dPatGrad;
           float h3dPatTint;
-          h3dPattern(vUvM, h3dPatCover, h3dPatHalo, h3dPatHeight, h3dPatTint);
+          h3dPattern(vUvM, h3dPatCover, h3dPatHalo, h3dPatGrad, h3dPatTint);
           /* 每块的色差是"同一批料不同块"的色偏，乘在固有色上 */
           diffuseColor.rgb *= h3dPatTint;
           /* 缝是填进去的胶/灰：往缝色上混，不是乘黑。
@@ -287,8 +335,12 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
       fs = fs.replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-          /* 基底给曲线，uRoughAdd 是 §8.8「粗糙度」的偏移（0 = 原样） */
-          roughnessFactor = clamp(h3dRough + uRoughAdd, 0.02, 1.0);`,
+          /* uRoughAdd 是 §8.8「粗糙度」的偏移（0 = 原样）。
+             烘焙时曲线在 aux 图的 G 通道里（three 的 roughnessMap 也读 G，
+             但这里显式采样：基底和调用者的 roughnessMap 是两回事，不能互相覆盖）。 */
+          ${baked
+            ? 'roughnessFactor = clamp(texture2D(uBakedAux, h3dSt).g + uRoughAdd, 0.02, 1.0);'
+            : 'roughnessFactor = clamp(h3dRough + uRoughAdd, 0.02, 1.0);'}`,
       );
     }
     if (patternReady) {
@@ -299,30 +351,54 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
           roughnessFactor = clamp(mix(roughnessFactor, 0.96, h3dPatCover), 0.02, 1.0);`,
       );
     }
-    /* 法线扰动：坡度必须除以"每像素走过多少世界距离"，否则同样 1cm 的起伏
-       远处几乎看不见、近处炸开。dFdx 必须无条件求值（非一致控制流里是未定义行为）。
-       基底和拼缝各贡献一份高度，加在一起求一次导 —— 分开求导再相加是等价的，
-       但只除一次 h3dFp 更省，也不容易出现两份坡度各自爆掉。 */
-    if (surface || patternReady) {
-      const height = [
-        surface ? 'dFdx(h3dH) * uBump' : null,
-        patternReady ? 'dFdx(h3dPatHeight)' : null,
-      ].filter(Boolean).join(' + ');
-      const heightY = [
-        surface ? 'dFdy(h3dH) * uBump' : null,
-        patternReady ? 'dFdy(h3dPatHeight)' : null,
-      ].filter(Boolean).join(' + ');
-      fs = fs.replace(
-        '#include <normal_fragment_maps>',
-        `#include <normal_fragment_maps>
+    /* 法线扰动。两条来源的**坐标系不一样**，所以分开写：
+       · 基底（未烘焙时）：只有高度场，靠 dFdx 求导，坡度必须除以"每像素走过多少
+         世界距离"，否则同样 1cm 的起伏远处几乎看不见、近处炸开。
+         dFdx 必须无条件求值（非一致控制流里是未定义行为）。
+       · 拼缝层：解析梯度（gradQ 是对 q 的斜率，无量纲）→ 用切基反解成世界方向
+         → 转视图空间。切基 Tv/Bv = "q 每走 1 米，世界位置走多远"，由一帧的位置差
+         和 uv 差反解；平面情况下它是常数，不会像逐像素导数那样在 quad 之间抖。
+         烘焙过的基底高度已经是 normalMap（three 自己在切空间里处理），这里只剩拼缝。 */
+    if ((surface && !baked) || patternReady) {
+      const parts: string[] = [];
+      if (surface && !baked) {
+        parts.push(`
           {
             vec3 h3dPos = -vViewPosition;
             vec2 h3dFp = vec2(max(length(dFdx(h3dPos)), 1e-4), max(length(dFdy(h3dPos)), 1e-4));
-            vec2 h3dSlope = vec2(${height}, ${heightY}) / h3dFp;
+            vec2 h3dSlope = vec2(dFdx(h3dH) * uBump, dFdy(h3dH) * uBump) / h3dFp;
             float h3dSl = length(h3dSlope);
             if (h3dSl > 1.0) h3dSlope *= 1.0 / h3dSl;
             normal = normalize(normal - vec3(h3dSlope, 0.0));
-          }`,
+          }`);
+      }
+      if (patternReady) {
+        parts.push(`
+          {
+            /* 切基 = dp/dq 的逆。det<0 是 uv 镜像（行列式变号），法线得跟着翻；
+               漏了它只有镜像的那一面光照是反的，几乎没人能第一时间想到。 */
+            vec3 h3dDpx = dFdx(vH3dWPos);
+            vec3 h3dDpy = dFdy(vH3dWPos);
+            vec2 h3dDqx = dFdx(vUvM);
+            vec2 h3dDqy = dFdy(vUvM);
+            float h3dDet = h3dDqx.x * h3dDqy.y - h3dDqy.x * h3dDqx.y;
+            float h3dSgn = h3dDet < 0.0 ? -1.0 : 1.0;
+            float h3dAd = max(abs(h3dDet), 1e-7);
+            vec3 h3dTv = (h3dDpx * h3dDqy.y - h3dDpy * h3dDqx.y) * h3dSgn / h3dAd;
+            vec3 h3dBv = (h3dDpy * h3dDqx.x - h3dDpx * h3dDqy.x) * h3dSgn / h3dAd;
+            vec3 h3dGw = h3dTv * h3dPatGrad.x + h3dBv * h3dPatGrad.y;
+            /* uv 退化（两根轴共线、同一 q 对应多个世界位置）时方向没有意义：
+               按 det/(|dqx||dqy|) 这个尺度无关的比值收掉，别拿一个巨大的切基甩法线 */
+            float h3dJac = abs(h3dDet) / max(length(h3dDqx) * length(h3dDqy), 1e-9);
+            h3dGw *= smoothstep(0.02, 0.15, h3dJac);
+            float h3dGl = length(h3dGw);
+            if (h3dGl > 1.2) h3dGw *= 1.2 / h3dGl;
+            normal = normalize(normal - (viewMatrix * vec4(h3dGw, 0.0)).xyz);
+          }`);
+      }
+      fs = fs.replace(
+        '#include <normal_fragment_maps>',
+        `#include <normal_fragment_maps>\n${parts.join('\n')}`,
       );
     }
 

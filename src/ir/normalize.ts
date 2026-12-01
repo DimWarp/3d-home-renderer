@@ -8,6 +8,7 @@
  *   3. **幂等**。同一份 IR 归一化两次结果相同，方便调用者反复 setScene。
  */
 import type { AnimationClip, Object3D } from 'three';
+import { isOverlayKind, overlayPattern, type OverlayKind } from '../materials/pattern.js';
 import type {
   IR, IRAsset, IRItem, IRLight, IRLights, IRMaterial, LengthUnit, UpAxis,
 } from './types.js';
@@ -54,6 +55,25 @@ export interface NormalizedPattern {
   color: string | number;
 }
 
+/**
+ * 纹样层的状态（§8.8 `overlayTexture` 那一行）——**面板/序列化读的是这一份**。
+ *
+ * 为什么单独存一个字段：IR 里有两条通到同一个 shader 层的路，`pattern`
+ * （工艺级：cell/offset/jitter/seam/tint 全手写）和 `overlay`（产品级：一个下拉
+ * + 缩放 + 强度）。面板只编辑产品级那一份，要是它只认 `overlay` 字段，
+ * 老场景里写了 `pattern` 的料就会显示"无纹样"而画面明明有缝 —— 这类
+ * "面板说没有、画面却有"的错位比功能缺失更难查。
+ * 所以归一化时统一折成 `overlay`：有 `overlay` 用 `overlay`，没有就按
+ * `pattern` 反推（kind = pattern.kind，强度 = patternAmount），两个都没有才是 null。
+ */
+export interface NormalizedOverlay {
+  texture: 'none' | OverlayKind;
+  /** 乘在出厂格子上的倍率；`pattern` 反推出来的记 1 */
+  scale: number;
+  /** 0~100，与 §8.8 的「纹样强度」同口径 */
+  strength: number;
+}
+
 export interface NormalizedMaterial {
   id: string;
   base: string;
@@ -67,6 +87,8 @@ export interface NormalizedMaterial {
   pattern: NormalizedPattern | null;
   /** 纹样层强度 0~1（§8.8 overlayStrength/100）；无纹样时 0 */
   patternAmount: number;
+  /** 纹样层的产品化状态：null = 没有这一层 */
+  overlay: NormalizedOverlay | null;
   /** 整体凹凸层（§8.8 unevenness*）：null = 用基底缺省 */
   unevenness: { scale: number | null; rotation: number | null; amount: number | null };
   /** 物理属性（null = 用基底缺省 / three 缺省） */
@@ -231,19 +253,9 @@ function countTriangles(geometry: IRAsset['geometry'], fallbackSlots: number): {
 }
 
 /**
- * 纹样层的"出厂格子"（§8.8 overlayTexture 只有一个下拉 + 缩放 + 强度，
- * 缝宽/色差这些细节不暴露给调用者）。数值来自参考场景的板条/方砖参数。
+ * 纹样层的"出厂格子"由 `materials/pattern.ts` 的 `OVERLAY_DEFAULT` 统一提供
+ * （那里是唯一一份：normalize 与 patch 都从它取，换纹样不会换出一套新缝）。
  */
-const OVERLAY_DEFAULTS = {
-  /* 地板板条：一块 1.9×0.35m，错缝；缝是棕黑（胶/灰） */
-  plank: { cell: [1.9, 0.35] as [number, number], offset: 0.5, jitter: 0.34, seam: 0.0055, depth: 0.58, tint: 0.05, color: '#2a1a0e' },
-  /* 方砖：30cm 见方太碎，取 60cm；缝宽 6mm 才在常规视距下读得出"砖" */
-  tile: { cell: [0.6, 0.6] as [number, number], offset: 0, jitter: 0, seam: 0.006, depth: 0.55, tint: 0.06, color: '#4a453e' },
-  /* 条纹：横向色带（一张料 4m 高、带高 16cm、实心 7cm） */
-  stripe: { cell: [4, 0.16] as [number, number], offset: 0, jitter: 0, seam: 0.07, depth: 0.10, tint: 0, color: '#6b5f4e' },
-  /* 方格：棋盘色差是主角，缝只做格边 */
-  checker: { cell: [0.45, 0.45] as [number, number], offset: 0, jitter: 0, seam: 0.008, depth: 0.22, tint: 0.22, color: '#3f3a33' },
-} as const;
 
 export const DEFAULT_MATERIAL = (id: string): NormalizedMaterial => ({
   id,
@@ -252,6 +264,7 @@ export const DEFAULT_MATERIAL = (id: string): NormalizedMaterial => ({
   surface: null,
   pattern: null,
   patternAmount: 0,
+  overlay: null,
   unevenness: { scale: null, rotation: null, amount: null },
   physical: {
     clearcoat: null, clearcoatRoughness: null, sheen: null, sheenColor: null, sheenRoughness: null,
@@ -351,25 +364,20 @@ export function normalizeMaterial(
     if (KIND === 'none' || KIND == null) {
       m.pattern = null;
       m.patternAmount = 0;
-    } else if (KIND === 'stripe' || KIND === 'checker' || KIND === 'plank' || KIND === 'tile') {
-      const d = OVERLAY_DEFAULTS[KIND];
+      m.overlay = { texture: 'none', scale: 1, strength: 0 };
+    } else if (isOverlayKind(KIND)) {
       const sc = Math.min(5, Math.max(0.1, num(ov.scale, 1)));
-      m.pattern = {
-        kind: KIND,
-        cell: [d.cell[0] * sc, d.cell[1] * sc],
-        offset: d.offset,
-        jitter: d.jitter,
-        seam: d.seam * Math.max(0.5, Math.min(2, sc)),
-        depth: d.depth,
-        tint: d.tint,
-        color: d.color,
-      };
+      m.pattern = overlayPattern(KIND, sc);
       m.patternAmount = Math.min(100, Math.max(0, num(ov.strength, 100))) / 100;
+      m.overlay = { texture: KIND, scale: sc, strength: m.patternAmount * 100 };
     } else {
       warn('OVERLAY_BAD', `materials.${id}.overlay.texture`, `未知纹样 ${String(KIND)}，已忽略`);
     }
   } else if (m.pattern) {
     m.patternAmount = 1;
+    /* 老场景只写了 pattern（工艺级手写拼缝）：产品化的那一份按它反推 ——
+       面板因此能显示"板条/100%"，而不是在有一圈板缝的地板上说"无纹样"。 */
+    m.overlay = { texture: m.pattern.kind, scale: 1, strength: 100 };
   }
 
   /* 整体凹凸（§8.8 unevenness*）：只存"调用者说了什么"，缺省在 createMaterial 落 */
