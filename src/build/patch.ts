@@ -18,7 +18,10 @@ import {
 import { normalizeMaterial, DEFAULT_MATERIAL, type Warning } from '../ir/normalize.js';
 import type { IRMaterial } from '../ir/types.js';
 import { createMaterial } from '../materials/createMaterial.js';
-import { isOverlayKind, overlayPattern, writePatternUniforms, type PatternUniforms } from '../materials/pattern.js';
+import {
+  isOverlayKind, overlayPattern, writePatternUniforms,
+  type OverlayTuning, type PatternUniforms,
+} from '../materials/pattern.js';
 import type { BuiltScene } from './buildScene.js';
 
 /** 材质参数补丁。字段缺省 = 不改；基底没实现的字段忽略并给一条 warning */
@@ -56,14 +59,44 @@ export interface MaterialParamsPatch {
   textureRotation?: number;
   /** 法线贴图强度（乘在已挂的 normalScale 上） */
   normalScale?: number;
-  /** 整体凹凸：倍率 / 旋转（度）/ 强度倍率 */
+  /** 整体凹凸：倍率 / 转 90° / 强度倍率 */
   unevennessScale?: number;
-  unevennessRotation?: number;
+  unevennessRotate90?: boolean;
   unevennessAmount?: number;
-  /** 纹样层：'none' | 'stripe' | 'checker' | 'plank' | 'tile' / 格子倍率 / 强度 0~100 */
+  /** 纹样层：'none' | 'stripe' | 'checker' | 'plank' | 'tile' / 强度 0~100 */
   overlayTexture?: 'none' | 'stripe' | 'checker' | 'plank' | 'tile';
-  overlayScale?: number;
   overlayStrength?: number;
+  /**
+   * 整层转 90°（只转纹样，不转基底）。原来的 `overlayScale` 已删除：
+   * 格子现在由 `overlayLength/Width/Band` 按米直接给，不再有整体倍率。
+   */
+  overlayRotate?: boolean;
+  /** 每格随机镜像（翻 x / 翻 y / 双轴） */
+  overlayMirror?: boolean;
+  /** 每格随机转 0/90/180/270（只对方形格有效） */
+  overlayRotate4?: boolean;
+  /* 纹样层的逐项工艺量（legacy 面板里"纹 · xx"那一组）。每一种纹样只认其中一部分，
+     不适用的项会被忽略（例如板条的错缝参数对方砖没有意义）。 */
+  /** 缝宽（米） */
+  overlaySeam?: number;
+  /** 缝深 0~1（缝色混多深 + 缝隙多深） */
+  overlayDepth?: number;
+  /** 每块色差 0~1 */
+  overlayTint?: number;
+  /** 缝色 */
+  overlayColor?: string | number;
+  /** 板长 / 砖边 / 方格边长（米） */
+  overlayLength?: number;
+  /** 板宽（米） */
+  overlayWidth?: number;
+  /** 条纹条带宽（米） */
+  overlayBand?: number;
+  /** 错缝规则：'random' 每行独立 / 'rows' 每 rows 行循环错开 dist */
+  overlayStagger?: 'random' | 'rows';
+  /** 规则错缝的周期行数 */
+  overlayRows?: number;
+  /** 规则错缝一个周期累计错开几个板长 */
+  overlayDist?: number;
   /** 物理属性；跨 0（或 specular ≠ 缺省）会重编译 three 的宏 */
   clearcoat?: number;
   clearcoatRoughness?: number;
@@ -103,6 +136,15 @@ const push = (warn: WarnFn, code: string, path: string, message: string) =>
 
 const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
 
+/* 纹样层所有可 patch 的项。用一张表而不是逐条 ||，新增一项时不会漏掉触发条件 */
+const OVERLAY_KEYS = [
+  'overlayTexture', 'overlayStrength',
+  'overlayRotate', 'overlayMirror', 'overlayRotate4',
+  'overlaySeam', 'overlayDepth', 'overlayTint', 'overlayColor',
+  'overlayLength', 'overlayWidth', 'overlayBand',
+  'overlayStagger', 'overlayRows', 'overlayDist',
+] as const;
+
 /** 一个材质槽对应的材质句柄（只有注入过扩展的材质才有） */
 interface Handle {
   uniforms: Record<string, { value: unknown }>;
@@ -110,8 +152,15 @@ interface Handle {
   baseBump: number;
   /** 基底的出厂粗糙度（§8.8 的粗糙度是绝对值，落库时除以它） */
   baseRough?: number;
-  overlay?: { kind: string; scale: number; strength: number } | null;
-  detail?: { scale: number; amount: number } | null;
+  /** 纹样层的状态快照：kind/强度 + 手调过的逐项工艺量（patch 每次整套重算） */
+  overlay?: {
+    kind: string; strength: number; tuning: OverlayTuning;
+  } | null;
+  /** 整体凹凸：当前值 + 基准（base 是**未乘** unevenness 倍率的出厂量，倍率乘它） */
+  detail?: {
+    scale: number; amount: number;
+    base?: { scale: number; amount: number };
+  } | null;
 }
 
 /**
@@ -207,8 +256,12 @@ function writeParams(mat: Material, patchIn: MaterialParamsPatch, path: string, 
     const ignored = [
       'colors', 'size', 'params', 'seed', 'bump', 'detailScale', 'detailAmount',
       'seam', 'seamDepth', 'seamTint', 'seamAmount',
-      'overlayTexture', 'overlayScale', 'overlayStrength',
-      'unevennessScale', 'unevennessRotation', 'unevennessAmount',
+      'overlayTexture', 'overlayStrength',
+      'overlayRotate', 'overlayMirror', 'overlayRotate4',
+      'overlaySeam', 'overlayDepth', 'overlayTint', 'overlayColor',
+      'overlayLength', 'overlayWidth', 'overlayBand',
+      'overlayStagger', 'overlayRows', 'overlayDist',
+      'unevennessScale', 'unevennessRotate90', 'unevennessAmount',
       'clearcoat', 'clearcoatRoughness', 'sheen', 'sheenColor', 'sheenRoughness',
       'anisotropy', 'anisotropyRotation',
       'specularIntensity', 'specularColor',
@@ -295,18 +348,36 @@ function writeParams(mat: Material, patchIn: MaterialParamsPatch, path: string, 
 
   /* ── §8.8 的其余项 ─────────────────────────────────────────── */
 
-  /* 整体凹凸：倍率乘在基底的基准频率/强度上；旋转直接落 uniform */
-  if (patchIn.unevennessScale !== undefined) {
-    const slot = need('uDetScale');
-    if (slot) slot.value = Math.max(0, (handle.detail?.scale ?? Number(slot.value)) * Math.max(0, patchIn.unevennessScale));
-  }
-  if (patchIn.unevennessRotation !== undefined) {
-    const slot = need('uDetRot');
-    if (slot) slot.value = (patchIn.unevennessRotation * Math.PI) / 180;
-  }
-  if (patchIn.unevennessAmount !== undefined) {
-    const slot = need('uDetAmount');
-    if (slot) slot.value = Math.max(0, (handle.detail?.amount ?? Number(slot.value)) * Math.max(0, patchIn.unevennessAmount));
+  /* 整体凹凸：倍率乘在基底的基准频率/强度上；旋转是 90° 勾选（0 或 π/2）。
+     这一层不是所有内建材质都有（织物/透明没有，见 bases.ts 的 detailPreset）：
+     三档要一起判断，别报三条一样的 warning。 */
+  const unevenKeys: [string, unknown][] = [
+    ['unevennessScale', patchIn.unevennessScale],
+    ['unevennessRotate90', patchIn.unevennessRotate90],
+    ['unevennessAmount', patchIn.unevennessAmount],
+  ];
+  const unevenAsked = unevenKeys.some(([, v]) => v !== undefined);
+  /* 判据用句柄上的 detail 而不是 uniform：`uDetScale` 一直在（值 0），
+     有没有这一层只看注入时建没建（织物 / 透明没有）。 */
+  const detScale = u.uDetScale as { value: number } | undefined;
+  if (unevenAsked && !handle.detail) {
+    push(warn, 'PATCH_PARAM_UNSUPPORTED', path,
+      '这个材质没有整体凹凸层（织物 / 透明没有这一层），忽略 '
+      + unevenKeys.filter(([, v]) => v !== undefined).map(([k]) => k).join('/'));
+  } else {
+    /* 倍率乘**基准**（base），不是乘当前值：场景里存过 unevenness=2 时，
+       当前值已经含 2×，再按当前值乘就是 4×（面板上却写着 2×）。 */
+    const baseScale = handle.detail?.base?.scale ?? handle.detail?.scale;
+    const baseAmount = handle.detail?.base?.amount ?? handle.detail?.amount;
+    if (patchIn.unevennessScale !== undefined && detScale) {
+      detScale.value = Math.max(0, (baseScale ?? detScale.value) * Math.max(0, patchIn.unevennessScale));
+    }
+    if (patchIn.unevennessRotate90 !== undefined && u.uDetRot) {
+      u.uDetRot.value = patchIn.unevennessRotate90 ? Math.PI / 2 : 0;
+    }
+    if (patchIn.unevennessAmount !== undefined && u.uDetAmount) {
+      u.uDetAmount.value = Math.max(0, (baseAmount ?? u.uDetAmount.value) * Math.max(0, patchIn.unevennessAmount));
+    }
   }
 
   /* 纹样层：整层常驻（`uPatAmt=0` 不生效），所以"从无到有"只是把参数写上去。
@@ -316,8 +387,7 @@ function writeParams(mat: Material, patchIn: MaterialParamsPatch, path: string, 
      厂值从 `materials/pattern.ts` 的 `OVERLAY_DEFAULT` 取，与 normalize 同一张表，
      所以"面板换一次纹样"和"存盘再读"得到的是同一条缝。 */
   const overlayKind = patchIn.overlayTexture;
-  const touchOverlay = overlayKind !== undefined
-    || patchIn.overlayScale !== undefined || patchIn.overlayStrength !== undefined;
+  const touchOverlay = OVERLAY_KEYS.some((k) => (patchIn as Record<string, unknown>)[k] !== undefined);
   if (touchOverlay) {
     /* 六个 uniform 是一组：有基底的内建材质全都注入了，只注入了 detail 的没有 */
     const pat = (u.uPatCell && u.uPatP && u.uPatTint && u.uPatColor && u.uPatAmt && u.uPatKind)
@@ -329,9 +399,6 @@ function writeParams(mat: Material, patchIn: MaterialParamsPatch, path: string, 
     } else {
       const prev = handle.overlay;
       const kind = overlayKind === undefined ? prev?.kind : overlayKind;
-      const scale = patchIn.overlayScale === undefined
-        ? (prev?.scale ?? 1)
-        : Math.min(5, Math.max(0.1, patchIn.overlayScale));
       const strength = patchIn.overlayStrength === undefined
         ? (prev?.strength ?? 1)
         : Math.min(100, Math.max(0, patchIn.overlayStrength)) / 100;
@@ -340,8 +407,32 @@ function writeParams(mat: Material, patchIn: MaterialParamsPatch, path: string, 
         pat.uPatAmt.value = 0;
         handle.overlay = null;
       } else if (isOverlayKind(kind)) {
-        writePatternUniforms(pat, overlayPattern(kind, scale), strength);
-        handle.overlay = { kind, scale, strength };
+        /* **换种类 = 换了一套参数**（legacy 也是这个语义：换纹理回到该纹理的默认值），
+           所以 kind 变了就把逐项值丢掉、只继承强度；否则从板条换到方砖会带着
+           板长 1.9m 去铺砖，缝宽也会跟着错。姿态开关同理：板条的镜像不该带到方砖。 */
+        const keep = overlayKind === undefined || overlayKind === prev?.kind;
+        const t: OverlayTuning = keep ? { ...(prev?.tuning ?? {}) } : {};
+        const put = <K extends keyof OverlayTuning>(key: K, v: OverlayTuning[K] | undefined): void => {
+          if (v !== undefined) t[key] = v;
+        };
+        put('seam', patchIn.overlaySeam);
+        put('depth', patchIn.overlayDepth);
+        put('tint', patchIn.overlayTint);
+        put('color', patchIn.overlayColor);
+        put('length', patchIn.overlayLength);
+        put('width', patchIn.overlayWidth);
+        put('band', patchIn.overlayBand);
+        put('stagger', patchIn.overlayStagger);
+        put('rows', patchIn.overlayRows === undefined ? undefined : Math.max(1, Math.round(patchIn.overlayRows)));
+        put('dist', patchIn.overlayDist);
+        put('rotate', patchIn.overlayRotate);
+        put('mirror', patchIn.overlayMirror);
+        put('rotate4', patchIn.overlayRotate4);
+        /* 方砖/方格是正方形：给了"砖边/边长"就两个轴一起走，
+           没给 width 时 overlayPattern 自己会把两边对齐。 */
+        if (kind === 'tile' || kind === 'checker' || kind === 'stripe') delete t.width;
+        writePatternUniforms(pat, overlayPattern(kind, t), strength);
+        handle.overlay = { kind, strength, tuning: t };
       }
     }
   }

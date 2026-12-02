@@ -1,7 +1,7 @@
 /**
  * 拼缝 / 纹样层（§8.8 的 `overlayTexture`）：板条 / 方砖 / 条纹 / 方格。
  *
- * 和基底分开的理由见 `IRPattern` 的注释。这里只强调五件跟"画得对不对"有关的事：
+ * 和基底分开的理由见 `IRPattern` 的注释。这里只强调六件跟"画得对不对"有关的事：
  *
  * 1. **缝宽按米算**。q 是米（`uv × uvMeters`），所以地板上一道 5.5mm 的缝，
  *    铺到茶几上还是 5.5mm。用 uv 0~1 的话同一套参数会在不同大小的面上变成不同的缝。
@@ -23,6 +23,11 @@
  *    （"拉链"）；这个图案解析可导，直接求导就得到逐像素精确的坡度。
  *    代价是**高度公式和梯度公式必须同步改**，而且解析梯度不会随距离淡出，
  *    得自己按"缝有几个像素宽"收掉（见函数尾部的 gLod）。
+ * 6. **姿态开关（旋转 90° / 每格随机镜像 / 每格随机转向）只动基底纹理**。
+ *    缝是格边，镜像/转向之后仍然落在原处；能看出区别的是每块料内部的木纹/石纹。
+ *    实现是给调用者返回一个"本格采样位移"（poseDq），由注入段加到基底的米制 uv 上，
+ *    颜色 / 粗糙度 / 法线三张贴图共用同一个位移 —— 只挪颜色不挪法线，
+ *    镜像过的板会出现"颜色朝左、光照朝右"。
  *
  * 四种 kind 共用一套数学，差别只在"哪些边有缝、色差怎么给"：
  *   plank   错缝板条：竖缝跟着行错开，横缝贯穿
@@ -34,26 +39,49 @@ import { Color, Vector2, Vector4 } from 'three';
 import type { NormalizedPattern } from '../ir/normalize.js';
 
 /**
- * 四种纹样的**出厂参数**：§8.8 只给调用者一个下拉 + 缩放 + 强度，
+ * 四种纹样的**出厂参数**：§8.8 只给调用者一个下拉 + 强度 + 三个姿态开关，
  * 缝宽/色差/缝色这些工艺量按下拉值取这里。
  *
  * 这张表必须只有一份：`normalize`（场景 JSON 的 `overlay`）与 `patch`
  * （运行时换纹样）都从这里取格子 —— 两边各抄一份的话，"选一次纹样"和
  * "保存后重新加载"会得到两种不同的缝，属于最难查的那种不一致。
+ *
+ * 姿态开关（对应 legacy 面板的「纹 · 旋转 90° / 随机镜像 / 随机转向」）：
+ *   rotate  整层转 90°（板条换方向、条纹改竖条），只转纹样、不转基底；
+ *   mirror  每格随机镜像（翻 x / 翻 y / 双轴），板条这种窄条也能用；
+ *   rotate4 每格随机转 0/90/180/270，只对正方形格成立（尺寸守恒）。
+ * 默认**全关**：它们是"打散平铺重复"的修饰，出厂状态应该是最朴素的那一种。
  */
 export const OVERLAY_DEFAULT = {
   /* 地板板条：一块 1.9×0.4m，错缝；缝是棕黑（胶/灰）。格子取自示例场景的地板。
      tint（每块色差）比缝更"远距离可见"：5.5mm 的缝在 2m 外就成了一条发虚的细线，
      真正让人读出"这是一块块拼的"是每块深浅不同 —— 0.05 在常规视距下几乎读不出来，
-     所以给到 0.12（±12% 的深浅差，真实板料本来就不齐平）。 */
-  plank: { cell: [1.9, 0.4], offset: 0.5, jitter: 0.34, seam: 0.0055, depth: 0.58, tint: 0.12, color: '#2a1a0e' },
+     所以给到 0.12（±12% 的深浅差，真实板料本来就不齐平）。
+     错缝默认「随机」（legacy 的 srand=1）：规则对半错在小面积上会明显重复。 */
+  plank: {
+    cell: [1.9, 0.4] as [number, number], seam: 0.0055, depth: 0.58, tint: 0.12,
+    color: '#2a1a0e', stagger: 'random' as const, rows: 2, dist: 1,
+    rotate: false, mirror: false, rotate4: false,
+  },
   /* 方砖：30cm 见方太碎，取 60cm；缝宽 6mm 才在常规视距下读得出"砖"。同理给一点块间色差 */
-  tile: { cell: [0.6, 0.6], offset: 0, jitter: 0, seam: 0.006, depth: 0.55, tint: 0.1, color: '#4a453e' },
-  /* 条纹：横向色带（一张料 4m 高、带高 16cm、实心 7cm） */
-  stripe: { cell: [4, 0.16], offset: 0, jitter: 0, seam: 0.07, depth: 0.1, tint: 0, color: '#6b5f4e' },
+  tile: {
+    cell: [0.6, 0.6] as [number, number], seam: 0.006, depth: 0.55, tint: 0.1,
+    color: '#4a453e', stagger: 'rows' as const, rows: 2, dist: 0,
+    rotate: false, mirror: false, rotate4: false,
+  },
+  /* 条纹：横向色带（一张料 4m 宽、带高 16cm、实心 7cm） */
+  stripe: {
+    cell: [4, 0.16] as [number, number], seam: 0.07, depth: 0.1, tint: 0,
+    color: '#6b5f4e', stagger: 'rows' as const, rows: 1, dist: 0,
+    rotate: false, mirror: false, rotate4: false,
+  },
   /* 方格：棋盘色差是主角，缝只做格边 */
-  checker: { cell: [0.45, 0.45], offset: 0, jitter: 0, seam: 0.008, depth: 0.22, tint: 0.22, color: '#3f3a33' },
-} as const;
+  checker: {
+    cell: [0.45, 0.45] as [number, number], seam: 0.008, depth: 0.22, tint: 0.22,
+    color: '#3f3a33', stagger: 'rows' as const, rows: 1, dist: 0,
+    rotate: false, mirror: false, rotate4: false,
+  },
+};
 
 export type OverlayKind = keyof typeof OVERLAY_DEFAULT;
 
@@ -65,58 +93,125 @@ export const isOverlayKind = (v: unknown): v is OverlayKind =>
 const clampNum = (v: number, lo: number, hi: number): number => (v < lo ? lo : v > hi ? hi : v);
 
 /**
- * 下拉值 + 缩放 → 一条完整的纹样描述。
+ * 纹样层的**逐项**调参（对应 legacy 面板里"纹 · xx"那一组滑杆）。
  *
- * **缩放必须连缝宽一起放大**：格子放大一倍而缝不动，等于把 5.5mm 的板缝
- * 铺成 2m 宽的木板却只留一条发丝缝 —— 远看是纯色，近看像划痕。
- * 但有上下限（0.5×~2×），缝宽本来就不该跟着无限变。
+ * 只有真的手调过的项才传 —— 没传的走出厂值。
  */
-export function overlayPattern(kind: OverlayKind, scale = 1): NormalizedPattern {
+export interface OverlayTuning {
+  /** 板长 / 砖边 / 方格边长（米） */
+  length?: number;
+  /** 板宽（米）；方砖/方格是正方形，不给就跟 length 一起变 */
+  width?: number;
+  /** 条纹的条带宽（米） */
+  band?: number;
+  /** 缝宽（米） */
+  seam?: number;
+  /** 缝深 0~1 */
+  depth?: number;
+  /** 每块色差 0~1 */
+  tint?: number;
+  /** 缝色 */
+  color?: string | number;
+  /** 错缝规则：'random' 每行独立相位 / 'rows' 每 rows 行循环错开 dist */
+  stagger?: 'random' | 'rows';
+  rows?: number;
+  dist?: number;
+  /** 整层旋转 90°（只转纹样，不转基底；原来「纹样缩放」的位置） */
+  rotate?: boolean;
+  /** 每格随机镜像（翻 x / 翻 y / 双轴） */
+  mirror?: boolean;
+  /** 每格随机转 0/90/180/270（只对正方形格有效） */
+  rotate4?: boolean;
+}
+
+/**
+ * 下拉值 + 逐项覆盖 → 一条完整的纹样描述。
+ *
+ * 尺寸就是**米制绝对值**：`length/width/band` 直接写进 `cell`，不再乘什么倍率。
+ * （曾经有一层 `overlayScale`：它只能整体放大格子，而"板长 1.9m"这种物理量
+ *  本来就该直接给；两套并存时"改板长"和"拖缩放"会互相覆盖。已删除，固定 1.0。）
+ */
+export function overlayPattern(
+  kind: OverlayKind, o: OverlayTuning = {},
+): NormalizedPattern {
   const d = OVERLAY_DEFAULT[kind];
-  const sc = clampNum(scale, 0.1, 5);
+  /* 条纹只有"条带宽"一个尺寸（沿 v 的周期）；方砖/方格是正方形，给了边长两个轴一起走 */
+  const square = kind === 'tile' || kind === 'checker';
+  const baseLen = o.length ?? d.cell[0];
+  const baseWid = kind === 'stripe'
+    ? (o.band ?? o.width ?? d.cell[1])
+    : (o.width ?? (square ? baseLen : d.cell[1]));
+  const stagger = o.stagger ?? d.stagger;
   return {
     kind,
-    cell: [d.cell[0] * sc, d.cell[1] * sc] as [number, number],
-    offset: d.offset,
-    jitter: d.jitter,
-    seam: d.seam * clampNum(sc, 0.5, 2),
-    depth: d.depth,
-    tint: d.tint,
-    color: d.color,
+    cell: [baseLen, baseWid] as [number, number],
+    offset: clampNum(o.dist ?? d.dist, 0, 1),
+    /* 随机错缝取满幅（legacy 的 srand）：幅度 1 才等于"每行独立一个板长" */
+    jitter: stagger === 'random' ? 1 : 0,
+    rows: Math.max(1, Math.round(o.rows ?? d.rows)),
+    seam: clampNum(o.seam ?? d.seam, 0.0005, 0.05),
+    depth: clampNum(o.depth ?? d.depth, 0, 1),
+    tint: clampNum(o.tint ?? d.tint, 0, 1),
+    color: o.color ?? d.color,
+    rotate: o.rotate ?? d.rotate,
+    mirror: o.mirror ?? d.mirror,
+    rotate4: o.rotate4 ?? d.rotate4,
   };
 }
 
 export const PATTERN_GLSL = /* glsl */ `
   uniform vec2 uPatCell;    // 一块料多少米 [沿 u, 沿 v]
-  uniform vec4 uPatP;       // [规则错缝, 行随机相位, 缝宽(米), 缝深]
+  uniform vec4 uPatP;       // [规则错缝累计距离, 随机错缝幅度, 缝宽(米), 缝深]
+  uniform float uPatRows;   // 规则错缝的周期行数（每 N 行循环一次）
   uniform float uPatTint;   // 每块色差幅度
   uniform vec3 uPatColor;   // 缝色
   uniform float uPatAmt;    // 整体强度（0 = 不拼；来自 overlayStrength / 100）
   uniform float uPatKind;   // 0 plank / 1 tile / 2 stripe / 3 checker
+  uniform float uPatRot;    // 1 = 整层转 90°（只转纹样，不转基底）
+  uniform float uPatMir;    // 1 = 每格随机镜像（翻 x / 翻 y / 双轴）
+  uniform float uPatRot4;   // 1 = 每格随机转 0/90/180/270（只对方形格）
 
   /* cover ：缝口的覆盖率   → 用缝色替换多少
      halo  ：缝外围的软暗带 → 只给 10% 权重，倒角不该被染成实心色
      gradQ ：高度对 q（米）的**解析梯度**（无量纲）→ 直接进法线，不用 dFdx
      tint  ：这一块的亮度乘数
+     poseDq：这一格随机镜像/转向带来的"基底采样位移"（米，真实 q 空间）
      q     ：米 */
-  void h3dPattern(vec2 q, out float cover, out float halo, out vec2 gradQ, out float tint) {
+  void h3dPattern(vec2 q, out float cover, out float halo, out vec2 gradQ,
+                  out float tint, out vec2 poseDq) {
+    /* 整层旋转 90°：换轴即可（legacy 的 uPatRot）。
+       只换纹样的坐标 —— 基底的木纹仍按原来的方向采样，这是调用者勾这个框的语义：
+       "把拼缝/板条转 90°"，不是"把整块料转过来"（后者是 §8.8 textureRotation）。
+       梯度与姿态位移最后都要换回真实 q 空间，见函数尾部。 */
+    vec2 qp = uPatRot > 0.5 ? q.yx : q;
     float len = max(uPatCell.x, 1e-3);
     float wid = max(uPatCell.y, 1e-3);
     float seam = max(uPatP.z, 1e-4);
-    vec2 fq = fwidth(q);
+    vec2 fq = fwidth(qp);
 
     /* 一个像素跨了几块料 → 0 表示还能分辨缝，1 表示整块料都装进一个像素了 */
     float lod = 1.0 - smoothstep(0.12, 0.45, max(fq.x / len, fq.y / wid));
 
-    float ry = floor(q.y / wid);
-    float fv = q.y / wid - ry;
-    float cx = floor(q.x / len);
-    float fu = q.x / len - cx;
+    float ry = floor(qp.y / wid);
+    float fv = qp.y / wid - ry;
+    float cx = floor(qp.x / len);
+    float fu = qp.x / len - cx;
     /* 错缝只对板条有意义：整排沿板长方向平移，竖缝自然错开，横缝始终贯穿。
-       相位超过一个板长就和 0 等价，所以直接有界。 */
+       两条规则二选一（legacy 面板的「随机错位」勾选）：
+       · 随机：每行各自取 0~1 个板长的相位（uPatP.y 是幅度，1 = 满幅）；
+       · 规则：每 uPatRows 行一循环，一个周期累计错开 uPatP.x 个板长。
+       两者同时生效会把同一行的相位叠两次、格边对不上缝，所以随机优先。
+       相位必须取模到一个板长内：off 一旦超过 len 就和 0 等价，而浮点会越走越大，
+       远处的哈希精度先崩（这是 legacy 里专门写过的一条）。 */
+    float off = 0.0;
     if (uPatKind < 1.5) {
-      float off = (h3dHash(vec2(ry, 3.71), 5.0) * uPatP.y + ry * uPatP.x) * len;
-      float x = q.x + off;
+      if (uPatP.y > 0.001) {
+        off = h3dHash(vec2(ry, 3.71), 5.0) * uPatP.y * len;
+      } else {
+        float nr = max(uPatRows, 1.0);
+        off = mod(mod(ry, nr) * (uPatP.x / nr), 1.0) * len;
+      }
+      float x = qp.x + off;
       cx = floor(x / len);
       fu = x / len - cx;
     }
@@ -145,7 +240,7 @@ export const PATTERN_GLSL = /* glsl */ `
        一串"虚线点"就是这么来的。把下限抬到半个缝宽，过渡带至少和缝同量级，覆盖率连续。 */
     float fd = max(fwidth(dC0), seam * 0.5);
     float wobAmt = lod;
-    float wob = 1.0 + (sin(q.x * 8.3 + q.y * 5.7) * 0.5 + sin(q.x * 17.1 - q.y * 11.9) * 0.22) * 0.07 * wobAmt;
+    float wob = 1.0 + (sin(qp.x * 8.3 + qp.y * 5.7) * 0.5 + sin(qp.x * 17.1 - qp.y * 11.9) * 0.22) * 0.07 * wobAmt;
 
     /* 几何用二次 smooth-min 把十字口磨圆。
        硬 min 的等值线在 45° 中线上拐硬弯，法线在那儿折一下，会长出一排"拉链"齿；
@@ -208,20 +303,56 @@ export const PATTERN_GLSL = /* glsl */ `
     float gpx = max(fwidth(dC0), 1e-6);
     float gLod = smoothstep(0.7, 1.8, seam / gpx);
     gradQ = (1.5707963 * H / W) * sin(3.14159265 * pt) * gd * (uPatAmt * gLod);
+    /* 换过轴就要把梯度换回真实 q 空间：qp = q.yx 是个转置，
+       ∂/∂q = (∂/∂qp.y, ∂/∂qp.x)，所以分量交换、不用取负。 */
+    if (uPatRot > 0.5) gradQ = gradQ.yx;
 
     cover *= uPatAmt;
     halo *= uPatAmt;
     tint = mix(1.0, tint, uPatAmt);
+
+    /* ── 每格的随机镜像 / 随机转向（legacy 的 uPatMir / uPatRot4）────────
+       缝是格边，镜像/转向之后仍然落在同一条缝上 —— 所以这两个开关**不动缝**，
+       只把"基底纹理在本格内的采样坐标"挪一下：相邻几块板的木纹不再一模一样。
+       绕格心做：格心必须在这里算，板条有错缝偏移，外面自己 floor(q / cell)
+       会算出跨了两块板的中心，绕那个点翻转，缝两边直接错半块。
+       位移最后换回真实 q 空间（qp = q.yx 的转置），调用方直接加在基底 uv 上。 */
+    poseDq = vec2(0.0);
+    if (uPatAmt > 0.001 && (uPatMir > 0.5 || uPatRot4 > 0.5)) {
+      vec2 pv = qp - vec2((cx + 0.5) * len - off, (ry + 0.5) * wid);
+      vec2 pr = pv;
+      if (uPatMir > 0.5) {
+        /* 三选一：翻 x / 翻 y / 两轴都翻。随机数只跟格号有关 → 整格一个姿态 */
+        float pm = floor(h3dHash(vec2(cx, ry) + vec2(11.7, 5.3), 3.0) * 3.0);
+        vec2 mfl = vec2((pm < 0.5 || pm > 1.5) ? -1.0 : 1.0, pm > 0.5 ? -1.0 : 1.0);
+        pr = pr * mfl;
+      }
+      if (uPatRot4 > 0.5) {
+        /* 0 / 90 / 180 / 270 四选一。只对方形格成立（转 90° 尺寸才守恒），
+           这一点由调用方在写 uniform 时按格子是否为正方形把关。 */
+        float pk = floor(h3dHash(vec2(cx, ry) + vec2(2.9, 7.1), 4.0) * 4.0);
+        vec2 pr0 = pr;
+        if (pk > 0.5 && pk < 1.5) pr = vec2(pr0.y, -pr0.x);
+        else if (pk > 1.5 && pk < 2.5) pr = -pr0;
+        else if (pk > 2.5) pr = vec2(-pr0.y, pr0.x);
+      }
+      poseDq = pr - pv;
+      if (uPatRot > 0.5) poseDq = poseDq.yx;
+    }
   }
 `;
 
 export interface PatternUniforms {
   uPatCell: { value: Vector2 };
   uPatP: { value: Vector4 };
+  uPatRows: { value: number };
   uPatTint: { value: number };
   uPatColor: { value: Color };
   uPatAmt: { value: number };
   uPatKind: { value: number };
+  uPatRot: { value: number };
+  uPatMir: { value: number };
+  uPatRot4: { value: number };
 }
 
 const KIND_CODE: Record<NormalizedPattern['kind'], number> = {
@@ -234,10 +365,18 @@ export function writePatternUniforms(
 ): void {
   u.uPatCell.value.set(p.cell[0], p.cell[1]);
   u.uPatP.value.set(p.offset, p.jitter, p.seam, p.depth);
+  u.uPatRows.value = p.rows;
   u.uPatTint.value = p.tint;
   u.uPatColor.value.set(p.color);
   u.uPatAmt.value = clampNum(amount, 0, 1);
   u.uPatKind.value = KIND_CODE[p.kind] ?? 0;
+  u.uPatRot.value = p.rotate ? 1 : 0;
+  u.uPatMir.value = p.mirror ? 1 : 0;
+  /* 随机转向只对正方形格成立：非方形格转 90° 尺寸不守恒，基底会被拉变形。
+     UI 只给方砖这个开关，但 API 是公开的 —— 在这里把关，别让调用者
+     传一个 rotate4 就把板条拧成斜的。 */
+  const square = Math.abs(p.cell[0] - p.cell[1]) <= p.cell[0] * 0.02;
+  u.uPatRot4.value = p.rotate4 && square ? 1 : 0;
 }
 
 export function patternUniforms(p: NormalizedPattern | null, amount = 1): PatternUniforms | null {
@@ -245,10 +384,14 @@ export function patternUniforms(p: NormalizedPattern | null, amount = 1): Patter
   const u: PatternUniforms = {
     uPatCell: { value: new Vector2() },
     uPatP: { value: new Vector4() },
+    uPatRows: { value: p.rows },
     uPatTint: { value: p.tint },
     uPatColor: { value: new Color() },
     uPatAmt: { value: amount },
     uPatKind: { value: KIND_CODE[p.kind] ?? 0 },
+    uPatRot: { value: p.rotate ? 1 : 0 },
+    uPatMir: { value: p.mirror ? 1 : 0 },
+    uPatRot4: { value: 0 },
   };
   writePatternUniforms(u, p, amount);
   return u;

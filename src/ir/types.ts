@@ -91,16 +91,24 @@ export interface IRPattern {
   tint?: number;
   /** 缝色（一般是深色，缝是填进去的胶/灰） */
   color?: string | number;
+  /** 整层转 90°（只转纹样，不转基底） */
+  rotate?: boolean;
+  /** 每格随机镜像（翻 x / 翻 y / 双轴） */
+  mirror?: boolean;
+  /** 每格随机转 0/90/180/270（只对方形格有效） */
+  rotate4?: boolean;
 }
 
 export interface IRMaterial {
   /** 内建质感 id；缺省 'generic' */
   base?: SurfaceBase;
   /**
-   * 世界空间细节层（所有材质都吃得到的那种"表面颗粒"）。
-   * - `scale`：每米多少个噪声周期。涂料 22 / 木 30 / 石 26 / 地毯 85
-   * - `amount`：强度，0 = 关
-   * - `aspect`：各向异性，木纹沿板长方向拉成丝而不是圆斑
+   * 世界空间细节层（整体凹凸，"表面颗粒"那种糙）。
+   * **不写 = 用基底类别的预设**（木是 scene 那套拉长的丝状噪声，石 / 金属 / 涂料
+   * 共用同一套等向砂粒，织物与透明没有这一层）；写了就**逐项覆盖**，没写的项继续吃预设。
+   * - `scale`：每米多少个噪声周期（木预设 30 / 其它 24）
+   * - `amount`：强度，0 = 关（想关掉必须显式写 0）
+   * - `aspect`：各向异性，木纹沿板长方向拉成丝而不是圆斑（木预设 `[0.2,1,1]`）
    */
   bump?: {
     scale?: number;
@@ -112,28 +120,46 @@ export interface IRMaterial {
   /** 拼缝层（板条 / 方砖）。不给 = 不拼，就是这一块料铺满 */
   pattern?: IRPattern | null;
   /**
-   * 整体凹凸层（§8.8 的 `unevennessNormalTexture*`）：世界空间噪声，三档旋钮。
-   * 它是 `bump`（内部频率）的产品化别名，不是第二层 —— `scale` 是倍率，
-   * `rotation` 是绕竖直轴的旋转角（度），`amount` 是强度倍率。
+   * 整体凹凸层（§8.8 的 `unevennessNormalTexture*`）：世界空间噪声，三档旋钮
+   * （缩放 / 旋转 / 强度）。它是 `bump`（内部频率）的产品化别名，不是第二层。
    */
   unevenness?: {
     /** 0~4，倍率：乘在基底的凹凸频率上 */
     scale?: number;
-    /** 0~360，度 */
-    rotation?: number;
+    /**
+     * 绕竖直轴转 90°（`true`）/ 不转（`false`，缺省）。
+     * 它只用来把木纹的丝状方向转过来 —— 噪声体转 37° 还是噪声，所以不给滑杆。
+     * 旧字段 `rotation`（0~360 度）仍然接受，按最近的 90° 折算。
+     */
+    rotate90?: boolean;
     /** 0~4，倍率：乘在 bump.amount 上 */
     amount?: number;
   } | null;
   /**
    * 纹样层（§8.8 的 `overlayTexture*`）：UV 空间的印花样，和 `pattern` 共用一条通道。
    * - `texture`：'none' | 'stripe' | 'checker' | 'plank' | 'tile'
-   * - `scale`：0.1~5，格子倍率（乘在按 kind 取的缺省格子上）
    * - `strength`：0~100，百分比（0 = 看不出）
+   * - `rotate` / `mirror` / `rotate4`：姿态开关（整层 90° / 每格镜像 / 每格转向）；
+   *   和 `pattern` 里的同名项是同一件事，写哪边都行。
    */
   overlay?: {
     texture?: 'none' | 'stripe' | 'checker' | 'plank' | 'tile';
-    scale?: number;
     strength?: number;
+    /** 逐项工艺量（对应 legacy 面板的"纹 · xx"）：只有写了的才覆盖出厂值。
+     *  每种纹样只认其中一部分 —— 板条认板长/板宽/错缝，方砖只认砖边，条纹只认条带宽。 */
+    seam?: number;
+    depth?: number;
+    tint?: number;
+    color?: string | number;
+    length?: number;
+    width?: number;
+    band?: number;
+    stagger?: 'random' | 'rows';
+    rows?: number;
+    dist?: number;
+    rotate?: boolean;
+    mirror?: boolean;
+    rotate4?: boolean;
   } | null;
   /** 颜色贴图 id */
   map?: string | null;

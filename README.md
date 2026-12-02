@@ -52,7 +52,7 @@
 | 金属 / 透明 | `metal` · `glass` |
 | 兜底 | `generic`（只有颗粒，给"调用者自己带贴图/纯色"用） |
 
-每个内置材质**能调什么**由 [`docs/architecture.md` §8.8](docs/architecture.md) 的六类 × 27 项
+每个内置材质**能调什么**由 [`docs/architecture.md` §8.8](docs/architecture.md) 的六类 × 29 项
 「有/无」矩阵决定，由库自己报出来（调用者不要抄表）：
 
 ```js

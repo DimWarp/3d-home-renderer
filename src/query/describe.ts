@@ -13,8 +13,8 @@ import {
   BASES, BASE_ALIASES, resolveBase, type BaseDef, type MaterialCategory,
 } from '../materials/surface/bases.js';
 import {
-  materialParamsFor, materialParamMatrix, FILE_MATERIAL_PARAMS, categoryOf,
-  type MaterialParamSchema,
+  materialParamsFor, materialParamMatrix, FILE_MATERIAL_PARAMS, OVERLAY_PARAMS,
+  categoryOf, type MaterialParamSchema,
 } from '../materials/params.js';
 import { OVERLAY_DEFAULT } from '../materials/pattern.js';
 
@@ -65,7 +65,7 @@ export interface DescribeResult {
   baseCategory: Record<string, MaterialCategory>;
   /**
    * 每个基底的**内部**默认值（内核参数 / 配色 / 一块料多大）。
-   * 它不是对外可调的旋钮 —— 对外的那套是 `materialParams`（§8.8 的 27 项）。
+   * 它不是对外可调的旋钮 —— 对外的那套是 `materialParams`（§8.8 的 29 项）。
    */
   baseParams: Record<string, BaseParams>;
   /**
@@ -81,6 +81,13 @@ export interface DescribeResult {
    */
   fileMaterialParams: MaterialParamSchema[];
   /**
+   * 纹样层**逐项**参数面，按纹样种类各一份（对应 legacy 面板里的「纹 · xx」）。
+   * 面板选了什么种类就渲染哪一份 —— 板条才有"错位行数"，方砖才有"砖边"；
+   * 全塞一张表会出现"拖着没反应"的滑杆，看着像控件坏了。
+   * 每一项的 `ir` 就是 `patch({op:'materialParams'})` 的字段名（`overlaySeam` 等）。
+   */
+  overlayParams: Record<string, MaterialParamSchema[]>;
+  /**
    * 四种纹样（`overlayTexture` 的下拉值）的**出厂工艺参数**：格子 / 缝宽 / 缝深 /
    * 块间色差 / 缝色。给两件事用：UI 拿它把老场景里手写的 `pattern` 反推成
    * "缩放几倍"（`pattern.cell ÷ 出厂格子`），以及审查"这条缝是从哪来的"。
@@ -94,12 +101,19 @@ export interface DescribeResult {
 /** 一种纹样的出厂工艺参数（米制） */
 export interface OverlayDefault {
   cell: [number, number];
-  offset: number;
-  jitter: number;
+  /** 缝宽（米）/ 缝深 / 每块色差 / 缝色 */
   seam: number;
   depth: number;
   tint: number;
   color: string;
+  /** 错缝规则与它的两个量（板条用；其它纹样给的是"不出错"的中性值） */
+  stagger: 'random' | 'rows';
+  rows: number;
+  dist: number;
+  /** 姿态开关的出厂状态（目前全关） */
+  rotate: boolean;
+  mirror: boolean;
+  rotate4: boolean;
 }
 
 export interface BaseParams {
@@ -333,6 +347,7 @@ export function describeRenderer(
     materialParams,
     materialParamMatrix: materialParamMatrix(),
     fileMaterialParams: FILE_MATERIAL_PARAMS,
+    overlayParams: OVERLAY_PARAMS,
     overlayDefault: Object.fromEntries(Object.entries(OVERLAY_DEFAULT).map(([k, d]) => [
       k, { ...d, cell: [...d.cell] as [number, number] },
     ])),

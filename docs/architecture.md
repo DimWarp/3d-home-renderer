@@ -276,7 +276,7 @@ lib.describe() → {
      不是对外旋钮。 */
   materialParams: {
     oak: [ /* color, roughness, textureScale/Rotation, normalScale,
-             unevenness{Scale,Rotation,Amount}, overlay{Texture,Scale,Strength},
+             unevenness{Scale,Rotate90,Amount}, overlay{Texture,Scale,Strength},
              clearcoat(+Roughness), sheen(+Color/Roughness), specular(+Color) */ ],
     boucle: [ /* 同上，但没有 clearcoat —— 织物不清漆 */ ],
     glass: [ /* transmission/thickness/attenuationColor/ior + specular；没有贴图旋转 */ ],
@@ -737,13 +737,26 @@ CPU/GPU——GPU 查询还有驱动开销），`stats.frame` 读到全零、`sta
 >    每个内核自带的四个工艺参数（年轮数 / 扭曲 / 导管孔 / 基准粗糙……）**不进参数面**，
 >    只作为基底内部缺省；对外就是下面这张表。
 > 2. **`unevennessNormalTexture*`** = §8.1 的 detail/bump 层，IR 字段名是
->    `material.unevenness.{scale,rotation,amount}`：`scale` 是频率倍率、`rotation` 绕
->    竖直轴转噪声体（度）、`amount` 是强度倍率；`material.bump` 仍是"每米多少周期"的
->    内部频率，两者是倍数关系，不是两层。
+>    `material.unevenness.{scale,rotate90,amount}`：`scale` 是频率倍率、`rotate90` 是
+>    "绕竖直轴转 90°"勾选（旧字段 `rotation` 度数仍接受，按最近的 90° 折算）、
+>    `amount` 是强度倍率；`material.bump` 仍是"每米多少周期"的内部频率，两者是倍数关系，
+>    不是两层。
 > 3. **`overlayTexture*` = 拼缝/纹样层**（§4 的 `pattern` 通道扩展成四种：板条 / 方砖 /
->    条纹 / 方格）。`overlayTexture` 是下拉值、`overlayScale` 乘在按 kind 取的出厂格子上、
->    `overlayStrength` 是 0~100% 的 `uPatAmt`。这一层**在有基底时始终注入**
->    （`uPatAmt=0` 不生效），所以"从无到有"只写 uniform，不重编译 —— 与 legacy 的做法一致。
+>    条纹 / 方格）。`overlayTexture` 是下拉值、`overlayStrength` 是 0~100% 的 `uPatAmt`。
+>    原来的「纹样缩放」**已删除**（固定 1.0）：格子由 `overlayLength/Width/Band` 按米直接给，
+>    再叠一层整体倍率只会和"改板长"互相覆盖。空出来的位置是「旋转 90°」。
+>    这一层**在有基底时始终注入**（`uPatAmt=0` 不生效），所以"从无到有"只写 uniform、不重编译。
+>    **逐项参数照 legacy 的面板给**（`describe().overlayParams[种类]`）：板条有板长 / 板宽 /
+>    缝宽 / 缝深 / 缝色 / 每块色差 / 错位方式（随机或每 N 行循环）/ 错位行数 / 错位距离；
+>    方砖只有砖边 + 缝的四个量（齐缝，没有错位）；条纹是条带宽 + 线宽 + 明暗差；
+>    方格是边长 + 缝 + 棋盘色差。**按种类各给一份**，不是一张大表 —— 全塞进去的话
+>    方砖上会挂着"板长/错位行数"，拖了没反应，和控件坏了长得一样（legacy 的注释也写过这条）。
+>    **姿态开关**（照 legacy 面板的「纹 · 旋转 90° / 随机镜像 / 随机转向」，默认全关）：
+>    `overlayRotate` 整层转 90°（只转纹样、不转基底，板条换方向用）；
+>    `overlayMirror` 每格随机镜像（翻 x / 翻 y / 双轴，板条这种窄条也能用）；
+>    `overlayRotate4` 每格随机转 0/90/180/270，**只对正方形格生效**（窄条转 90° 尺寸不守恒）。
+>    实现上它们是"挪基底纹理在本格内的采样坐标"——缝是格边，镜像/转向后仍落在原处，
+>    所以动的只有基底纹理；三张贴图（颜色 / 粗糙度 / 法线）共用同一个位移。
 >    **工艺量只有一份**：格子 / 缝宽 / 缝深 / 块间色差 / 缝色 全在 `materials/pattern.ts`
 >    的 `OVERLAY_DEFAULT` 里，`normalize`（场景 JSON 的 `overlay`）与 `patch`（面板换纹样）
 >    都从它取。换纹样**必须整套写**（`uPatP` / `uPatTint` / `uPatColor` 一起）——
@@ -768,10 +781,16 @@ CPU/GPU——GPU 查询还有驱动开销），`stats.frame` 读到全零、`sta
 >    所以要自己按"缝有几个像素宽"收掉（`gLod`），否则远景地板会闪。
 >    另外 `vH3dWPos` 必须乘 `instanceMatrix` / `batchingMatrix`（three 到
 >    `project_vertex` 才乘）：漏了它，合批实例的世界坐标是错的，切基会集体歪。
-> 4. **`textureScale/Rotation` 作用在"整个 UV"上**（§8.5.1 的口径不变：没给 size 仍是
->    一张图铺满 0~1）。语义是 legacy 材质面板那根"尺度"滑杆：
->    - 程序化基底与拼缝/纹样层共用一条 UV，所以**缩放/旋转连板条、方砖一起动**
->      （顶点里做一次：绕 UV 0.5 中心转，再乘 `uvMeters × scale`）；
+> 4. **`textureScale/Rotation` 只作用在"基底与贴图"那条 UV 上**（§8.5.1 的口径不变：
+>    没给 size 仍是一张图铺满 0~1）。语义是 legacy 材质面板那根"尺度"滑杆：
+>    - **缩放不连累纹样层**：顶点里出两条 uv —— `vUvM`（基底 / 烘焙贴图，乘
+>      `uvMeters × scale`）与 `vUvP`（拼缝 / 纹样，只乘 `uvMeters`）。板长 1.9m、
+>      砖边 0.6m 是**施工尺寸**，拖一下贴图缩放就把地板拼成 3.8m 的板（或反过来）
+>      是错的；花纹想多大是贴图自己的事。
+>    - **旋转连纹样一起转**：语义是"整块料在转"（`textureRotation`），缝当然跟着转。
+>      两者共用一个旋转矩阵，只是缩放那一项分开乘。
+>    - 纹样层镜像/转向产生的"基底采样位移"是纹样 q 空间的，加到吃过缩放的 `vUvM`
+>      上要补一次 `× uTexScale`；法线的切基也要用 `vUvP` 反解（`gradQ` 是对纹样 q 求的）。
 >    - 调用者自带的贴图（map/normal/orm/ao/emissive）克隆一张 `Texture` 共享 source，
 >      改 repeat/rotation；放回 1/0 时还原成原来那张，不重建材质、不重编译。
 > 5. **物理属性走 `MeshPhysicalMaterial` 直映射**。内建材质（有基底的）**一律**是 physical：
@@ -800,11 +819,13 @@ CPU/GPU——GPU 查询还有驱动开销），`stats.frame` 读到全零、`sta
 | 贴图缩放 | | 材质贴图缩放比例 | `textureScale` | float（拖动条） | 0.00–4.00 | 有 | 有 | 有 | 有 | 有 | |
 | 贴图旋转 | | 与 normalTexture 一同旋转 | `textureRotation` | float（拖动条） | 0.00–360.00 | 有 | 有 | 有 | 有 | 有 | |
 | 法线贴图强度 | 细节凹凸强度 | 与贴图绑定的法线贴图（模拟凹凸）强度 | `normalTexture` | float（拖动条） | 0.00–4.00 | 有 | 有 | 有 | 有 | 有 | |
-| 凹凸法线贴图叠加层缩放 | 整体凹凸缩放 | 材质额外叠加一层整体（低频、柔和）的法线贴图，如木纹的拉长凹凸、石料的整体凹凸起伏。每个材质独立 | `unevennessNormalTextureScale` | float（拖动条） | 0.00–4.00 | 有 | 有 | 有 | 有 | 有 | 有 |
-| 凹凸法线贴图叠加层旋转 | 整体凹凸旋转 | | `unevennessNormalTextureRotation` | float（拖动条） | 0.00–360.00 | 有 | 有 | 有 | 有 | 有 | 有 |
-| 凹凸法线贴图叠加层强度 | 整体凹凸强度 | | `unevennessNormalTexture` | float（拖动条） | 0.00–4.00 | 有 | 有 | 有 | 有 | 有 | 有 |
+| 凹凸法线贴图叠加层缩放 | 整体凹凸缩放 | 乘在世界空间噪声的频率上；预设按类别给（木 30 周期/米、其它 24 周期/米） | `unevennessNormalTextureScale` | float（拖动条） | 0.00–4.00 | 有 | 有 | 有 | | 有 | |
+| 凹凸法线贴图叠加层旋转 | 整体凹凸旋转 90° | 绕竖直轴把噪声体转 90°：木纹的丝状方向随之换向。只给 0° / 90° —— 噪声体转 37° 还是噪声，中间角度没有物理含义（原来那根 0~360° 滑杆已删；旧 IR 的 `rotation` 按最近的 90° 折算） | `unevennessNormalTextureRotation` | bool（勾选） | 开 / 关 | 有 | 有 | 有 | | 有 | |
+| 凹凸法线贴图叠加层强度 | 整体凹凸强度 | 倍率：1 = 该类别出厂强度（木 .16 / 其它 .12） | `unevennessNormalTexture` | float（拖动条） | 0.00–4.00 | 有 | 有 | 有 | | 有 | |
 | 纹样贴图叠加层 | 纹样 | 再叠加一层贴图和法线，用于模拟织物表面印花（方格、条纹）以及地板拼缝（方形、板条） | `overlayTexture` | list（下拉框） | [无, …] | 有 | 有 | 有 | 有 | 有 | 有 |
-| 纹样贴图叠加层缩放 | 纹样缩放 | | `overlayTextureScale` | float（拖动条） | 0.10–5.00 | 有 | 有 | 有 | 有 | 有 | 有 |
+| 纹样贴图叠加层旋转 | 旋转 90° | 整层转 90°（只转纹样、不转基底）：板条换方向、条纹改竖条 | `overlayTextureRotate` | bool（勾选） | 开 / 关 | 有 | 有 | 有 | 有 | 有 | 有 |
+| 纹样随机镜像 | 随机镜像 | 每格随机翻 x / 翻 y / 双轴，打散基底纹理的平铺重复（板条 / 方砖） | `overlayTextureMirror` | bool（勾选） | 开 / 关 | 有 | 有 | 有 | 有 | 有 | 有 |
+| 纹样随机旋转 | 随机旋转 | 每格随机转 0/90/180/270，只对正方形格（方砖）生效 | `overlayTextureRotate4` | bool（勾选） | 开 / 关 | 有 | 有 | 有 | 有 | 有 | 有 |
 | 纹样贴图叠加层强度 | 纹样强度 | | `overlayTextureStrength` | float（拖动条） | 0.00–100.00 | 有 | 有 | 有 | 有 | 有 | 有 |
 | 清漆 | | 物体表面覆盖的一层透明涂层 | `clearcoat` | float（拖动条） | 0.00–1.00 | 有 | 有 | 有 | | 有 | |
 | 清漆粗糙度 | | 值越低涂层越光滑反射越锐利；越高越模糊，像哑光清漆或磨砂涂层。只影响涂层自身的反射，与物体厚度无关 | `clearcoatRoughness` | float（拖动条） | 0.00–1.00 | 有 | 有 | 有 | | 有 | |
@@ -827,7 +848,7 @@ CPU/GPU——GPU 查询还有驱动开销），`stats.frame` 读到全零、`sta
 | 直接映射 `MeshPhysicalMaterial` | `baseColor`→`color`、`metallic`、`roughness`、`clearcoat(+Roughness)`、`sheen(+Color/Roughness)`、`anisotropy(+Rotation)`、`specularIntensity/Color`、`transmission`、`thickness`、`attenuationColor`、`ior` | 就是 three 的同名属性，改值 = uniform |
 | 自发光 | `emissive`/`emissiveColor` | 已有（`pbr.emissive.color/intensity`，窗光板在用），注意 >1 只在 bloom 开时有意义 |
 | 第一层贴图 | `textureScale/Rotation`、`normalTexture` | §8.5.1 贴图槽的 `repeat/rotation` 与 `normalScale`。**口径要并**：贴图槽现在用 `texture.size`（米制，缺省 0~1 不平铺），此处是直接倍率 —— 落地时 `textureScale` 是在 `size` 语义之上的乘数，还是取代它，实现前必须定死并写进 §8.5.1 |
-| 整体凹凸 | `unevennessNormalTexture*` | §8.1 的 **detail/bump 层**（世界空间、低频）——同一层换了个更产品化的名字，IR 里 `bump` 与这组字段是别名关系，不能变成两层 |
+| 整体凹凸 | `unevennessNormalTexture*` | §8.1 的 **detail/bump 层**（世界空间、低频）——同一层换了个更产品化的名字，IR 里 `bump` 与这组字段是别名关系，不能变成两层。**缺省值按类别给**（`materials/surface/bases.ts` 的 `detailPreset`）：木用 scene 那套拉长的丝状噪声（30/m、.16、aspect `[0.2,1,1]`），石 / 金属 / 涂料共用同一套等向砂粒（24/m、.12）；IR 写了 `bump` 就逐项覆盖，没写的项继续吃预设。**织物与透明没有这一层**：织物的起伏是基底内核自己的高频结构（跟着布纹走，不该跟着世界坐标走），透明要么光要么磨砂（走 roughness）。 |
 | 纹样 | `overlayTexture(+Scale/Strength)` | **新增的第三层**：UV 空间叠层（印花/拼缝），与基底 `surface`（程序化图案）正交可叠加。法线随之注入；`Strength` 0–100 是不透明度百分比 |
 
 **三条实现红线**：
@@ -842,8 +863,9 @@ CPU/GPU——GPU 查询还有驱动开销），`stats.frame` 读到全零、`sta
    （`describe()` 返回每个材质可用的参数键），调用者的面板只负责渲染。
 3. **颜色进 IR 是 sRGB 十六进制，落 uniform 前转 linear**（与现有 `pbr.color` 同口径）；
    所有数值补丁走 `patch({op:'materialParams'})`，是否触发重编译由现有
-   `affects:'recompile'` 分类决定。**实测结论**：纹样层的四条（种类/缩放/强度）都是
-   `uniform` —— 这一层在有基底时始终注入，换种类只是把 `uPat*` 整套重写一遍，不重编译。
+   `affects:'recompile'` 分类决定。**实测结论**：纹样层的全部项（种类/强度/逐项工艺量/
+   旋转与镜像开关）都是 `uniform` —— 这一层在有基底时始终注入，换种类只是把 `uPat*`
+   整套重写一遍，不重编译。
 
 **六类基底与 IR `base` id 的对应**（初稿，落地时随基底表一起冻结）：木/石走程序化基底
 （`oak` 等 + `generic`）；金属/织物/涂料以 `generic` + 参数为主；透明走 `base:'glass'`。

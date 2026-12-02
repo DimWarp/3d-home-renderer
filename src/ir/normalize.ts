@@ -8,7 +8,10 @@
  *   3. **幂等**。同一份 IR 归一化两次结果相同，方便调用者反复 setScene。
  */
 import type { AnimationClip, Object3D } from 'three';
-import { isOverlayKind, overlayPattern, type OverlayKind } from '../materials/pattern.js';
+import {
+  isOverlayKind, overlayPattern, type OverlayKind, type OverlayTuning,
+} from '../materials/pattern.js';
+import { resolveBase } from '../materials/surface/bases.js';
 import type {
   IR, IRAsset, IRItem, IRLight, IRLights, IRMaterial, LengthUnit, UpAxis,
 } from './types.js';
@@ -47,12 +50,22 @@ export interface NormalizedAsset {
 export interface NormalizedPattern {
   kind: 'plank' | 'tile' | 'stripe' | 'checker';
   cell: [number, number];
+  /** 规则错缝：一个周期累计错开几个板长（legacy 的 sdist，0~1） */
   offset: number;
+  /** 随机错缝的幅度（0 = 走规则错缝；1 = 每行独立取满一个板长） */
   jitter: number;
+  /** 规则错缝的周期行数（每 rows 行循环一次） */
+  rows: number;
   seam: number;
   depth: number;
   tint: number;
   color: string | number;
+  /** 整层转 90°（只转纹样，不转基底） */
+  rotate: boolean;
+  /** 每格随机镜像（翻 x / 翻 y / 双轴） */
+  mirror: boolean;
+  /** 每格随机转 0/90/180/270（只对方形格有效） */
+  rotate4: boolean;
 }
 
 /**
@@ -60,7 +73,7 @@ export interface NormalizedPattern {
  *
  * 为什么单独存一个字段：IR 里有两条通到同一个 shader 层的路，`pattern`
  * （工艺级：cell/offset/jitter/seam/tint 全手写）和 `overlay`（产品级：一个下拉
- * + 缩放 + 强度）。面板只编辑产品级那一份，要是它只认 `overlay` 字段，
+ * + 强度 + 逐项工艺量）。面板只编辑产品级那一份，要是它只认 `overlay` 字段，
  * 老场景里写了 `pattern` 的料就会显示"无纹样"而画面明明有缝 —— 这类
  * "面板说没有、画面却有"的错位比功能缺失更难查。
  * 所以归一化时统一折成 `overlay`：有 `overlay` 用 `overlay`，没有就按
@@ -68,16 +81,41 @@ export interface NormalizedPattern {
  */
 export interface NormalizedOverlay {
   texture: 'none' | OverlayKind;
-  /** 乘在出厂格子上的倍率；`pattern` 反推出来的记 1 */
-  scale: number;
   /** 0~100，与 §8.8 的「纹样强度」同口径 */
   strength: number;
+  /* ── 逐项工艺量：**只有手调过的才有这个键** ────────────────────────
+     没写的项由 `overlayPattern` 按种类的出厂值补，面板据此显示"没调过"。
+     全部存在这里（而不是只留在 shader uniform 里），是因为序列化要跟着走：
+     "调完缝宽再存盘"必须能读回同一条缝。 */
+  seam?: number;
+  depth?: number;
+  tint?: number;
+  color?: string | number;
+  length?: number;
+  width?: number;
+  band?: number;
+  stagger?: 'random' | 'rows';
+  rows?: number;
+  dist?: number;
+  /** 整层转 90° / 每格随机镜像 / 每格随机转向（默认都不开） */
+  rotate?: boolean;
+  mirror?: boolean;
+  rotate4?: boolean;
 }
 
 export interface NormalizedMaterial {
   id: string;
   base: string;
   bump: { scale: number; amount: number; aspect: [number, number, number] };
+  /**
+   * `bump` 里哪几项是**调用者写过的**。
+   *
+   * 整体凹凸有类别预设（`bases.ts` 的 detailPreset：木是拉长的丝状噪声，石/金属/涂料
+   * 是同一套等向砂粒，织物没有），缺省值由基底决定 —— 所以"没写"和"写了 0"必须能分开：
+   * 前者落到预设，后者是真的要关掉。逐项记，是因为常见写法是只给 `scale`/`amount`，
+   * 让 `aspect` 继续吃预设（木的拉长不该被一次"调细一点"顺手抹掉）。
+   */
+  bumpExplicit: { scale: boolean; amount: boolean; aspect: boolean };
   surface: {
     size: [number, number] | null;
     colors: (string | number)[];
@@ -90,7 +128,7 @@ export interface NormalizedMaterial {
   /** 纹样层的产品化状态：null = 没有这一层 */
   overlay: NormalizedOverlay | null;
   /** 整体凹凸层（§8.8 unevenness*）：null = 用基底缺省 */
-  unevenness: { scale: number | null; rotation: number | null; amount: number | null };
+  unevenness: { scale: number | null; rotate90: boolean; amount: number | null };
   /** 物理属性（null = 用基底缺省 / three 缺省） */
   physical: {
     clearcoat: number | null;
@@ -261,11 +299,12 @@ export const DEFAULT_MATERIAL = (id: string): NormalizedMaterial => ({
   id,
   base: 'generic',
   bump: { scale: 22, amount: 0, aspect: [1, 1, 1] },
+  bumpExplicit: { scale: false, amount: false, aspect: false },
   surface: null,
   pattern: null,
   patternAmount: 0,
   overlay: null,
-  unevenness: { scale: null, rotation: null, amount: null },
+  unevenness: { scale: null, rotate90: false, amount: null },
   physical: {
     clearcoat: null, clearcoatRoughness: null, sheen: null, sheenColor: null, sheenRoughness: null,
     anisotropy: null, anisotropyRotation: null, specularIntensity: null, specularColor: null,
@@ -309,11 +348,22 @@ export function normalizeMaterial(
   m.base = typeof raw.base === 'string' ? raw.base : 'generic';
   if (isObj(raw.bump)) {
     const asp = Array.isArray(raw.bump.aspect) ? num3(raw.bump.aspect) : null;
+    const numOr = (v: unknown): number | null =>
+      (typeof v === 'number' && Number.isFinite(v) ? v : null);
+    const sc = numOr(raw.bump.scale);
+    const amt = numOr(raw.bump.amount);
     m.bump = {
-      scale: Math.max(0, num(raw.bump.scale, 22)),
-      amount: Math.min(1, Math.max(0, num(raw.bump.amount, 0.15))),
+      scale: sc !== null ? Math.max(0, sc) : 22,
+      amount: amt !== null ? Math.min(1, Math.max(0, amt)) : 0.15,
       aspect: asp ? [Math.max(asp[0], 0.01), Math.max(asp[1], 0.01), Math.max(asp[2], 0.01)] : [1, 1, 1],
     };
+    m.bumpExplicit = { scale: sc !== null, amount: amt !== null, aspect: asp !== null };
+  }
+  /* 织物没有整体凹凸层（见 `bases.ts` 的 detailPreset）：写了也不会生效，
+     说一句，别让调用者调完发现画面没反应。 */
+  if (m.bump.amount > 0 && resolveBase(m.base)?.category === 'fabric') {
+    warn('MAT_BUMP_IGNORED', `materials.${id}.bump`,
+      '织物类材质不再有整体凹凸（世界空间噪声层），bump 已忽略');
   }
   if (isObj(raw.surface)) {
     const sf = raw.surface;
@@ -346,17 +396,21 @@ export function normalizeMaterial(
       m.pattern = {
         kind,
         cell: cellRaw,
-        offset: clamp01(num(pt.offset, kind === 'tile' ? 0 : 0.5)),
-        jitter: clamp01(num(pt.jitter, kind === 'tile' ? 0 : 0.34)),
+        offset: clamp01(num(pt.offset, kind === 'tile' ? 0 : 1)),
+        jitter: clamp01(num(pt.jitter, kind === 'tile' ? 0 : 1)),
+        rows: Math.max(1, Math.round(num(pt.rows, 2))),
         seam: Math.max(0, num(pt.seam, 0.0055)),
         depth: Math.max(0, Math.min(1, num(pt.depth, 0.58))),
         tint: clamp01(num(pt.tint, 0)),
         color: typeof pt.color === 'string' || typeof pt.color === 'number' ? pt.color : '#2a1a0e',
+        rotate: pt.rotate === true,
+        mirror: pt.mirror === true,
+        rotate4: pt.rotate4 === true,
       };
     }
   }
   /* 纹样层（§8.8 overlayTexture*）：和 pattern 共用一条通道。
-     overlay 给了就按它重建（格子在按 kind 的缺省值上乘 scale），
+     overlay 给了就按它重建（格子用逐项长度或该 kind 的出厂值，固定 1.0 倍率），
      pattern 单独给就原样用；两个都给时 overlay 说了算 —— 它是产品化的那套字段。 */
   if (isObj(raw.overlay)) {
     const ov = raw.overlay;
@@ -364,12 +418,28 @@ export function normalizeMaterial(
     if (KIND === 'none' || KIND == null) {
       m.pattern = null;
       m.patternAmount = 0;
-      m.overlay = { texture: 'none', scale: 1, strength: 0 };
+      m.overlay = { texture: 'none', strength: 0 };
     } else if (isOverlayKind(KIND)) {
-      const sc = Math.min(5, Math.max(0.1, num(ov.scale, 1)));
-      m.pattern = overlayPattern(KIND, sc);
+      /* 逐项手调值：只有写了的才进 tune，其余走出厂值 —— 这样"没调过"和
+         "调回了出厂值"在 JSON 里是两种状态，但画面一致（面板也不慌）。 */
+      const tune: OverlayTuning = {};
+      const on = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+      if (on(ov.seam)) tune.seam = Math.min(0.05, Math.max(0.0005, ov.seam));
+      if (on(ov.depth)) tune.depth = clamp01(ov.depth);
+      if (on(ov.tint)) tune.tint = clamp01(ov.tint);
+      if (typeof ov.color === 'string' || typeof ov.color === 'number') tune.color = ov.color;
+      if (on(ov.length)) tune.length = Math.max(0.05, Math.min(4, ov.length));
+      if (on(ov.width)) tune.width = Math.max(0.02, Math.min(1, ov.width));
+      if (on(ov.band)) tune.band = Math.max(0.01, Math.min(1, ov.band));
+      if (ov.stagger === 'random' || ov.stagger === 'rows') tune.stagger = ov.stagger;
+      if (on(ov.rows)) tune.rows = Math.max(1, Math.min(8, Math.round(ov.rows)));
+      if (on(ov.dist)) tune.dist = clamp01(ov.dist);
+      if (ov.rotate === true) tune.rotate = true;
+      if (ov.mirror === true) tune.mirror = true;
+      if (ov.rotate4 === true) tune.rotate4 = true;
+      m.pattern = overlayPattern(KIND, tune);
       m.patternAmount = Math.min(100, Math.max(0, num(ov.strength, 100))) / 100;
-      m.overlay = { texture: KIND, scale: sc, strength: m.patternAmount * 100 };
+      m.overlay = { texture: KIND, strength: m.patternAmount * 100, ...tune };
     } else {
       warn('OVERLAY_BAD', `materials.${id}.overlay.texture`, `未知纹样 ${String(KIND)}，已忽略`);
     }
@@ -377,14 +447,45 @@ export function normalizeMaterial(
     m.patternAmount = 1;
     /* 老场景只写了 pattern（工艺级手写拼缝）：产品化的那一份按它反推 ——
        面板因此能显示"板条/100%"，而不是在有一圈板缝的地板上说"无纹样"。 */
-    m.overlay = { texture: m.pattern.kind, scale: 1, strength: 100 };
+    m.overlay = {
+      texture: m.pattern.kind,
+      strength: 100,
+      /* 逐项值一并带出来：手写过 seam/tint/错缝的料，面板要显示它的真值 ——
+         否则一拖滑杆就从"画面里那条缝"跳到"出厂值"，别处会莫名其妙地变。 */
+      seam: m.pattern.seam,
+      depth: m.pattern.depth,
+      tint: m.pattern.tint,
+      color: m.pattern.color,
+      length: m.pattern.cell[0],
+      width: m.pattern.cell[1],
+      stagger: m.pattern.jitter > 0 ? 'random' : 'rows',
+      rows: m.pattern.rows,
+      /* 随机错缝时 offset 不参与，别把它当"错位距离"露出来（切到规则时会变成齐缝） */
+      ...(m.pattern.jitter > 0 ? {} : { dist: m.pattern.offset }),
+      /* 姿态开关是"关"就不写：JSON 里只留真正打开的那几项 */
+      ...(m.pattern.rotate ? { rotate: true } : {}),
+      ...(m.pattern.mirror ? { mirror: true } : {}),
+      ...(m.pattern.rotate4 ? { rotate4: true } : {}),
+    };
   }
 
-  /* 整体凹凸（§8.8 unevenness*）：只存"调用者说了什么"，缺省在 createMaterial 落 */
+  /* 整体凹凸（§8.8 unevenness*）：只存"调用者说了什么"，缺省在 createMaterial 落。
+     旋转是**勾选项**（0° / 90°），不是滑杆：这一层只用来把木纹的丝状方向转过来，
+     中间角度既没有物理含义、也没人会用（噪声体转 37° 还是噪声）。
+     旧的 `rotation`（度）仍然读，按最近的 90° 折算；不是 90 的整数倍时说一句，
+     否则老场景会"看起来没变/变了"，但没人知道为什么。 */
   if (isObj(raw.unevenness)) {
     const un = raw.unevenness;
     if (typeof un.scale === 'number' && Number.isFinite(un.scale)) m.unevenness.scale = Math.min(4, Math.max(0, un.scale));
-    if (typeof un.rotation === 'number' && Number.isFinite(un.rotation)) m.unevenness.rotation = (un.rotation * Math.PI) / 180;
+    if (typeof un.rotate90 === 'boolean') m.unevenness.rotate90 = un.rotate90;
+    if (typeof un.rotation === 'number' && Number.isFinite(un.rotation)) {
+      const turns = ((Math.round(un.rotation / 90) % 4) + 4) % 4;
+      m.unevenness.rotate90 = turns % 2 === 1;
+      if (Math.abs(un.rotation - Math.round(un.rotation / 90) * 90) > 1e-6) {
+        warn('MAT_ROTATION_SNAPPED', `materials.${id}.unevenness.rotation`,
+          `整体凹凸旋转已改为 90° 勾选，${un.rotation}° 按最近的 90° 折算`);
+      }
+    }
     if (typeof un.amount === 'number' && Number.isFinite(un.amount)) m.unevenness.amount = Math.min(4, Math.max(0, un.amount));
   }
 

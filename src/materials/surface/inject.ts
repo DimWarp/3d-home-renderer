@@ -55,6 +55,12 @@ export interface DetailSpec {
   aspect: [number, number, number];
   /** 整体凹凸旋转（弧度，绕竖直轴转噪声体；§8.8 unevennessNormalTextureRotation） */
   rotation: number;
+  /**
+   * 基准（**未乘** §8.8 的 unevenness 倍率）。
+   * patch 的倍率必须乘在它上面 —— 乘在"已含倍率的值"上，会让"存盘 → 重开 → 再拖"
+   * 把上一次的倍率叠进去（拖两次 2× 得到 4×，而面板上写着 2×）。
+   */
+  base?: { scale: number; amount: number };
 }
 
 export interface Extensions {
@@ -69,8 +75,6 @@ export interface Extensions {
   pattern?: NormalizedPattern | null;
   /** 纹样层强度 0~1（§8.8 overlayStrength/100）。缺省 1 */
   patternAmount?: number;
-  /** 纹样缩放（§8.8 overlayScale）：`patch` 按它把纹样重新算一遍时要用 */
-  patternScale?: number;
   /** 几何 uv 一个单位等于多少米。基底和拼缝层共用 */
   uvMeters?: [number, number];
   /** 这个材质会挂在 InstancedMesh 上：注入 `aSurf`（逐实例粗糙度/金属度乘数） */
@@ -143,9 +147,11 @@ export function applyInstanceParams(mat: MeshStandardMaterial): boolean {
   return true;
 }
 
-/** 纹样层的"空"值：uPatAmt=0 时它算出来 cover=0 / height=0 / tint=1，画面无变化 */
+/** 纹样层的"空"值：uPatAmt=0 时它算出来 cover=0 / gradQ=0 / tint=1，画面无变化 */
 const EMPTY_PATTERN: NormalizedPattern = {
-  kind: 'tile', cell: [1, 1], offset: 0, jitter: 0, seam: 0.001, depth: 0, tint: 0, color: '#000000',
+  kind: 'tile', cell: [1, 1], offset: 0, jitter: 0, rows: 1,
+  seam: 0.001, depth: 0, tint: 0, color: '#000000',
+  rotate: false, mirror: false, rotate4: false,
 };
 
 /** 补齐到 n 个，缺的用最后一个补（和参数表里的写法一致） */
@@ -228,16 +234,42 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
     pattern,
     /** 纹样层是否常驻（有基底就常驻，只是 uPatAmt=0 时不生效，patch 才能直接开） */
     patternReady,
-    /** 当前纹样（patch 换算 overlayScale 时要按 kind 的出厂格子算） */
+    /** 当前纹样（patch 单独改一项时要拿它当基线） */
     overlay: pattern
       ? {
           kind: pattern.kind,
-          scale: Math.max(0.1, Math.min(5, ext.patternScale ?? 1)),
           strength: ext.patternAmount ?? 1,
+          /* 逐项工艺量的快照。**格子就是米制绝对值**（固定 1.0 倍率），
+             所以直接抄 cell —— patch 单独改一项时，其它项才不会悄悄退回出厂值
+             （例如只拖缝宽却把板长从 1.35m 重置回 1.9m）。 */
+          tuning: {
+            /* 条纹只有一个尺寸（沿 v 的周期）→ 记成 band；其它纹样记长宽 */
+            ...(pattern.kind === 'stripe'
+              ? { band: pattern.cell[1] }
+              : { length: pattern.cell[0], width: pattern.cell[1] }),
+            seam: pattern.seam,
+            depth: pattern.depth,
+            tint: pattern.tint,
+            color: pattern.color,
+            stagger: pattern.jitter > 0 ? 'random' as const : 'rows' as const,
+            rows: pattern.rows,
+            /* 随机错缝时 offset 本来就不参与（画面里那个 0 没有意义），不要带进快照 ——
+               否则用户把错位方式切到"规则"，会得到"每行错开 0 个板长"= 齐缝，看不懂。 */
+            ...(pattern.jitter > 0 ? {} : { dist: pattern.offset }),
+            ...(pattern.rotate ? { rotate: true } : {}),
+            ...(pattern.mirror ? { mirror: true } : {}),
+            ...(pattern.rotate4 ? { rotate4: true } : {}),
+          },
         }
       : null,
     /** 整体凹凸的基准频率 / 强度（unevenness* 是它们的倍率） */
-    detail: detail ? { scale: detail.scale, amount: detail.amount } : null,
+    detail: detail
+      ? {
+          scale: detail.scale,
+          amount: detail.amount,
+          base: detail.base ?? { scale: detail.scale, amount: detail.amount },
+        }
+      : null,
   };
 
   mat.onBeforeCompile = (shader) => {
@@ -246,7 +278,9 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
-        '#include <common>\n  varying vec3 vH3dWPos;\n  varying vec2 vUvM;\n  uniform vec2 uUvMeters;\n  uniform float uTexScale;\n  uniform float uTexRot;'
+        '#include <common>\n  varying vec3 vH3dWPos;\n  varying vec2 vUvM;'
+          + (patternReady ? '\n  varying vec2 vUvP;' : '')
+          + '\n  uniform vec2 uUvMeters;\n  uniform float uTexScale;\n  uniform float uTexRot;'
           + (instanced ? INST_VERT_PARS : ''),
       )
       /* `uv` 属性由 three 无条件声明，不需要 USE_UV，所以没有贴图的材质也能拿到；
@@ -254,15 +288,21 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
       .replace(
         '#include <begin_vertex>',
         `#include <begin_vertex>
-        /* §8.8 贴图层缩放 / 旋转：作用在**整个 UV** 上（基底图案与拼缝/纹样一起动），
-           绕 0.5 中心转 —— 是"整块料在转"，不是每个格子各转各的。
-           放在顶点里做一次，比在片元里每处 st 各转一遍省，也不会漏掉拼缝层。 */
+        /* §8.8 贴图层旋转：绕 0.5 中心转 —— 是"整块料在转"，不是每个格子各转各的。
+           放在顶点里做一次，比在片元里每处 st 各转一遍省。 */
         vec2 h3dUvC = uv - 0.5;
         float h3dTc = cos(uTexRot);
         float h3dTs = sin(uTexRot);
         vec2 h3dUvR = vec2(h3dTc * h3dUvC.x - h3dTs * h3dUvC.y,
                            h3dTs * h3dUvC.x + h3dTc * h3dUvC.y) + 0.5;
-        vUvM = h3dUvR * uUvMeters * uTexScale;
+        /* 两条 uv，差别只有缩放这一项：
+           · vUvM（基底 / 烘焙贴图）吃 textureScale —— 拖"贴图缩放"是把这块料的花纹放大；
+           · vUvP（拼缝 / 纹样）**不吃** —— 板条多长、砖多大是施工尺寸，不该跟着花纹一起变。
+             以前两者共用 vUvM：拖一下贴图缩放，地板上的板缝跟着一起放大/缩小，
+             板长从 1.9m 变成 3.8m，看着像换了一种铺法。（旋转是另一回事：整块料在转，
+             缝当然跟着转 —— 只有缩放要拆开。） */
+        vUvM = h3dUvR * uUvMeters * uTexScale;`
+          + (patternReady ? '\n        vUvP = h3dUvR * uUvMeters;' : '') + `
         /* 世界位置。three 是到 project_vertex 才乘 instanceMatrix / batchingMatrix，
            begin_vertex 之后 transformed 还只是"实例前的局部坐标" —— 漏了它们，
            合批实例的世界位置会全叠在原点附近：细节层（世界空间噪声）按实例错位，
@@ -292,22 +332,45 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
 
     let fs = shader.fragmentShader.replace(
       '#include <common>',
-      `#include <common>\n  varying vec3 vH3dWPos;\n  uniform float uSeed;\n  uniform float uDetScale;\n  uniform float uDetAmount;\n  uniform float uDetRot;\n  uniform vec4 uDetAspect;\n${head}`
+      `#include <common>\n  varying vec3 vH3dWPos;`
+        + (patternReady ? '\n  varying vec2 vUvP;' : '')
+        + '\n  uniform float uSeed;\n  uniform float uDetScale;\n  uniform float uDetAmount;\n  uniform float uDetRot;\n  uniform vec4 uDetAspect;'
+        /* 片元里要用它把纹样姿态的位移补回"吃过缩放"的基底 uv（见 base 采样那一段） */
+        + (patternReady ? '\n  uniform float uTexScale;' : '')
+        + '\n' + head
         + (instanced ? INST_FRAG_PARS : '')
         + (glass ? GLASS_FRAG_PARS : ''),
     );
 
-    /* ① 基底 + 拼缝：颜色、粗糙度、高度一次算完，后两处复用。
-       拼缝放在基底之后：缝要压在木纹上面，而不是被木纹调制。 */
+    /* ① 纹样 + 基底 + 拼缝：颜色、粗糙度、高度一次算完，后两处复用。
+       纹样先算：它可能带"每格随机镜像 / 转向"（uPatMir / uPatRot4），
+       那是靠**挪基底采样坐标**实现的 —— 必须赶在基底采样之前拿到位移，
+       否则基底已经按未镜像的 uv 采完了，镜像是白设的。
+       缝要压在木纹上面，所以混色的那一段仍在基底之后。 */
     let colorBlock = '#include <color_fragment>';
+    if (patternReady) {
+      colorBlock += `
+          float h3dPatCover;
+          float h3dPatHalo;
+          vec2 h3dPatGrad;
+          float h3dPatTint;
+          /* poseDq：这一格随机镜像/转向带来的基底采样位移（米，**纹样**的 q 空间）。
+             缝本身是格边，镜像后仍在原处，所以只有基底纹理跟着动。 */
+          vec2 h3dPatDq;
+          /* 纹样层吃 vUvP（不含贴图缩放）：板长/砖边是施工尺寸，与花纹大小无关 */
+          h3dPattern(vUvP, h3dPatCover, h3dPatHalo, h3dPatGrad, h3dPatTint, h3dPatDq);`;
+    }
     if (surface) {
-      /* h3dSt 在下面粗糙度段还要用，所以放在这个作用域（同一个 main 里，两者之间没有块） */
+      /* 基底采样坐标：米制 uv，加上纹样姿态的位移（没开镜像/转向时 h3dPatDq = 0）。
+         位移是纹样 q 空间的（不含缩放），而基底 uv 吃过了 uTexScale —— 镜像/转向是
+         等距变换，"先缩放再镜像" 等于 "先镜像再缩放"，所以把位移同样乘一次缩放即可；
+         漏了它，贴图缩放 ≠ 1 时镜像过的板块木纹会错位半块。 */
       colorBlock += baked
         ? `
-          vec2 h3dSt = vUvM / uSize;
+          vec2 h3dSt = (vUvM + ${patternReady ? 'h3dPatDq * uTexScale' : 'vec2(0.0)'}) / uSize;
           diffuseColor.rgb *= texture2D(uBakedColor, h3dSt).rgb;`
         : `
-          vec2 h3dSt = vUvM / uSize;
+          vec2 h3dSt = (vUvM + ${patternReady ? 'h3dPatDq * uTexScale' : 'vec2(0.0)'}) / uSize;
           vec3 h3dCol;
           float h3dRough;
           float h3dH;
@@ -316,11 +379,6 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
     }
     if (patternReady) {
       colorBlock += `
-          float h3dPatCover;
-          float h3dPatHalo;
-          vec2 h3dPatGrad;
-          float h3dPatTint;
-          h3dPattern(vUvM, h3dPatCover, h3dPatHalo, h3dPatGrad, h3dPatTint);
           /* 每块的色差是"同一批料不同块"的色偏，乘在固有色上 */
           diffuseColor.rgb *= h3dPatTint;
           /* 缝是填进去的胶/灰：往缝色上混，不是乘黑。
@@ -358,6 +416,8 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
        · 拼缝层：解析梯度（gradQ 是对 q 的斜率，无量纲）→ 用切基反解成世界方向
          → 转视图空间。切基 Tv/Bv = "q 每走 1 米，世界位置走多远"，由一帧的位置差
          和 uv 差反解；平面情况下它是常数，不会像逐像素导数那样在 quad 之间抖。
+         这里的 q 是**纹样**的 q（vUvP，不含贴图缩放）—— gradQ 也是对它求的，
+         用 vUvM 反解会让坡度差一个 texScale 倍。
          烘焙过的基底高度已经是 normalMap（three 自己在切空间里处理），这里只剩拼缝。 */
     if ((surface && !baked) || patternReady) {
       const parts: string[] = [];
@@ -379,8 +439,8 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
                漏了它只有镜像的那一面光照是反的，几乎没人能第一时间想到。 */
             vec3 h3dDpx = dFdx(vH3dWPos);
             vec3 h3dDpy = dFdy(vH3dWPos);
-            vec2 h3dDqx = dFdx(vUvM);
-            vec2 h3dDqy = dFdy(vUvM);
+            vec2 h3dDqx = dFdx(vUvP);
+            vec2 h3dDqy = dFdy(vUvP);
             float h3dDet = h3dDqx.x * h3dDqy.y - h3dDqy.x * h3dDqx.y;
             float h3dSgn = h3dDet < 0.0 ? -1.0 : 1.0;
             float h3dAd = max(abs(h3dDet), 1e-7);
@@ -396,58 +456,75 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
             normal = normalize(normal - (viewMatrix * vec4(h3dGw, 0.0)).xyz);
           }`);
       }
+      /* 烘焙过的基底还有一张 normalMap：它的 uv 是 `uv × repeat`，repeat 里带了
+         贴图缩放，正好等于 `vUvM / uSize`，所以姿态位移要跟基底颜色一样补上缩放。
+         只挪颜色不挪法线的话，镜像过的木板会"颜色朝左、光照朝右"——三张贴图必须同一个姿态。
+         用 #define 顶掉 varying 的名字（不能给 varying 赋值），采样完再 #undef；
+         这样 three 升级换了 chunk 文本也不会悄悄失效。 */
+      const nmShift = patternReady && baked
+        ? `
+          vec2 h3dNmUv = vNormalMapUv + h3dPatDq * uTexScale / uSize;
+          #define vNormalMapUv h3dNmUv`
+        : '';
+      const nmUndef = patternReady && baked ? '\n          #undef vNormalMapUv' : '';
       fs = fs.replace(
         '#include <normal_fragment_maps>',
-        `#include <normal_fragment_maps>\n${parts.join('\n')}`,
+        `${nmShift}\n          #include <normal_fragment_maps>${nmUndef}\n${parts.join('\n')}`,
       );
     }
 
-    /* ② 细节层：世界空间噪声。着色器里所有 dFdx 都在条件外先算好——
-       放进 if 里就是非一致控制流，ANGLE 会返回垃圾导数、法线全乱、整面墙发黑。 */
+    /* ② 细节层（整体凹凸）：世界空间噪声。着色器里所有 dFdx 都在条件外先算好——
+       放进 if 里就是非一致控制流，ANGLE 会返回垃圾导数、法线全乱、整面墙发黑。
+       这一层照 legacy/scene 的那套：一次足迹带限、粗频段出法线、两个频段调颜色。 */
     if (detail) {
       fs = fs.replace(
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
         {
-          /* 带限：把"每像素在世界空间走过多少"按各轴的实际频率折成噪声周期数。
-             只看向量长度是不够的——uDetAspect 把噪声压扁以后（木纹 x 向只有 0.2），
-             拿最大轴一起淡出会把还能分辨的方向也糊掉；反过来，只按基频淡出，
-             第二层 3.7× 的高频还在超采样，就是远处地板那块"编织网格"的来源。
-             所以两层各算各的 LOD，最后按剩余权重归一化，收敛到均值而不是褪色。 */
-          /* 整体凹凸旋转：绕竖直轴转"噪声体"的采样坐标。
-             噪声本身是 3D 的，所以墙上、地上都成立；转到哪儿都不会拉断平铺。 */
+          /* 旋转：绕竖直轴转"噪声体"的采样坐标。
+             噪声是 3D 的，所以墙上、地上都成立；转到哪儿都不会拉断平铺。 */
           float h3dCr = cos(uDetRot);
           float h3dSr = sin(uDetRot);
           vec3 h3dWp0 = vec3(h3dCr * vH3dWPos.x - h3dSr * vH3dWPos.z, vH3dWPos.y,
                              h3dSr * vH3dWPos.x + h3dCr * vH3dWPos.z);
-          vec3 h3dFq = uDetScale * uDetAspect.xyz;
-          vec3 h3dSx = abs(dFdx(h3dWp0)) * h3dFq;
-          vec3 h3dSy = abs(dFdy(h3dWp0)) * h3dFq;
-          float h3dCpp = max(max(h3dSx.x, h3dSy.x), max(h3dSx.y, h3dSy.y));
-          h3dCpp = max(h3dCpp, max(h3dSx.z, h3dSy.z));
-          float h3dL1 = 1.0 - smoothstep(0.18, 0.52, h3dCpp);
-          float h3dL2 = 1.0 - smoothstep(0.18, 0.52, h3dCpp * 3.7);
-          float h3dW1 = 0.70 * h3dL1;
-          float h3dW2 = 0.30 * h3dL2;
-          float h3dWt = h3dW1 + h3dW2;
-          float h3dD = uDetAmount * min(h3dWt, 1.0);
+
+          /* 带限：一个像素在世界里跨过的距离超过"最细那一轴"的周期时，噪声已经不是
+             细节而是随机数 —— 法线被掰到随机方向、点积变负，整片表面发黑。跟贴图
+             mipmap 一样，采样率不够就按足迹收掉。取 aspect 的最大分量定"最细轴"：
+             木纹被拉长的那两个方向只是看着粗糙，真正决定采样率的是最密的那一轴。
+             （scene 的 cell*0.22~0.85 是实测标定，照抄，别再调。） */
+          float h3dFp = max(length(dFdx(h3dWp0)), length(dFdy(h3dWp0)));
+          float h3dFine = uDetScale * max(max(uDetAspect.x, uDetAspect.y), uDetAspect.z);
+          float h3dCell = 1.0 / max(h3dFine, 1e-3);
+          float h3dLod = 1.0 - smoothstep(h3dCell * 0.22, h3dCell * 0.85, h3dFp);
+          float h3dD = uDetAmount * h3dLod;
 
           vec3 h3dWp = h3dWp0 * uDetScale * uDetAspect.xyz;
           float h3dN1 = h3dVNoise3(h3dWp, uSeed);
           float h3dN2 = h3dVNoise3(h3dWp * 3.7 + 19.3, uSeed);
-          float h3dHh = (h3dN1 * h3dW1 + h3dN2 * h3dW2) / max(h3dWt, 1e-4);
 
-          vec2 h3dFpx = vec2(max(length(dFdx(vH3dWPos)), 1e-4), max(length(dFdy(vH3dWPos)), 1e-4));
-          /* 梯度取**带限之后**的高度：拿原始 N1 求导会把已经淡掉的频率
-             又通过 dFdx 放回法线里，远处整片噪声法线（发黑）就是这么来的 */
-          vec2 h3dDslope = vec2(dFdx(h3dHh), dFdy(h3dHh)) / h3dFpx * (0.002 * h3dD);
+          /* 法线**只吃粗频段**：两个频段都拿去掰法线，近看就是一层电视雪花
+             （scene 也是这么取舍的：细的只调固有色）。
+             坡度必须除以"每像素走过的世界距离"才是真正的 dh/dx（1/米）：直接用
+             屏幕导数会随距离变 —— 同样 1cm 的起伏，远处一个像素跨过半米就几乎不见、
+             近处却炸开。
+             系数 0.02 是 scene 的标定。这里曾经写成 0.002（弱 10 倍），后果是把强度
+             拉到 3~4 才看得见 —— 而 0.09 的颜色调制、±24% 的粗糙度调制会跟着一起
+             放大，画面就"脏"了。基线对了，默认值才可能好看。 */
+          vec2 h3dFpx = vec2(max(length(dFdx(h3dWp0)), 1e-4), max(length(dFdy(h3dWp0)), 1e-4));
+          vec2 h3dDslope = vec2(dFdx(h3dN1), dFdy(h3dN1)) / h3dFpx * (0.02 * h3dD);
           float h3dDl = length(h3dDslope);
-          if (h3dDl > 0.15) h3dDslope *= 0.15 / h3dDl;   // 掠射角下会爆到几十，法线会被甩到背面
+          if (h3dDl > 0.6) h3dDslope *= 0.6 / h3dDl;   // 掠射角下会爆到几十，法线会被甩到背面
           normal = normalize(normal - vec3(h3dDslope, 0.0));
 
-          diffuseColor.rgb *= mix(1.0 - 0.09 * h3dD, 1.0 + 0.09 * h3dD, h3dHh);
-          /* h3dD = 0（这一层驻底看不见了）时必须回到 1.0，不能留 0.88 的偏置 */
-          roughnessFactor = clamp(roughnessFactor * mix(1.0, 0.88 + 0.24 * h3dHh, h3dD), 0.02, 1.0);
+          /* 颜色 / 粗糙度的调制是**副作用**（让平面在斜光下不死板），也正是"脏"的
+             来源。两条约束：① 系数从 9% 收到 6%；② 跟 h3dD 走但**封顶 0.7** ——
+             拖强度时几何（法线）继续长，脏斑不跟着长。 */
+          float h3dA = min(h3dD, 0.7);
+          float h3dHh = h3dN1 * 0.70 + h3dN2 * 0.30;
+          diffuseColor.rgb *= mix(1.0 - 0.06 * h3dA, 1.0 + 0.06 * h3dA, h3dHh);
+          /* h3dA = 0（这一层在当前位置看不见了）时必须回到 1.0，不能留 0.9 的偏置 */
+          roughnessFactor = clamp(roughnessFactor * mix(1.0, 0.90 + 0.20 * h3dHh, h3dA), 0.02, 1.0);
         }`,
       );
     }

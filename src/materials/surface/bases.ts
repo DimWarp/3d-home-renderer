@@ -5,7 +5,7 @@
  * 那套手工 `plaster()` 平色墙 + 场景自带的深色木器 / 金属）。迁移时保留三样东西：
  * 结构（年轮、层理、绒圈、经纬……）、配色、一块料多大；**删掉**每个内核自带的
  * 四个旋钮（年轮数 / 扭曲 / 导管孔 / 基准粗糙）——那套是"做这批料时用的工艺参数"，
- * 不是调用者该调的。对外能调的参数按架构 §8.8 的六类 × 27 项矩阵来，
+ * 不是调用者该调的。对外能调的参数按架构 §8.8 的六类 × 29 项矩阵来，
  * 见 `materials/params.ts`。
  *
  * 两条实现纪律（和原来一样）：
@@ -63,7 +63,10 @@ const WOOD = /* glsl */ `
     float fRing = h3dFade2(vec2(0.0, uP.x), fp);
     float fPor  = h3dFade2(vec2(24.0, 520.0), fp);
 
-    float warp = (h3dFbmLod(st * vec2(2.0, 6.0), vec2(2.0, 6.0), 4, uSeed, fp) - 0.5) * 2.0 * uP.y;
+    /* 扭曲幅度照 legacy 的 fbm() * uP.y：fbm 出 0~1、均值 .5，所以环的起伏是 ±0.45 圈。
+       这里曾经写成 (fbm-0.5) * 2.0（±0.9），环被扭成两倍幅度 —— 近看年轮一会儿挤在
+       一起、一会儿断开，跟参考场景那种"缓一点的波纹"不是一回事。 */
+    float warp = (h3dFbmLod(st * vec2(2.0, 6.0), vec2(2.0, 6.0), 4, uSeed, fp) - 0.5) * uP.y;
     float wv = st.y * uP.x + warp
              + 0.35 * sin(st.x * 6.2831853 + h3dFbmLod(st * vec2(1.0, 3.0), vec2(1.0, 3.0), 2, uSeed, fp) * 3.0);
     float ring = fract(wv);
@@ -740,4 +743,52 @@ export function resolveBase(name: string): BaseDef | null {
 /** 这个基底的 GLSL 内核 */
 export function kernelOf(def: BaseDef): { glsl: string; bump: number } {
   return KERNELS[def.kernel] ?? KERNELS.flat!;
+}
+
+/* ─────────────────── 整体凹凸（世界空间噪声层）预设 ─────────────────── */
+
+/**
+ * 一层世界空间的噪声微起伏。三件东西决定它像什么：
+ *   · `scale`  每米几个噪声周期（越大越细）；
+ *   · `amount` 强度（0 = 没有这一层）；
+ *   · `aspect` 各轴压缩比 —— 木纹沿板长拉成丝就是 [0.2, 1, 1]。
+ *
+ * 为什么按**类别**给而不是每个基底一份：这一层回答的是"这种料的表面糙不糙"，
+ * 同一类里（橡木/胡桃/水磨石/大理石）没有值得区分的差别；每个基底再调一遍
+ * 只会让参数面多出二十个没人调的旋钮。真要改，调用者用 IR 的 `bump` 覆盖。
+ */
+export interface DetailPreset {
+  /** 每米多少个噪声周期 */
+  scale: number;
+  /** 强度基准（1 = 那一套的出厂强度，调用者的 unevennessAmount 乘在它上面） */
+  amount: number;
+  /** 各向异性：木纹沿板长方向拉成丝，不是圆斑 */
+  aspect: [number, number, number];
+}
+
+/** 通用一套：砂粒级的等向噪声，石 / 金属 / 涂料共用（石料整体起伏的子集） */
+const GENERIC_DETAIL: DetailPreset = { scale: 24, amount: 0.12, aspect: [1, 1, 1] };
+
+/** 木跟着 legacy 的 WOOD_PATCH：30 周期/米、强度 .16、沿 x 压到 0.2（拉长成丝）。
+ *  这不是"更细的砂"，是**方向性**的：等向噪声铺在木头上像一层灰。 */
+const WOOD_DETAIL: DetailPreset = { scale: 30, amount: 0.16, aspect: [0.2, 1, 1] };
+
+/**
+ * 这一类基底缺省的整体凹凸；`null` = **没有这一层**。
+ *
+ * · 织物**没有**：绒圈 / 经纬 / 短绒的起伏已经由基底内核给足了（它本身就是
+ *   高频结构），再叠一层世界空间噪声只会在布面上糊出一层"脏"，而且织物的
+ *   凹凸本来就该跟着布纹走，不该跟着世界坐标走。参数面里也不再出现这一组。
+ * · 透明没有：玻璃要么光要么磨砂（磨砂走 roughness），不该有颗粒。
+ * · `generic` 没有：它不注入任何 shader（见文件头），给了也是死参数。
+ */
+export function detailPreset(def: BaseDef | null): DetailPreset | null {
+  if (!def) return null;
+  switch (def.category) {
+    case 'wood': return WOOD_DETAIL;
+    case 'stone':
+    case 'metal':
+    case 'paint': return GENERIC_DETAIL;
+    default: return null;
+  }
 }

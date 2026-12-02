@@ -19,7 +19,7 @@ import {
 } from 'three';
 import type { NormalizedMaterial } from '../ir/normalize.js';
 import { applyExtensions, applyInstanceParams } from './surface/inject.js';
-import { resolveBase } from './surface/bases.js';
+import { detailPreset, resolveBase } from './surface/bases.js';
 import type { BakedSurface, BakeSpec } from './surface/bake.js';
 import type { TexturePool } from './texturePool.js';
 
@@ -205,10 +205,20 @@ export function createMaterial(
   /* 三层注入：
      - surface：UV 空间图案（只有声明了基底才有）
      - pattern：米制拼缝 / 纹样（板条、方砖、条纹、方格），有基底时常驻
-     - detail：世界空间微起伏（bump.amount > 0 就有，纯色材质也吃得到）；
-       §8.8 的 unevenness* 就是这一层的倍率/旋转/强度 */
+     - detail：世界空间微起伏（整体凹凸）。强度 = 类别预设（或 IR 覆盖）× unevenness.amount；
+       §8.8 的 unevenness* 就是这一层的倍率/旋转/强度。
+
+     整体凹凸按**类别**取预设（`bases.ts` 的 detailPreset）：木用 scene 那套拉长的丝状噪声，
+     石/金属/涂料共用同一套等向砂粒，织物与透明**没有这一层**（织物的高频结构由基底内核
+     自己给，再叠一层世界空间噪声只会糊出一层"脏"）。 */
   const un = m.unevenness;
-  const detailAmount = m.bump.amount * (un.amount ?? 1);
+  const dPreset = detailPreset(base);
+  const dScale = m.bumpExplicit.scale ? m.bump.scale : (dPreset?.scale ?? m.bump.scale);
+  const dBase = dPreset
+    ? (m.bumpExplicit.amount ? m.bump.amount : dPreset.amount)
+    : (m.bumpExplicit.amount ? m.bump.amount : 0);
+  const dAspect = m.bumpExplicit.aspect ? m.bump.aspect : (dPreset?.aspect ?? m.bump.aspect);
+  const detailAmount = dBase * (un.amount ?? 1);
   const injected = applyExtensions(mat, {
     instanced,
     glass: isGlass,
@@ -221,7 +231,10 @@ export function createMaterial(
           colors: sf?.colors?.length ? sf.colors : [],
           params: sf?.params?.length ? sf.params : [],
           seed: sf?.seed ?? 0,
-          bump: m.bump.amount,
+          /* 基底自己的微起伏**不受** bump.amount 影响：烘焙路径的法线强度只有
+             `base.bump`（见上面 bake 的调用），解析式这边必须同一个口径，
+             否则"有 WebGL / 没 WebGL"两条路画出来的浮雕会不一样深。 */
+          bump: 1,
           texScale: tx.scale,
           texRotation: tx.rotation,
           roughnessOffset: base && m.roughnessExplicit
@@ -232,15 +245,17 @@ export function createMaterial(
       : null,
     pattern: m.pattern,
     patternAmount: m.patternAmount,
-    patternScale: m.overlay?.scale ?? 1,
     /* 玻璃表面要么光、要么磨砂（磨砂走 roughness，IBL 反射被糊开），
        不该有世界空间的凹凸颗粒 —— 那不是玻璃，是毛玻璃纱窗 */
-    detail: !isGlass && detailAmount > 0
+    detail: !isGlass && dPreset !== null && detailAmount > 0
       ? {
-          scale: m.bump.scale * (un.scale ?? 1),
+          scale: dScale * (un.scale ?? 1),
           amount: Math.min(4, detailAmount),
-          aspect: m.bump.aspect,
-          rotation: un.rotation ?? 0,
+          aspect: dAspect,
+          /* 旋转是勾选项：90° = 把噪声体绕竖直轴转过来（木纹的丝状方向随之换向） */
+          rotation: un.rotate90 ? Math.PI / 2 : 0,
+          /* 基准另存一份：patch 的倍率乘它，存盘重开后拖滑杆不会叠乘 */
+          base: { scale: dScale, amount: dBase },
         }
       : null,
   });

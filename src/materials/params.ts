@@ -1,6 +1,6 @@
 /**
  * 内建材质的可调参数面 —— **唯一权威是 `docs/architecture.md` §8.8 的表格**
- * （六类基底 × 27 项，第二列到第八列是「有/无」矩阵）。
+ * （六类基底 × 29 项，第二列到第八列是「有/无」矩阵）。
  *
  * 这份文件只做三件事：
  *   1. 把表格搬成数据（`MATERIAL_PARAM_DEFS`），每项带类别矩阵；
@@ -10,7 +10,7 @@
  *
  * **不要**在这里加"每个基底自己的四个旋钮"（年轮数 / 扭曲 / 导管孔…）：
  * 那套是 legacy 做这批料时的工艺参数，已收进基底内部（`bases.ts` 的 params），
- * 对外只留表格上的 27 项。
+ * 对外只留表格上的 29 项。
  */
 import type { MaterialCategory, BaseDef } from './surface/bases.js';
 
@@ -21,12 +21,14 @@ export interface MaterialParamDef {
   ir: string;
   label: string;
   group: string;
-  type: 'float' | 'color' | 'enum';
+  type: 'float' | 'color' | 'enum' | 'bool';
   min?: number;
   max?: number;
   step?: number;
   unit?: string;
   options?: string[];
+  /** 下拉值的中文显示名（`options` 保持英文 id，存盘/patch 用） */
+  optionLabels?: Record<string, string>;
   /**
    * uniform = 只写 uniform / 材质属性，不重建、不重编译；
    * recompile = 跨 0 或改变 three 的宏（USE_CLEARCOAT / USE_SHEEN / …），要重编译
@@ -39,11 +41,98 @@ export interface MaterialParamDef {
 }
 
 const ALL: MaterialCategory[] = ['wood', 'stone', 'metal', 'fabric', 'paint', 'transparent'];
+
+/**
+ * 纹样层（§8.8 `overlayTexture*`）的**逐项**参数面，按纹样种类各一份
+ * —— 对应 legacy 材质面板里的「纹 · xx」那一组滑杆。
+ *
+ * 为什么按种类给而不是全塞一张表：这四种纹样的"物理量"根本不是一回事。
+ * 板条要板长/板宽/错缝规则，方砖只有砖边，条纹只有条带宽，方格只有一个边长；
+ * 全塞进去的话面板上会挂着四五个跟当前图案无关的滑杆，拖了没反应，
+ * 和"面板坏了"长得一模一样（legacy 的注释里也专门写过这条）。
+ *
+ * `def` 是该种类的**出厂值**，和 `materials/pattern.ts` 的 `OVERLAY_DEFAULT` 同一套数；
+ * 单测会盯住两边一致。工厂值放在这里而不是 pattern.ts，是因为 UI 需要"没调过时显示什么"。
+ */
+export const OVERLAY_PARAMS: Record<string, MaterialParamSchema[]> = (() => {
+  const base = (
+    key: string, ir: string, label: string,
+    def: number | string | boolean, extra: Partial<MaterialParamSchema> = {},
+  ): MaterialParamSchema => ({
+    key, ir, label, group: '纹样', def, affects: 'uniform', cost: 'cheap',
+    scope: 'material', type: 'float', ...extra,
+  });
+  const seam = (def: number): MaterialParamSchema => base(
+    'material.overlay.seam', 'overlaySeam', '缝宽', def,
+    { type: 'float', min: 0.001, max: 0.03, step: 0.0005, unit: 'm' },
+  );
+  const depth = (def: number): MaterialParamSchema => base(
+    'material.overlay.depth', 'overlayDepth', '缝深', def,
+    { type: 'float', min: 0, max: 1, step: 0.01 },
+  );
+  const tint = (def: number, label: string): MaterialParamSchema => base(
+    'material.overlay.tint', 'overlayTint', label, def,
+    { type: 'float', min: 0, max: 0.5, step: 0.01 },
+  );
+  const color = (def: string, label = '缝色'): MaterialParamSchema => base(
+    'material.overlay.color', 'overlayColor', label, def, { type: 'color' },
+  );
+  /* 勾选项（legacy 的 CHK）：默认全关 —— 它们只是"打散平铺重复"的修饰，
+     出厂状态该是最朴素的那一种。 */
+  const flag = (key: string, ir: string, label: string, note?: string): MaterialParamSchema =>
+    base(key, ir, label, false, { type: 'bool', ...(note ? { note } : {}) });
+  return {
+    /* 板条：板长 / 板宽 / 缝 / 色差 / 错缝规则 */
+    plank: [
+      base('material.overlay.length', 'overlayLength', '板长', 1.9,
+        { type: 'float', min: 0.3, max: 3, step: 0.01, unit: 'm' }),
+      base('material.overlay.width', 'overlayWidth', '板宽', 0.4,
+        { type: 'float', min: 0.05, max: 0.6, step: 0.005, unit: 'm' }),
+      seam(0.0055), depth(0.58), color('#2a1a0e'), tint(0.12, '每块色差'),
+      base('material.overlay.stagger', 'overlayStagger', '错位方式', 'random',
+        {
+          type: 'enum', options: ['random', 'rows'],
+          optionLabels: { random: '随机', rows: '规则' },
+          note: '随机 = 每行各自取 0~1 个板长；规则 = 每 N 行循环错开 D 个板长',
+        }),
+      base('material.overlay.rows', 'overlayRows', '错位行数', 2,
+        { type: 'float', min: 1, max: 8, step: 1, unit: '行' }),
+      base('material.overlay.dist', 'overlayDist', '错位距离', 1,
+        { type: 'float', min: 0, max: 1, step: 0.02, unit: '板长' }),
+      /* 窄条转 90° 尺寸不守恒，所以板条只给镜像（legacy 同：mir=1, rot4 无） */
+      flag('material.overlay.mirror', 'overlayMirror', '随机镜像',
+        '每块板随机翻 x / 翻 y / 双轴，打散"整片地板同一张木纹"的重复感'),
+    ],
+    /* 方砖：只有砖边（正方形）+ 缝 + 色差 */
+    tile: [
+      base('material.overlay.length', 'overlayLength', '砖边', 0.6,
+        { type: 'float', min: 0.2, max: 1.6, step: 0.01, unit: 'm' }),
+      seam(0.006), depth(0.55), color('#4a453e'), tint(0.1, '每块色差'),
+      /* 方砖是正方形，镜像与 90° 转向都成立（两个可以同时开，共 8 种姿态） */
+      flag('material.overlay.mirror', 'overlayMirror', '随机镜像',
+        '每块砖随机翻 x / 翻 y / 双轴，打散石纹的平铺重复'),
+      flag('material.overlay.rotate4', 'overlayRotate4', '随机旋转',
+        '每块砖随机转 0/90/180/270（只对方形格；转 90° 尺寸守恒）'),
+    ],
+    /* 条纹：条带宽 + 线宽 + 明暗差 */
+    stripe: [
+      base('material.overlay.band', 'overlayBand', '条带宽', 0.16,
+        { type: 'float', min: 0.03, max: 0.8, step: 0.005, unit: 'm' }),
+      seam(0.07), depth(0.1), color('#6b5f4e'), tint(0, '明暗差'),
+    ],
+    /* 方格：边长（正方形）+ 缝 + 棋盘色差 */
+    checker: [
+      base('material.overlay.length', 'overlayLength', '方格边长', 0.45,
+        { type: 'float', min: 0.1, max: 1.2, step: 0.01, unit: 'm' }),
+      seam(0.008), depth(0.22), color('#3f3a33'), tint(0.22, '棋盘色差'),
+    ],
+  };
+})();
 const NON_TRANSPARENT: MaterialCategory[] = ['wood', 'stone', 'metal', 'fabric', 'paint'];
 const NON_FABRIC: MaterialCategory[] = ['wood', 'stone', 'metal', 'paint'];
 
 /**
- * 27 项，顺序与表格一致。`generic` 是兜底基底，按"涂料"这一类给参数
+ * 29 项，顺序与表格一致。`generic` 是兜底基底，按"涂料"这一类给参数
  * （它就是"没有专属结构的平涂"）。
  */
 export const MATERIAL_PARAM_DEFS: MaterialParamDef[] = [
@@ -88,27 +177,37 @@ export const MATERIAL_PARAM_DEFS: MaterialParamDef[] = [
   },
   {
     key: 'material.unevenness.scale', ir: 'unevennessScale', label: '整体凹凸缩放', group: '整体凹凸',
-    type: 'float', min: 0, max: 4, step: 0.01, affects: 'uniform', cost: 'cheap', categories: ALL,
-    note: '乘在世界空间噪声的频率上（木纹 30/m、涂料 22/m 这一档）',
+    type: 'float', min: 0, max: 4, step: 0.01, affects: 'uniform', cost: 'cheap', categories: NON_FABRIC,
+    note: '乘在世界空间噪声的频率上（木 30/m、其它 24/m，见 bases.ts 的 detailPreset）',
   },
   {
-    key: 'material.unevenness.rotation', ir: 'unevennessRotation', label: '整体凹凸旋转', group: '整体凹凸',
-    type: 'float', min: 0, max: 360, step: 1, unit: 'deg', affects: 'uniform', cost: 'cheap', categories: ALL,
-    note: '绕竖直轴转噪声体；地上、墙上都成立',
+    /* 原来是 0~360° 滑杆，现在只留 0° / 90°：这一层只用来把木纹的丝状方向转过来
+       （噪声体转 37° 还是噪声，中间角度没有任何物理含义）。 */
+    key: 'material.unevenness.rotate90', ir: 'unevennessRotate90', label: '整体凹凸旋转 90°',
+    group: '整体凹凸', type: 'bool', affects: 'uniform', cost: 'cheap', categories: NON_FABRIC,
+    note: '绕竖直轴把噪声体转 90°（木纹的丝状方向随之换向）；地上、墙上都成立',
   },
   {
     key: 'material.unevenness.amount', ir: 'unevennessAmount', label: '整体凹凸强度', group: '整体凹凸',
-    type: 'float', min: 0, max: 4, step: 0.01, affects: 'uniform', cost: 'cheap', categories: ALL,
+    type: 'float', min: 0, max: 4, step: 0.01, affects: 'uniform', cost: 'cheap', categories: NON_FABRIC,
+    note: '倍率：1 = 该类别出厂的强度（木 .16 / 其它 .12）',
   },
   {
-    key: 'material.overlay.texture', ir: 'overlayTexture', label: '纹样贴图叠加层', group: '纹样',
+    /* 面板上这一组已经叫「纹样」了，标签再写"纹样贴图叠加层"会折成三行；
+       下拉本身显示的就是"板条/方砖"，叫「叠加层」够清楚，也和 §8.8 的字段名对得上 */
+    key: 'material.overlay.texture', ir: 'overlayTexture', label: '叠加层', group: '纹样',
     type: 'enum', options: ['none', 'stripe', 'checker', 'plank', 'tile'],
+    optionLabels: { none: '无', plank: '板条', tile: '方砖', stripe: '条纹', checker: '方格' },
     affects: 'uniform', cost: 'cheap', categories: ALL,
     note: '整层常驻（uPatAmt=0 时不生效），所以换纹样只写 uniform、不重编译',
   },
   {
-    key: 'material.overlay.scale', ir: 'overlayScale', label: '纹样缩放', group: '纹样',
-    type: 'float', min: 0.1, max: 5, step: 0.01, affects: 'uniform', cost: 'cheap', categories: ALL,
+    /* 取代原来的「纹样缩放」（已固定 1.0）：格子现在按米直接给
+       （板长/板宽/砖边/条带宽），"整体放大"就没有意义了；
+       需要换方向的场景（板条横向 ↔ 纵向）缺的是一个 90° 开关。 */
+    key: 'material.overlay.rotate', ir: 'overlayRotate', label: '旋转 90°', group: '纹样',
+    type: 'bool', affects: 'uniform', cost: 'cheap', categories: ALL,
+    note: '只转纹样（拼缝 / 板条方向），不转基底纹理',
   },
   {
     key: 'material.overlay.strength', ir: 'overlayStrength', label: '纹样强度', group: '纹样',
@@ -191,10 +290,10 @@ export const MATERIAL_PARAM_DEFS: MaterialParamDef[] = [
  * 能用的只有：颜色、粗糙度、金属度、自发光、贴图层（缩放/旋转）与法线强度 ——
  * 这些要么是 material 属性、要么是贴图属性。
  *
- * 以前 `generic` 按「涂料」一类露出了全套 27 项，点了没有任何反应也没有告警
+ * 以前 `generic` 按「涂料」一类露出了全套 29 项，点了没有任何反应也没有告警
  * （`patch` 只对"有基底"的材质生效）—— 面板看起来是坏的，其实是那一层压根没有。
  * 想要纹样的门/墙，把槽位换成真正的基底（涂料/木/石…）。
- * 表格上的 27 项仍然只描述六类基底；`generic` 本来就不在那六类里。
+ * 表格上的 29 项仍然只描述六类基底；`generic` 本来就不在那六类里。
  */
 const FILE_ONLY = new Set([
   'color', 'metalness', 'roughness',
@@ -229,6 +328,7 @@ function flatParams(def: BaseDef | null): MaterialParamSchema[] {
       if (p.step !== undefined) out.step = p.step;
       if (p.unit !== undefined) out.unit = p.unit;
       if (p.options !== undefined) out.options = [...p.options];
+      if (p.optionLabels !== undefined) out.optionLabels = { ...p.optionLabels };
       if (p.note !== undefined) out.note = p.note;
       return out;
     });
@@ -246,13 +346,15 @@ export interface MaterialParamSchema {
   ir: string;
   label: string;
   group: string;
-  type: 'float' | 'color' | 'enum';
+  type: 'float' | 'color' | 'enum' | 'bool';
   def: unknown;
   min?: number;
   max?: number;
   step?: number;
   unit?: string;
   options?: string[];
+  /** 下拉值的中文显示名（`options` 保持英文 id，存盘/patch 用） */
+  optionLabels?: Record<string, string>;
   affects: 'uniform' | 'recompile';
   cost: 'cheap' | 'medium' | 'expensive';
   note?: string;
@@ -271,10 +373,10 @@ function defaultValue(ir: string, def: BaseDef): unknown {
     case 'textureRotation': return 0;
     case 'normalScale': return 1;
     case 'unevennessScale': return 1;
-    case 'unevennessRotation': return 0;
+    case 'unevennessRotate90': return false;
     case 'unevennessAmount': return 1;
     case 'overlayTexture': return 'none';
-    case 'overlayScale': return 1;
+    case 'overlayRotate': return false;
     case 'overlayStrength': return 100;
     case 'clearcoat': return def.clearcoat ?? 0;
     case 'clearcoatRoughness': return 0.3;
@@ -318,6 +420,7 @@ export function materialParamsFor(def: BaseDef): MaterialParamSchema[] {
       if (p.step !== undefined) out.step = p.step;
       if (p.unit !== undefined) out.unit = p.unit;
       if (p.options !== undefined) out.options = [...p.options];
+      if (p.optionLabels !== undefined) out.optionLabels = { ...p.optionLabels };
       if (p.note !== undefined) out.note = p.note;
       return out;
     });
