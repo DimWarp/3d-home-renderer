@@ -96,3 +96,58 @@ test('describe() 给出纹样出厂参数（调用者不该自己抄一张表）
   /* 地板（scenes 里手写的板条）与出厂格子一致 → 面板上"缩放 1 倍"不是谎报 */
   assert.deepEqual(d.overlayDefault.plank.cell, [1.9, 0.4]);
 });
+
+/* ── 渲染参数的大项（面板折叠节 + 总开关）──────────────────────────── */
+
+test('sections：每个 render 参数都归到某个大项，大项顺序 = 面板顺序', () => {
+  const d = describeMod.describeRenderer();
+  assert.equal(d.sections.length, 7);
+  assert.deepEqual(d.sections.map(s => s.label),
+    ['环境光遮蔽', '阴影', '辉光', '雾与光轴', '景深', '调色', '分辨率与抗锯齿']);
+
+  const keys = new Set(d.sections.map(s => s.key));
+  const known = new Set(d.params.filter(p => p.scope === 'render').map(p => p.key));
+  for (const p of d.params.filter(x => x.scope === 'render')) {
+    assert.ok(p.section, `${p.key} 没归到任何大项`);
+    assert.ok(keys.has(p.section), `${p.key} 的 section ${p.section} 不在 sections 里`);
+  }
+  /* 反方向：不能有挂空的大项（声明了却一个参数都没有 → 面板上是个空壳） */
+  for (const s of d.sections) {
+    assert.ok(d.params.some(p => p.section === s.key), `大项 ${s.label} 没有参数`);
+  }
+  assert.equal(known.size, d.params.filter(p => p.scope === 'render').length);
+});
+
+test('sections：总开关必须指向本节里的参数，off 值要能真的关掉它', () => {
+  const d = describeMod.describeRenderer();
+  const byKey = Object.fromEntries(d.params.map(p => [p.key, p]));
+  for (const s of d.sections) {
+    if (!s.toggle) continue;
+    const t = byKey[s.toggle.key];
+    assert.ok(t, `${s.label} 的开关指向了不存在的参数 ${s.toggle.key}`);
+    assert.equal(t.section, s.key, `${s.label} 的开关 ${t.key} 不在本节里`);
+    if (typeof s.toggle.off === 'boolean') {
+      assert.equal(t.type, 'bool', `${s.label} 用布尔开关，但 ${t.key} 是 ${t.type}`);
+    } else {
+      assert.ok(t.min !== undefined && s.toggle.off >= t.min && s.toggle.off <= t.max,
+        `${s.label} 的 off=${s.toggle.off} 不在 ${t.key} 的 [${t.min}, ${t.max}] 里`);
+    }
+  }
+  /* 分辨率这节没有"整体关掉"，不该有开关 */
+  assert.equal(d.sections.find(s => s.key === 'res').toggle, undefined);
+});
+
+test('sections：开关落地 —— 关 AO 写强度 0、关阴影写预算 0、关辉光写 bloomOn', () => {
+  const d = describeMod.describeRenderer();
+  const get = (k) => d.params.find(p => p.key === k).def;
+  const off = (secKey) => d.sections.find(s => s.key === secKey).toggle;
+  const set = (secKey) => get(off(secKey).key);
+
+  /* 用默认值确认"开"的判据：不是 off 就是开 */
+  assert.notEqual(set('ao'), off('ao').off);
+  assert.equal(typeof set('bloom'), 'boolean');
+  assert.notEqual(set('shadow'), off('shadow').off);
+  /* 关掉后的值本身必须是"真的关"：AO 强度 0 摘 pass，阴影预算 0 关掉所有灯 */
+  assert.equal(off('ao').off, 0);
+  assert.equal(off('shadow').off, 0);
+});

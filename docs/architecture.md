@@ -252,6 +252,7 @@ lib.describe() → {
   params: [
     { key:'pbr.roughness', label:'粗糙度', group:'基础', type:'float',
       min:0, max:1, step:.01, def:.62,
+      section:'ao',         // 归哪个大项（sections[].key）；group 是数据来源，两者不同
       scope:'instance',     // material | instance | overlay | render | scene
       affects:'uniform',    // uniform | regroup | geometry | recompile
       cost:'cheap', requires:[] },
@@ -263,6 +264,22 @@ lib.describe() → {
     { key:'map', label:'贴图', group:'基础', type:'texture',
       scope:'material', affects:'recompile', cost:'medium' }
   ],
+  /* 渲染参数的**大项**：面板上一节一个折叠块，标题右侧一个总开关。
+     顺序 = 面板顺序（AO → 阴影 → 辉光 → 雾 → 景深 → 调色 → 分辨率）。
+     `toggle` 由库定义"哪个参数算这一节的开关、什么值代表关"——调用者不用猜：
+     bool 型 off=false，强度型 off=0（AO 强度 0 就是摘掉 pass，阴影预算 0 就是全不投影）。
+     参数用 `section` 挂到大项上；`group`（管线/画质）仍是**数据来源**，两者不是一回事：
+     管线这一筐里同时住着 AO、辉光、雾、景深，按 group 分只会得到两个筐。 */
+  sections: [
+    { key:'ao',     label:'环境光遮蔽', toggle:{ key:'pipeline.aoStrength', off:0 } },
+    { key:'shadow', label:'阴影',       toggle:{ key:'quality.shadowLights', off:0 } },
+    { key:'bloom',  label:'辉光',       toggle:{ key:'pipeline.bloomOn', off:false } },
+    { key:'fog',    label:'雾与光轴',   toggle:{ key:'pipeline.fogOn', off:false } },
+    { key:'dof',    label:'景深',       toggle:{ key:'pipeline.dofOn', off:false } },
+    { key:'grade',  label:'调色',       toggle:{ key:'pipeline.gradeOn', off:false } },
+    { key:'res',    label:'分辨率与抗锯齿' },   // 没有"整体关掉"，不给 toggle
+  ],
+
   bases: ['oak','walnut','marble','travertine','limewash','clay','fabric',...,'generic'],
 
   /* 每个基底属于六大类里的哪一类。UI 用它给下拉加前缀（"木-蜜色橡木"）、分组、配色——
@@ -287,6 +304,11 @@ lib.describe() → {
 ```
 
 **`affects` 是最值钱的字段**：调用者一看就知道哪根滑杆能实时拖，哪根要"松手再提交"。
+
+**`section` + `sections` 负责"面板怎么摆"**：`group` 是数据来源（`setPipeline` / `setQuality`），
+`section` 才是特性归属。示例页据此生成折叠节，标题右侧的总开关直接读 `sections[].toggle`——
+关掉就是把那一个参数写成 `off` 值（强度 0 / 预算 0 / bool false），子项禁用但不消失。
+`res` 这节没有 `toggle`：画面总得渲，没有"把分辨率关掉"这回事。
 
 ### 5.2 接口里**没有**的东西（有意留白）
 

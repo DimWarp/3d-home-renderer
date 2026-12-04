@@ -39,6 +39,23 @@
 - `on` 是**目标状态**，对应界面上的「播放 / 停止」：`on:true` 时没在播就从 0 起播、正在播则保持进度；`on:false` 停止并归零，再播从头来。`loop:false` 的片段播完停在末帧（clamp），仍保持 `on`，`status().clips[].playing` 会变成 false；播放同物件的另一条片段前，调用者应把其它条置 false（它们通常驱动同一棵节点树）。
 - clip 集合在 `setScene` 时定死（与灯同理）；`render(0)` 冻结时间轴，用于出图与回归。
 
+## 渲染参数（`describe().sections`）
+
+管线与画质参数**不只报值和代价，也报"面板该怎么摆"**：
+
+```js
+renderer.describe().sections
+// → [{ key:'ao', label:'环境光遮蔽', toggle:{ key:'pipeline.aoStrength', off:0 } }, … ]
+renderer.describe().params.find(p => p.key === 'pipeline.aoRadius').section  // → 'ao'
+```
+
+- `section` 是**特性归属**，`group` 只是数据来源（`setPipeline` / `setQuality`）。按 `group`
+  分只能得到"管线 / 画质"两个筐，AO 半径会和阴影预算挤在一起。
+- `toggle` 由库定义"哪个参数算这一节的总开关、什么值代表关"：bool 型 `off:false`，
+  强度型 `off:0`（AO 强度 0 = 摘掉 pass，投影灯预算 0 = 所有灯不投影）。
+  「分辨率与抗锯齿」没有 toggle —— 画面总得渲，没有"把分辨率关掉"这回事。
+- 七节顺序即面板顺序：环境光遮蔽 → 阴影 → 辉光 → 雾与光轴 → 景深 → 调色 → 分辨率与抗锯齿。
+
 ## 内置材质与可调参数
 
 材质目录**从参考场景 `legacy/scene.html` 迁入**（2026-11-30），共 29 个内建材质：
