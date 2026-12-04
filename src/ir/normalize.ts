@@ -9,7 +9,8 @@
  */
 import type { AnimationClip, Object3D } from 'three';
 import {
-  isOverlayKind, overlayPattern, type OverlayKind, type OverlayTuning,
+  isOverlayKind, isOverlayPose, overlayPattern,
+  type OverlayKind, type OverlayPose, type OverlayTuning,
 } from '../materials/pattern.js';
 import { resolveBase } from '../materials/surface/bases.js';
 import type {
@@ -48,7 +49,7 @@ export interface NormalizedAsset {
 }
 
 export interface NormalizedPattern {
-  kind: 'plank' | 'tile' | 'stripe' | 'checker';
+  kind: 'plank' | 'tile' | 'stripe' | 'checker' | 'herringbone';
   cell: [number, number];
   /** 规则错缝：一个周期累计错开几个板长（legacy 的 sdist，0~1） */
   offset: number;
@@ -62,10 +63,8 @@ export interface NormalizedPattern {
   color: string | number;
   /** 整层转 90°（只转纹样，不转基底） */
   rotate: boolean;
-  /** 每格随机镜像（翻 x / 翻 y / 双轴） */
-  mirror: boolean;
-  /** 每格随机转 0/90/180/270（只对方形格有效） */
-  rotate4: boolean;
+  /** 每格姿态（互斥）：'none' | 'mirror' | 'rotate4' | 'tileRotate' */
+  pose: OverlayPose;
 }
 
 /**
@@ -97,10 +96,10 @@ export interface NormalizedOverlay {
   stagger?: 'random' | 'rows';
   rows?: number;
   dist?: number;
-  /** 整层转 90° / 每格随机镜像 / 每格随机转向（默认都不开） */
+  /** 整层转 90°（默认关） */
   rotate?: boolean;
-  mirror?: boolean;
-  rotate4?: boolean;
+  /** 每格姿态（互斥）：'none' | 'mirror' | 'rotate4' | 'tileRotate'（默认 none） */
+  pose?: OverlayPose;
 }
 
 export interface NormalizedMaterial {
@@ -386,6 +385,7 @@ export function normalizeMaterial(
     const kind = pt.kind === 'tile' ? 'tile'
       : pt.kind === 'stripe' ? 'stripe'
       : pt.kind === 'checker' ? 'checker'
+      : pt.kind === 'herringbone' ? 'herringbone'
       : 'plank';
     const cellRaw = Array.isArray(pt.cell) ? num2(pt.cell) : null;
     if (!cellRaw) {
@@ -404,8 +404,13 @@ export function normalizeMaterial(
         tint: clamp01(num(pt.tint, 0)),
         color: typeof pt.color === 'string' || typeof pt.color === 'number' ? pt.color : '#2a1a0e',
         rotate: pt.rotate === true,
-        mirror: pt.mirror === true,
-        rotate4: pt.rotate4 === true,
+        /* 姿态是一个枚举；老数据里的三个布尔仍认（tileRotate > rotate4 > mirror），
+           但只可能落成一条 —— 它们本来就是互斥的。 */
+        pose: isOverlayPose(pt.pose)
+          ? pt.pose
+          : pt.tileRotate === true ? 'tileRotate'
+            : pt.rotate4 === true ? 'rotate4'
+              : pt.mirror === true ? 'mirror' : 'none',
       };
     }
   }
@@ -435,8 +440,11 @@ export function normalizeMaterial(
       if (on(ov.rows)) tune.rows = Math.max(1, Math.min(8, Math.round(ov.rows)));
       if (on(ov.dist)) tune.dist = clamp01(ov.dist);
       if (ov.rotate === true) tune.rotate = true;
-      if (ov.mirror === true) tune.mirror = true;
-      if (ov.rotate4 === true) tune.rotate4 = true;
+      /* 姿态三选一：新字段 `pose` 优先；老数据里的布尔仍认（按互斥优先级折算） */
+      if (isOverlayPose(ov.pose)) tune.pose = ov.pose;
+      else if (ov.tileRotate === true) tune.pose = 'tileRotate';
+      else if (ov.rotate4 === true) tune.pose = 'rotate4';
+      else if (ov.mirror === true) tune.pose = 'mirror';
       m.pattern = overlayPattern(KIND, tune);
       m.patternAmount = Math.min(100, Math.max(0, num(ov.strength, 100))) / 100;
       m.overlay = { texture: KIND, strength: m.patternAmount * 100, ...tune };
@@ -464,8 +472,7 @@ export function normalizeMaterial(
       ...(m.pattern.jitter > 0 ? {} : { dist: m.pattern.offset }),
       /* 姿态开关是"关"就不写：JSON 里只留真正打开的那几项 */
       ...(m.pattern.rotate ? { rotate: true } : {}),
-      ...(m.pattern.mirror ? { mirror: true } : {}),
-      ...(m.pattern.rotate4 ? { rotate4: true } : {}),
+      ...(m.pattern.pose !== 'none' ? { pose: m.pattern.pose } : {}),
     };
   }
 

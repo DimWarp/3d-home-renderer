@@ -151,7 +151,7 @@ export function applyInstanceParams(mat: MeshStandardMaterial): boolean {
 const EMPTY_PATTERN: NormalizedPattern = {
   kind: 'tile', cell: [1, 1], offset: 0, jitter: 0, rows: 1,
   seam: 0.001, depth: 0, tint: 0, color: '#000000',
-  rotate: false, mirror: false, rotate4: false,
+  rotate: false, pose: 'none',
 };
 
 /** 补齐到 n 个，缺的用最后一个补（和参数表里的写法一致） */
@@ -257,8 +257,7 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
                否则用户把错位方式切到"规则"，会得到"每行错开 0 个板长"= 齐缝，看不懂。 */
             ...(pattern.jitter > 0 ? {} : { dist: pattern.offset }),
             ...(pattern.rotate ? { rotate: true } : {}),
-            ...(pattern.mirror ? { mirror: true } : {}),
-            ...(pattern.rotate4 ? { rotate4: true } : {}),
+            ...(pattern.pose !== 'none' ? { pose: pattern.pose } : {}),
           },
         }
       : null,
@@ -357,8 +356,35 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
           /* poseDq：这一格随机镜像/转向带来的基底采样位移（米，**纹样**的 q 空间）。
              缝本身是格边，镜像后仍在原处，所以只有基底纹理跟着动。 */
           vec2 h3dPatDq;
+          /* 跟随旋转（人字拼）：基底纹理绕板心转的角度与板心（真实 q 空间，米）。
+             它们只用于法线/整体凹凸的世界坐标旋转；颜色走 h3dPatDq 位移。 */
+          float h3dPatAngle;
+          vec2 h3dPatCenter;
           /* 纹样层吃 vUvP（不含贴图缩放）：板长/砖边是施工尺寸，与花纹大小无关 */
-          h3dPattern(vUvP, h3dPatCover, h3dPatHalo, h3dPatGrad, h3dPatTint, h3dPatDq);`;
+          h3dPattern(vUvP, h3dPatCover, h3dPatHalo, h3dPatGrad, h3dPatTint, h3dPatDq,
+                     h3dPatAngle, h3dPatCenter);
+          /* 跟随旋转时，整体凹凸（世界空间噪声）也要跟着板转：
+             把"板心到本点的 q 偏移"转 h3dPatAngle，再经切基换回世界位移。
+             切基在这里单独求一次（与缝的解析梯度同一套公式）——那是 10 来条指令，
+             只在人字拼+跟随旋转的材质上发生。 */
+          vec3 h3dDetPos = vH3dWPos;
+          if (h3dPatAngle != 0.0) {
+            vec2 h3dDqx = dFdx(vUvP);
+            vec2 h3dDqy = dFdy(vUvP);
+            vec3 h3dDpx = dFdx(vH3dWPos);
+            vec3 h3dDpy = dFdy(vH3dWPos);
+            float h3dDet0 = h3dDqx.x * h3dDqy.y - h3dDqy.x * h3dDqx.y;
+            float h3dSgn0 = h3dDet0 < 0.0 ? -1.0 : 1.0;
+            float h3dAd0 = max(abs(h3dDet0), 1e-7);
+            vec3 h3dTv0 = (h3dDpx * h3dDqy.y - h3dDpy * h3dDqx.y) * h3dSgn0 / h3dAd0;
+            vec3 h3dBv0 = (h3dDpy * h3dDqx.x - h3dDpx * h3dDqy.x) * h3dSgn0 / h3dAd0;
+            vec2 h3dDq0 = vUvP - h3dPatCenter;
+            float h3dCa = cos(h3dPatAngle);
+            float h3dSa = sin(h3dPatAngle);
+            vec2 h3dDqr = vec2(h3dCa * h3dDq0.x - h3dSa * h3dDq0.y,
+                               h3dSa * h3dDq0.x + h3dCa * h3dDq0.y);
+            h3dDetPos += h3dTv0 * (h3dDqr.x - h3dDq0.x) + h3dBv0 * (h3dDqr.y - h3dDq0.y);
+          }`;
     }
     if (surface) {
       /* 基底采样坐标：米制 uv，加上纹样姿态的位移（没开镜像/转向时 h3dPatDq = 0）。
@@ -368,7 +394,8 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
       colorBlock += baked
         ? `
           vec2 h3dSt = (vUvM + ${patternReady ? 'h3dPatDq * uTexScale' : 'vec2(0.0)'}) / uSize;
-          diffuseColor.rgb *= texture2D(uBakedColor, h3dSt).rgb;`
+          diffuseColor.rgb *= texture2D(uBakedColor, h3dSt).rgb;
+`
         : `
           vec2 h3dSt = (vUvM + ${patternReady ? 'h3dPatDq * uTexScale' : 'vec2(0.0)'}) / uSize;
           vec3 h3dCol;
@@ -482,11 +509,17 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
         `#include <normal_fragment_maps>
         {
           /* 旋转：绕竖直轴转"噪声体"的采样坐标。
-             噪声是 3D 的，所以墙上、地上都成立；转到哪儿都不会拉断平铺。 */
+             噪声是 3D 的，所以墙上、地上都成立；转到哪儿都不会拉断平铺。
+             跟随旋转（人字拼）时，采样坐标换成人字拼切过的世界位置 h3dDetPos；
+             像素足迹仍然用原始世界位置算（旋转不改变采样率，用切过的位置反而
+             会在板缝处把 LOD 抖一下）。 */
           float h3dCr = cos(uDetRot);
           float h3dSr = sin(uDetRot);
+          vec3 h3dDetS = ${patternReady ? 'h3dDetPos' : 'vH3dWPos'};
           vec3 h3dWp0 = vec3(h3dCr * vH3dWPos.x - h3dSr * vH3dWPos.z, vH3dWPos.y,
                              h3dSr * vH3dWPos.x + h3dCr * vH3dWPos.z);
+          vec3 h3dWpS = vec3(h3dCr * h3dDetS.x - h3dSr * h3dDetS.z, h3dDetS.y,
+                             h3dSr * h3dDetS.x + h3dCr * h3dDetS.z);
 
           /* 带限：一个像素在世界里跨过的距离超过"最细那一轴"的周期时，噪声已经不是
              细节而是随机数 —— 法线被掰到随机方向、点积变负，整片表面发黑。跟贴图
@@ -499,7 +532,7 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
           float h3dLod = 1.0 - smoothstep(h3dCell * 0.22, h3dCell * 0.85, h3dFp);
           float h3dD = uDetAmount * h3dLod;
 
-          vec3 h3dWp = h3dWp0 * uDetScale * uDetAspect.xyz;
+          vec3 h3dWp = h3dWpS * uDetScale * uDetAspect.xyz;
           float h3dN1 = h3dVNoise3(h3dWp, uSeed);
           float h3dN2 = h3dVNoise3(h3dWp * 3.7 + 19.3, uSeed);
 

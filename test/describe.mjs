@@ -86,7 +86,7 @@ test('describe() 自报的能力与已有基底一致', () => {
 
 test('describe() 给出纹样出厂参数（调用者不该自己抄一张表）', () => {
   const d = describeMod.describeRenderer();
-  assert.deepEqual(Object.keys(d.overlayDefault).sort(), ['checker', 'plank', 'stripe', 'tile']);
+  assert.deepEqual(Object.keys(d.overlayDefault).sort(), ['checker', 'herringbone', 'plank', 'stripe', 'tile']);
   for (const [kind, v] of Object.entries(d.overlayDefault)) {
     assert.ok(v.cell[0] > 0 && v.cell[1] > 0, `${kind} 没有格子`);
     assert.ok(v.seam > 0, `${kind} 没有缝宽（0 的缝等于不画）`);

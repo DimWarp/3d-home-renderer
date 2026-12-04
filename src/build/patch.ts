@@ -21,6 +21,7 @@ import { createMaterial } from '../materials/createMaterial.js';
 import {
   isOverlayKind, overlayPattern, writePatternUniforms,
   type OverlayTuning, type PatternUniforms,
+  isOverlayPose,
 } from '../materials/pattern.js';
 import type { BuiltScene } from './buildScene.js';
 
@@ -64,17 +65,19 @@ export interface MaterialParamsPatch {
   unevennessRotate90?: boolean;
   unevennessAmount?: number;
   /** 纹样层：'none' | 'stripe' | 'checker' | 'plank' | 'tile' / 强度 0~100 */
-  overlayTexture?: 'none' | 'stripe' | 'checker' | 'plank' | 'tile';
+  overlayTexture?: 'none' | 'stripe' | 'checker' | 'plank' | 'tile' | 'herringbone';
   overlayStrength?: number;
   /**
    * 整层转 90°（只转纹样，不转基底）。原来的 `overlayScale` 已删除：
    * 格子现在由 `overlayLength/Width/Band` 按米直接给，不再有整体倍率。
    */
   overlayRotate?: boolean;
-  /** 每格随机镜像（翻 x / 翻 y / 双轴） */
-  overlayMirror?: boolean;
-  /** 每格随机转 0/90/180/270（只对方形格有效） */
-  overlayRotate4?: boolean;
+  /**
+   * 每格姿态 —— **三选一，互斥**（缺省 'none'）。可选值随纹样种类不同：
+   * 板条只有 'mirror'，方砖有 'mirror' / 'rotate4' / 'tileRotate'。
+   * `describe().overlayParams[kind]` 给出当前种类可用的那一组。
+   */
+  overlayPose?: 'none' | 'mirror' | 'rotate4' | 'tileRotate';
   /* 纹样层的逐项工艺量（legacy 面板里"纹 · xx"那一组）。每一种纹样只认其中一部分，
      不适用的项会被忽略（例如板条的错缝参数对方砖没有意义）。 */
   /** 缝宽（米） */
@@ -139,7 +142,7 @@ const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
 /* 纹样层所有可 patch 的项。用一张表而不是逐条 ||，新增一项时不会漏掉触发条件 */
 const OVERLAY_KEYS = [
   'overlayTexture', 'overlayStrength',
-  'overlayRotate', 'overlayMirror', 'overlayRotate4',
+  'overlayRotate', 'overlayPose',
   'overlaySeam', 'overlayDepth', 'overlayTint', 'overlayColor',
   'overlayLength', 'overlayWidth', 'overlayBand',
   'overlayStagger', 'overlayRows', 'overlayDist',
@@ -257,7 +260,7 @@ function writeParams(mat: Material, patchIn: MaterialParamsPatch, path: string, 
       'colors', 'size', 'params', 'seed', 'bump', 'detailScale', 'detailAmount',
       'seam', 'seamDepth', 'seamTint', 'seamAmount',
       'overlayTexture', 'overlayStrength',
-      'overlayRotate', 'overlayMirror', 'overlayRotate4',
+      'overlayRotate', 'overlayPose',
       'overlaySeam', 'overlayDepth', 'overlayTint', 'overlayColor',
       'overlayLength', 'overlayWidth', 'overlayBand',
       'overlayStagger', 'overlayRows', 'overlayDist',
@@ -426,8 +429,10 @@ function writeParams(mat: Material, patchIn: MaterialParamsPatch, path: string, 
         put('rows', patchIn.overlayRows === undefined ? undefined : Math.max(1, Math.round(patchIn.overlayRows)));
         put('dist', patchIn.overlayDist);
         put('rotate', patchIn.overlayRotate);
-        put('mirror', patchIn.overlayMirror);
-        put('rotate4', patchIn.overlayRotate4);
+        /* 姿态三选一：一个字段覆盖三个旧开关，选"无"就是 pose:'none' */
+        if (patchIn.overlayPose !== undefined) {
+          t.pose = isOverlayPose(patchIn.overlayPose) ? patchIn.overlayPose : 'none';
+        }
         /* 方砖/方格是正方形：给了"砖边/边长"就两个轴一起走，
            没给 width 时 overlayPattern 自己会把两边对齐。 */
         if (kind === 'tile' || kind === 'checker' || kind === 'stripe') delete t.width;

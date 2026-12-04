@@ -75,8 +75,8 @@ export interface IRSurface {
  * 合一的话，换板长就得连木纹一起缩放，木纹会跟着变大变小。
  */
 export interface IRPattern {
-  /** 拼法：plank 错缝板条 / tile 方砖 / stripe 条纹 / checker 方格 */
-  kind: 'plank' | 'tile' | 'stripe' | 'checker';
+  /** 拼法：plank 错缝板条 / tile 方砖 / stripe 条纹 / checker 方格 / herringbone 人字拼 */
+  kind: 'plank' | 'tile' | 'stripe' | 'checker' | 'herringbone';
   /** 一块料多大（米）[沿 u, 沿 v]；plank 是 [板长, 板宽] */
   cell?: [number, number];
   /** 错缝：每行相对上一行平移多少块（0 齐缝 / 0.5 错半块） */
@@ -93,10 +93,13 @@ export interface IRPattern {
   color?: string | number;
   /** 整层转 90°（只转纹样，不转基底） */
   rotate?: boolean;
-  /** 每格随机镜像（翻 x / 翻 y / 双轴） */
-  mirror?: boolean;
-  /** 每格随机转 0/90/180/270（只对方形格有效） */
-  rotate4?: boolean;
+  /**
+   * 每格姿态 —— **三选一，互斥**（缺省 'none'）：
+   * `mirror` 随机镜像 / `rotate4` 随机转 0/90/180/270 / `tileRotate` 方砖棋盘格隔块转 90°。
+   * 它们描述"这一格是什么姿态"，不是三个独立开关；哪些值对哪种纹样可用由
+   * `describe().overlayParams[kind]` 给（板条目前只有 `mirror`）。
+   */
+  pose?: 'none' | 'mirror' | 'rotate4' | 'tileRotate';
 }
 
 export interface IRMaterial {
@@ -139,11 +142,12 @@ export interface IRMaterial {
    * 纹样层（§8.8 的 `overlayTexture*`）：UV 空间的印花样，和 `pattern` 共用一条通道。
    * - `texture`：'none' | 'stripe' | 'checker' | 'plank' | 'tile'
    * - `strength`：0~100，百分比（0 = 看不出）
-   * - `rotate` / `mirror` / `rotate4`：姿态开关（整层 90° / 每格镜像 / 每格转向）；
+   * - `rotate` / `mirror` / `rotate4` / `tileRotate`：姿态开关（整层 90° / 每格镜像 /
+   *   每格随机转向 / 方砖按棋盘格隔一块转 90°）；
    *   和 `pattern` 里的同名项是同一件事，写哪边都行。
    */
   overlay?: {
-    texture?: 'none' | 'stripe' | 'checker' | 'plank' | 'tile';
+    texture?: 'none' | 'stripe' | 'checker' | 'plank' | 'tile' | 'herringbone';
     strength?: number;
     /** 逐项工艺量（对应 legacy 面板的"纹 · xx"）：只有写了的才覆盖出厂值。
      *  每种纹样只认其中一部分 —— 板条认板长/板宽/错缝，方砖只认砖边，条纹只认条带宽。 */
@@ -158,8 +162,8 @@ export interface IRMaterial {
     rows?: number;
     dist?: number;
     rotate?: boolean;
-    mirror?: boolean;
-    rotate4?: boolean;
+    /** 每格姿态（互斥）：'none' | 'mirror' | 'rotate4' | 'tileRotate' */
+    pose?: 'none' | 'mirror' | 'rotate4' | 'tileRotate';
   } | null;
   /** 颜色贴图 id */
   map?: string | null;

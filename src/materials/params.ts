@@ -77,10 +77,21 @@ export const OVERLAY_PARAMS: Record<string, MaterialParamSchema[]> = (() => {
   const color = (def: string, label = '缝色'): MaterialParamSchema => base(
     'material.overlay.color', 'overlayColor', label, def, { type: 'color' },
   );
-  /* 勾选项（legacy 的 CHK）：默认全关 —— 它们只是"打散平铺重复"的修饰，
-     出厂状态该是最朴素的那一种。 */
-  const flag = (key: string, ir: string, label: string, note?: string): MaterialParamSchema =>
-    base(key, ir, label, false, { type: 'bool', ...(note ? { note } : {}) });
+  /* 每格姿态：**一个下拉、三选一**，缺省「无」。
+     以前是三个独立勾选，但它们是同一件事的互斥取值（一格只能有一种姿态）；
+     下拉天然表达"互斥"，也不会出现"镜像 + 随机转向同时勾着"这种没定义的状态。
+     每种纹样只列自己支持的那几个值 —— 板条目前只有镜像，方砖多两个 90° 转向。 */
+  const pose = (
+    options: string[], labels: Record<string, string>,
+  ): MaterialParamSchema => base(
+    'material.overlay.pose', 'overlayPose', '每格姿态', 'none',
+    {
+      type: 'enum', options, optionLabels: labels,
+      note: options.length > 2
+        ? '三选一（互斥）：只改变砖面纹理的采样方向，缝位置不变'
+        : '只改变板面纹理的采样方向，缝位置不变',
+    },
+  );
   return {
     /* 板条：板长 / 板宽 / 缝 / 色差 / 错缝规则 */
     plank: [
@@ -99,20 +110,40 @@ export const OVERLAY_PARAMS: Record<string, MaterialParamSchema[]> = (() => {
         { type: 'float', min: 1, max: 8, step: 1, unit: '行' }),
       base('material.overlay.dist', 'overlayDist', '错位距离', 1,
         { type: 'float', min: 0, max: 1, step: 0.02, unit: '板长' }),
-      /* 窄条转 90° 尺寸不守恒，所以板条只给镜像（legacy 同：mir=1, rot4 无） */
-      flag('material.overlay.mirror', 'overlayMirror', '随机镜像',
-        '每块板随机翻 x / 翻 y / 双轴，打散"整片地板同一张木纹"的重复感'),
+      /* 窄条转 90° 尺寸不守恒，所以板条只有镜像（legacy 同：mir=1, rot4 无）；
+         以后要加"每行交替转 180°"这类，往这个下拉里加值即可，数据结构不用动。 */
+      pose(['none', 'mirror'], { none: '无', mirror: '随机镜像' }),
     ],
     /* 方砖：只有砖边（正方形）+ 缝 + 色差 */
     tile: [
       base('material.overlay.length', 'overlayLength', '砖边', 0.6,
         { type: 'float', min: 0.2, max: 1.6, step: 0.01, unit: 'm' }),
       seam(0.006), depth(0.55), color('#4a453e'), tint(0.1, '每块色差'),
-      /* 方砖是正方形，镜像与 90° 转向都成立（两个可以同时开，共 8 种姿态） */
-      flag('material.overlay.mirror', 'overlayMirror', '随机镜像',
-        '每块砖随机翻 x / 翻 y / 双轴，打散石纹的平铺重复'),
-      flag('material.overlay.rotate4', 'overlayRotate4', '随机旋转',
-        '每块砖随机转 0/90/180/270（只对方形格；转 90° 尺寸守恒）'),
+      /* 方砖是正方形，三种姿态都成立（互斥，一个下拉选一种）：
+         无 / 随机镜像 / 随机旋转 / 棋盘格错位旋转。 */
+      pose(
+        ['none', 'mirror', 'rotate4', 'tileRotate'],
+        { none: '无', mirror: '随机镜像', rotate4: '随机旋转', tileRotate: '棋盘格错位旋转' },
+      ),
+    ],
+    /* 人字拼：板长 + 板宽（长宽取整数比，否则铺不满；shader 按四舍五入取整） */
+    herringbone: [
+      base('material.overlay.length', 'overlayLength', '板长', 0.6,
+        {
+          type: 'float', min: 0.2, max: 2.4, step: 0.01, unit: 'm',
+          note: '长宽必须成整数比（人字拼只对整数比的长方形成立）；不是整数时按四舍五入取整',
+        }),
+      base('material.overlay.width', 'overlayWidth', '板宽', 0.12,
+        { type: 'float', min: 0.04, max: 0.4, step: 0.005, unit: 'm' }),
+      /* 只给"干净的缝"：没有每块色差（人字拼的板本来就靠方向区分，再叠深浅
+         色块会显得脏；需要做旧/拼色的调用者可以显式写 overlay.tint）。
+         姿态只有「跟随旋转」：隔一块沿板长方向把基底（颜色/法线/整体凹凸）
+         转 90°，木纹方向跟着拼条走。 */
+      pose(
+        ['none', 'followRotate', 'followRotate90'],
+        { none: '无', followRotate: '跟随旋转', followRotate90: '跟随旋转 90°' },
+      ),
+      seam(0.002), depth(0.4), color('#2a1a0e'),
     ],
     /* 条纹：条带宽 + 线宽 + 明暗差 */
     stripe: [
@@ -196,8 +227,11 @@ export const MATERIAL_PARAM_DEFS: MaterialParamDef[] = [
     /* 面板上这一组已经叫「纹样」了，标签再写"纹样贴图叠加层"会折成三行；
        下拉本身显示的就是"板条/方砖"，叫「叠加层」够清楚，也和 §8.8 的字段名对得上 */
     key: 'material.overlay.texture', ir: 'overlayTexture', label: '叠加层', group: '纹样',
-    type: 'enum', options: ['none', 'stripe', 'checker', 'plank', 'tile'],
-    optionLabels: { none: '无', plank: '板条', tile: '方砖', stripe: '条纹', checker: '方格' },
+    type: 'enum', options: ['none', 'stripe', 'checker', 'plank', 'tile', 'herringbone'],
+    optionLabels: {
+      none: '无', plank: '板条', tile: '方砖', stripe: '条纹',
+      checker: '方格', herringbone: '人字拼',
+    },
     affects: 'uniform', cost: 'cheap', categories: ALL,
     note: '整层常驻（uPatAmt=0 时不生效），所以换纹样只写 uniform、不重编译',
   },

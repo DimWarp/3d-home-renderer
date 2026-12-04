@@ -110,10 +110,9 @@ export interface OverlayDefault {
   stagger: 'random' | 'rows';
   rows: number;
   dist: number;
-  /** 姿态开关的出厂状态（目前全关） */
+  /** 姿态：整层 90° 的出厂状态 + 每格姿态的缺省（三选一，缺省 none） */
   rotate: boolean;
-  mirror: boolean;
-  rotate4: boolean;
+  pose: 'none' | 'mirror' | 'rotate4' | 'tileRotate' | 'followRotate' | 'followRotate90';
 }
 
 export interface BaseParams {
@@ -125,6 +124,8 @@ export interface BaseParams {
   bump: number;
   labels: string[];
   ranges: [number, number, number][];
+  /** 出厂随机种子：新建这个基底的材质时用它，保证"同一块料"每次选出来长得一样 */
+  seed: number;
   metalness: number;
   sheen: number;
   clearcoat: number;
@@ -319,6 +320,7 @@ export function describeRenderer(
     bump: def.bump,
     labels: [...def.labels],
     ranges: def.ranges.map((r) => [...r] as [number, number, number]),
+    seed: def.seed,
     metalness: def.metalness ?? 0,
     sheen: def.sheen ?? 0,
     clearcoat: def.clearcoat ?? 0,

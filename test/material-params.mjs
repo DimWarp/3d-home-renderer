@@ -189,9 +189,8 @@ test('每一项参数都有 IR 落点：normalize 收下、不告警', () => {
   assert.equal(m.patternAmount, 0.6);
   /* 条纹的"格子"只有条带宽一个维度：沿 v 一个周期 16cm（不再是 4m） */
   assert.deepEqual(m.pattern.cell, [4, 0.16]);
-  assert.equal(m.pattern.rotate, false, '姿态开关默认全关');
-  assert.equal(m.pattern.mirror, false);
-  assert.equal(m.pattern.rotate4, false);
+  assert.equal(m.pattern.rotate, false, '整层姿态默认关');
+  assert.equal(m.pattern.pose, 'none', '每格姿态默认「无」');
 });
 
 test('内建材质是 physical（否则 clearcoat/透射的 patch 会静默无效）；纯数据材质仍是 standard', () => {
@@ -310,41 +309,74 @@ test('换纹样写的是**全套**工艺参数，不是只改 kind 与格子', (
   assert.deepEqual(h.overlay, { kind: 'plank', strength: 1, tuning: {} });
 });
 
-test('纹样姿态：旋转 90° / 随机镜像 / 随机转向各自落到 uniform，且默认全关', () => {
+test('纹样姿态：整层 90° 一个开关；每格姿态是**三选一下拉**（互斥），落到同一个 uniform', () => {
   const built = builtFor({ base: 'concrete' });
   const h = built.objects.get('b').material.userData.h3d;
   const u = h.uniforms;
   applyPatch(built, [{
     op: 'materialParams', id: 'b', slot: 0, params: { overlayTexture: 'tile' },
   }], () => {});
-  assert.equal(u.uPatRot.value, 0, '出厂不该开着旋转');
-  assert.equal(u.uPatMir.value, 0, '出厂不该开着镜像');
-  assert.equal(u.uPatRot4.value, 0, '出厂不该开着随机转向');
+  assert.equal(u.uPatRot.value, 0, '出厂不该开着整层旋转');
+  assert.equal(u.uPatPose.value, 0, '出厂姿态应该是「无」');
 
+  /* 三选一：改一个就整体替换，不存在"两个同时开着"的状态 */
   applyPatch(built, [{
-    op: 'materialParams', id: 'b', slot: 0,
-    params: { overlayRotate: true, overlayMirror: true, overlayRotate4: true },
+    op: 'materialParams', id: 'b', slot: 0, params: { overlayRotate: true, overlayPose: 'mirror' },
   }], () => {});
   assert.equal(u.uPatRot.value, 1, '整层旋转没写');
-  assert.equal(u.uPatMir.value, 1, '随机镜像没写');
-  assert.equal(u.uPatRot4.value, 1, '方砖是正方形，随机转向该生效');
+  assert.equal(u.uPatPose.value, 1, '随机镜像没写');
+
+  applyPatch(built, [{ op: 'materialParams', id: 'b', slot: 0, params: { overlayPose: 'rotate4' } }], () => {});
+  assert.equal(u.uPatPose.value, 2, '随机旋转没写（方砖是正方形，该生效）');
+
+  applyPatch(built, [{ op: 'materialParams', id: 'b', slot: 0, params: { overlayPose: 'tileRotate' } }], () => {});
+  assert.equal(u.uPatPose.value, 3, '棋盘格错位旋转没写（方砖 + 正方形格）');
+
+  applyPatch(built, [{ op: 'materialParams', id: 'b', slot: 0, params: { overlayPose: 'none' } }], () => {});
+  assert.equal(u.uPatPose.value, 0, '选「无」要能把姿态关掉');
 
   /* 只动强度：姿态与格子都不许跳回出厂值 */
-  applyPatch(built, [{
-    op: 'materialParams', id: 'b', slot: 0, params: { overlayStrength: 40 },
-  }], () => {});
+  applyPatch(built, [{ op: 'materialParams', id: 'b', slot: 0, params: { overlayPose: 'mirror' } }], () => {});
+  applyPatch(built, [{ op: 'materialParams', id: 'b', slot: 0, params: { overlayStrength: 40 } }], () => {});
   assert.deepEqual([u.uPatCell.value.x, u.uPatCell.value.y], [0.6, 0.6], '只动强度，格子变了');
-  assert.equal(u.uPatRot.value, 1, '只动强度，旋转被重置了');
-  assert.equal(u.uPatMir.value, 1, '只动强度，镜像被重置了');
+  assert.equal(u.uPatRot.value, 1, '只动强度，整层旋转被重置了');
+  assert.equal(u.uPatPose.value, 1, '只动强度，姿态被重置了');
   assert.equal(Number(u.uPatAmt.value.toFixed(2)), 0.4);
 
-  /* 窄条转 90° 尺寸不守恒：板条上 rotate4 要被挡住（UI 也不给这个开关） */
+  /* 窄条转 90° 尺寸不守恒：板条上转向类姿态要被挡住（UI 也不给这两个值） */
   applyPatch(built, [{
-    op: 'materialParams', id: 'b', slot: 0, params: { overlayTexture: 'plank', overlayRotate4: true },
+    op: 'materialParams', id: 'b', slot: 0, params: { overlayTexture: 'plank', overlayPose: 'rotate4' },
   }], () => {});
-  assert.equal(u.uPatRot4.value, 0, '板条不是正方形，随机转向必须挡住');
+  assert.equal(u.uPatPose.value, 0, '板条不是正方形，随机转向必须挡住');
   assert.deepEqual([u.uPatCell.value.x, u.uPatCell.value.y], [1.9, 0.4]);
-  assert.equal(u.uPatMir.value, 0, '换种类该把上个种类的姿态清掉');
+  /* 板条上镜像仍成立 */
+  applyPatch(built, [{ op: 'materialParams', id: 'b', slot: 0, params: { overlayPose: 'mirror' } }], () => {});
+  assert.equal(u.uPatPose.value, 1, '板条支持随机镜像');
+});
+
+test('人字拼「跟随旋转」：落成 pose code 4；其它种类上给这个值被挡住', () => {
+  const built = builtFor({ base: 'oak' });
+  const h = built.objects.get('b').material.userData.h3d;
+  const u = h.uniforms;
+  applyPatch(built, [{
+    op: 'materialParams', id: 'b', slot: 0,
+    params: { overlayTexture: 'herringbone', overlayLength: 0.6, overlayWidth: 0.12 },
+  }], () => {});
+  assert.equal(u.uPatPose.value, 0, '出厂是「无」');
+  applyPatch(built, [{ op: 'materialParams', id: 'b', slot: 0, params: { overlayPose: 'followRotate' } }], () => {});
+  assert.equal(u.uPatPose.value, 4, '跟随旋转没落到 uniform');
+  applyPatch(built, [{ op: 'materialParams', id: 'b', slot: 0, params: { overlayPose: 'followRotate90' } }], () => {});
+  assert.equal(u.uPatPose.value, 5, '跟随旋转 90° 没落到 uniform');
+  /* 非人字拼只认自己的枚举：跟随旋转必须被挡住 */
+  applyPatch(built, [{
+    op: 'materialParams', id: 'b', slot: 0, params: { overlayTexture: 'tile', overlayPose: 'followRotate' },
+  }], () => {});
+  assert.equal(u.uPatPose.value, 0, '方砖不该接受「跟随旋转」');
+  /* 人字拼也不接受方砖的镜像/随机转向 */
+  applyPatch(built, [{
+    op: 'materialParams', id: 'b', slot: 0, params: { overlayTexture: 'herringbone', overlayPose: 'mirror' },
+  }], () => {});
+  assert.equal(u.uPatPose.value, 0, '人字拼不该接受随机镜像');
 });
 
 test('无基底材质上写纹样：给明确 warning，不再静默丢弃', () => {
@@ -396,14 +428,15 @@ test('老场景只写 pattern：归一化后也能读到纹样状态（面板不
   assert.deepEqual(product.pattern.cell, [0.6, 0.6]);
   assert.equal(product.patternAmount, 0.6);
 
-  /* 姿态开关跟着 overlay 走（默认关，写 true 才开） */
+  /* 姿态跟着 overlay 走：整层 90° 是独立勾选，每格姿态是互斥的一个值 */
   const posed = mk({
     base: 'oak',
-    overlay: { texture: 'tile', strength: 80, rotate: true, mirror: true, rotate4: true },
+    overlay: { texture: 'tile', strength: 80, rotate: true, pose: 'tileRotate' },
   });
-  assert.deepEqual([posed.pattern.rotate, posed.pattern.mirror, posed.pattern.rotate4], [true, true, true]);
+  assert.equal(posed.pattern.rotate, true);
+  assert.equal(posed.pattern.pose, 'tileRotate');
   assert.deepEqual(posed.overlay, {
-    texture: 'tile', strength: 80, rotate: true, mirror: true, rotate4: true,
+    texture: 'tile', strength: 80, rotate: true, pose: 'tileRotate',
   });
 
   /* 显式 none：这一层关掉，overlay 记成 none（面板显示"无"，画面也确实没有） */
@@ -496,18 +529,65 @@ test('纹样逐项：换种类 = 换一套参数（板长不会跟着到方砖�
   assert.equal(u.uPatKind.value, 1);
 });
 
+test('每格姿态：一个枚举字段，存盘能读回；老数据的三个布尔仍认（互斥折算）', () => {
+  const { ir, warnings } = normalizeIR({
+    version: 1,
+    assets: {},
+    materials: {
+      pose: { base: 'concrete', overlay: { texture: 'tile', strength: 100, pose: 'tileRotate' } },
+      off: { base: 'concrete', overlay: { texture: 'tile', strength: 100 } },
+      /* 老数据：三个布尔同时写着（合法数据不该这样，但历史 JSON 可能有） */
+      legacy: { base: 'concrete', overlay: { texture: 'tile', strength: 100, mirror: true, rotate4: true, tileRotate: true } },
+    },
+    items: [],
+    lights: { slots: [] },
+  });
+  assert.deepEqual(warnings.filter((w) => w.code !== 'LIGHTS_EMPTY'), []);
+  assert.equal(ir.materials.get('pose').pattern.pose, 'tileRotate');
+  assert.equal(ir.materials.get('pose').overlay.pose, 'tileRotate', '产品级 overlay 要能读回这一项（面板/存盘靠它）');
+  assert.equal(ir.materials.get('off').pattern.pose, 'none');
+  /* 三个布尔同时真：按互斥优先级折成一条（tileRotate > rotate4 > mirror） */
+  assert.equal(ir.materials.get('legacy').pattern.pose, 'tileRotate');
+  assert.equal(ir.materials.get('legacy').overlay.pose, 'tileRotate');
+});
+
+test('人字拼：选它能落到 kind=4，板长/板宽进格子，且没有姿态', () => {
+  const built = builtFor({ base: 'oak' });
+  const h = built.objects.get('b').material.userData.h3d;
+  const u = h.uniforms;
+  const warnings = applyPatch(built, [{
+    op: 'materialParams', id: 'b', slot: 0,
+    params: { overlayTexture: 'herringbone', overlayLength: 0.6, overlayWidth: 0.12 },
+  }], () => {});
+  assert.deepEqual(warnings, []);
+  assert.equal(u.uPatKind.value, 4, 'herringbone 的 kind 码是 4');
+  assert.deepEqual([u.uPatCell.value.x, u.uPatCell.value.y], [0.6, 0.12]);
+  assert.equal(u.uPatPose.value, 0, '人字拼不该有每格姿态');
+});
+
 test('纹样逐项：每种纹样的参数面来自 describe().overlayParams（按种类裁剪）', async () => {
   const d = await describeOf();
   const irs = (k) => new Set(d.overlayParams[k].map((p) => p.ir));
   assert.ok(irs('plank').has('overlayLength') && irs('plank').has('overlayWidth'), '板条缺板长/板宽');
   assert.ok(irs('plank').has('overlayStagger') && irs('plank').has('overlayRows'), '板条缺错缝参数');
-  assert.ok(irs('plank').has('overlayMirror'), '板条缺随机镜像');
-  assert.equal(irs('plank').has('overlayRotate4'), false, '板条是窄条，转 90° 会把纹理拉变形');
+  /* 每格姿态是一个下拉（三选一），按种类列自己支持的取值 */
+  const poseOf = (k) => d.overlayParams[k].find((p) => p.ir === 'overlayPose');
+  assert.deepEqual(poseOf('plank').options, ['none', 'mirror'], '板条目前只有随机镜像');
+  assert.deepEqual(poseOf('tile').options, ['none', 'mirror', 'rotate4', 'tileRotate'], '方砖三种姿态都要有');
+  assert.equal(poseOf('stripe'), undefined, '条纹没有姿态');
+  assert.equal(poseOf('checker'), undefined, '方格没有姿态');
+  assert.equal(poseOf('tile').def, 'none', '姿态缺省是「无」');
   assert.equal(irs('tile').has('overlayRows'), false, '方砖不该出现错缝行数（齐缝铺）');
   assert.equal(irs('tile').has('overlayWidth'), false, '方砖是正方形，只该有一个边长');
-  assert.ok(irs('tile').has('overlayMirror') && irs('tile').has('overlayRotate4'), '方砖缺镜像/随机转向');
+
   assert.ok(irs('stripe').has('overlayBand'), '条纹缺条带宽');
   assert.ok(irs('checker').has('overlayLength'), '方格缺边长');
+  /* 人字拼：板长 + 板宽（长宽比要整数，否则铺不满） */
+  assert.ok(irs('herringbone').has('overlayLength') && irs('herringbone').has('overlayWidth'),
+    '人字拼缺板长/板宽');
+  /* 人字拼的姿态只有「跟随旋转」：沿板长方向隔块转 90°（颜色/法线/整体凹凸一起转） */
+  assert.deepEqual(poseOf('herringbone').options,
+    ['none', 'followRotate', 'followRotate90'], '人字拼的姿态应该是 无 / 跟随旋转 / 跟随旋转 90°');
   for (const k of ['plank', 'tile', 'stripe', 'checker']) {
     for (const ir of ['overlaySeam', 'overlayDepth', 'overlayTint', 'overlayColor']) {
       assert.ok(irs(k).has(ir), `${k} 缺 ${ir}（缝的四个量是所有纹样共有的）`);
@@ -519,7 +599,7 @@ test('纹样逐项：每种纹样的参数面来自 describe().overlayParams（�
     for (const p of d.overlayParams[k]) {
       const key = { overlaySeam: 'seam', overlayDepth: 'depth', overlayTint: 'tint',
         overlayColor: 'color', overlayStagger: 'stagger', overlayRows: 'rows',
-        overlayDist: 'dist', overlayMirror: 'mirror', overlayRotate4: 'rotate4' }[p.ir];
+        overlayDist: 'dist', overlayPose: 'pose' }[p.ir];
       if (key) assert.equal(p.def, vault[k][key], `${k}.${p.ir} 的出厂值和 OVERLAY_DEFAULT 不一致`);
     }
   }

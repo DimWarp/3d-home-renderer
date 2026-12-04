@@ -23,7 +23,7 @@
  *    （"拉链"）；这个图案解析可导，直接求导就得到逐像素精确的坡度。
  *    代价是**高度公式和梯度公式必须同步改**，而且解析梯度不会随距离淡出，
  *    得自己按"缝有几个像素宽"收掉（见函数尾部的 gLod）。
- * 6. **姿态开关（旋转 90° / 每格随机镜像 / 每格随机转向）只动基底纹理**。
+ * 6. **姿态（整层旋转 90° / 每格姿态三选一）只动基底纹理**。
  *    缝是格边，镜像/转向之后仍然落在原处；能看出区别的是每块料内部的木纹/石纹。
  *    实现是给调用者返回一个"本格采样位移"（poseDq），由注入段加到基底的米制 uv 上，
  *    颜色 / 粗糙度 / 法线三张贴图共用同一个位移 —— 只挪颜色不挪法线，
@@ -61,31 +61,47 @@ export const OVERLAY_DEFAULT = {
   plank: {
     cell: [1.9, 0.4] as [number, number], seam: 0.0055, depth: 0.58, tint: 0.12,
     color: '#2a1a0e', stagger: 'random' as const, rows: 2, dist: 1,
-    rotate: false, mirror: false, rotate4: false,
+    rotate: false, pose: 'none' as OverlayPose,
   },
   /* 方砖：30cm 见方太碎，取 60cm；缝宽 6mm 才在常规视距下读得出"砖"。同理给一点块间色差 */
   tile: {
     cell: [0.6, 0.6] as [number, number], seam: 0.006, depth: 0.55, tint: 0.1,
     color: '#4a453e', stagger: 'rows' as const, rows: 2, dist: 0,
-    rotate: false, mirror: false, rotate4: false,
+    rotate: false, pose: 'none' as OverlayPose,
   },
   /* 条纹：横向色带（一张料 4m 宽、带高 16cm、实心 7cm） */
   stripe: {
     cell: [4, 0.16] as [number, number], seam: 0.07, depth: 0.1, tint: 0,
     color: '#6b5f4e', stagger: 'rows' as const, rows: 1, dist: 0,
-    rotate: false, mirror: false, rotate4: false,
+    rotate: false, pose: 'none' as OverlayPose,
+  },
+  /* 人字拼（herringbone / 桧垣）：长宽**整数比**（默认 5:1，一块 60×12cm）。
+     格子取「板长 × 板宽」；缝宽/色差/缝色与其它纹样同义。
+     长宽比不是整数时映射会有缝/叠（数学上人字拼只能由整数比的矩形铺满），
+     shader 里按四舍五入取整，所以两轴最好按整数倍给。 */
+  herringbone: {
+    /* tint 0：人字拼只要"干净的缝"，不要每块随机的深浅色块（用户 2026-12-04 拍板） */
+    cell: [0.6, 0.12] as [number, number], seam: 0.002, depth: 0.4, tint: 0,
+    color: '#2a1a0e', stagger: 'rows' as const, rows: 1, dist: 0,
+    rotate: false, pose: 'none' as OverlayPose,
   },
   /* 方格：棋盘色差是主角，缝只做格边 */
   checker: {
     cell: [0.45, 0.45] as [number, number], seam: 0.008, depth: 0.22, tint: 0.22,
     color: '#3f3a33', stagger: 'rows' as const, rows: 1, dist: 0,
-    rotate: false, mirror: false, rotate4: false,
+    rotate: false, pose: 'none' as OverlayPose,
   },
 };
 
 export type OverlayKind = keyof typeof OVERLAY_DEFAULT;
 
-export const OVERLAY_KINDS: OverlayKind[] = ['plank', 'tile', 'stripe', 'checker'];
+export const OVERLAY_KINDS: OverlayKind[] = ['plank', 'tile', 'stripe', 'checker', 'herringbone'];
+
+/** 每格姿态（互斥）。'none' = 不做姿态处理 */
+export const OVERLAY_POSES = ['none', 'mirror', 'rotate4', 'tileRotate', 'followRotate', 'followRotate90'] as const;
+export type OverlayPose = (typeof OVERLAY_POSES)[number];
+export const isOverlayPose = (v: unknown): v is OverlayPose =>
+  typeof v === 'string' && (OVERLAY_POSES as readonly string[]).includes(v);
 
 export const isOverlayKind = (v: unknown): v is OverlayKind =>
   typeof v === 'string' && (OVERLAY_KINDS as string[]).includes(v);
@@ -118,10 +134,19 @@ export interface OverlayTuning {
   dist?: number;
   /** 整层旋转 90°（只转纹样，不转基底；原来「纹样缩放」的位置） */
   rotate?: boolean;
-  /** 每格随机镜像（翻 x / 翻 y / 双轴） */
-  mirror?: boolean;
-  /** 每格随机转 0/90/180/270（只对正方形格有效） */
-  rotate4?: boolean;
+  /**
+   * 每格姿态：**三选一（互斥）**，缺省 `'none'`。
+   * - `'mirror'`    每格随机镜像（翻 x / 翻 y / 双轴）
+   * - `'rotate4'`   每格随机转 0/90/180/270（只对正方形格有效）
+   * - `'tileRotate'` 棋盘格隔一块转 90°（确定性，只对方砖、正方形格）
+   * 三者同时只可能有一个：它们写的是"这一格是什么姿态"，不是三个独立开关。
+   * - `'followRotate'` 跟随旋转：基底纹理沿"板/砖的长轴"走（拼条切开、相邻差 90°）
+   * - `'followRotate90'` 跟随旋转 90°：同上再转 90°（纹理横跨拼条；有人喜欢这个手感）
+   *   （人字拼专用：颜色、法线、整体凹凸一起转）。
+   * 哪些值对哪些纹样可用由 `describe().overlayParams[种类]` 给（板条只有 mirror，
+   * 人字拼只有 followRotate）。
+   */
+  pose?: OverlayPose;
 }
 
 /**
@@ -154,8 +179,7 @@ export function overlayPattern(
     tint: clampNum(o.tint ?? d.tint, 0, 1),
     color: o.color ?? d.color,
     rotate: o.rotate ?? d.rotate,
-    mirror: o.mirror ?? d.mirror,
-    rotate4: o.rotate4 ?? d.rotate4,
+    pose: o.pose ?? d.pose,
   };
 }
 
@@ -168,8 +192,9 @@ export const PATTERN_GLSL = /* glsl */ `
   uniform float uPatAmt;    // 整体强度（0 = 不拼；来自 overlayStrength / 100）
   uniform float uPatKind;   // 0 plank / 1 tile / 2 stripe / 3 checker
   uniform float uPatRot;    // 1 = 整层转 90°（只转纹样，不转基底）
-  uniform float uPatMir;    // 1 = 每格随机镜像（翻 x / 翻 y / 双轴）
-  uniform float uPatRot4;   // 1 = 每格随机转 0/90/180/270（只对方形格）
+  /* 每格姿态（互斥）：0 无 / 1 随机镜像 / 2 随机转向 / 3 方砖棋盘格隔块转 90°。
+     互斥是数据结构决定的，不是这里的 if 顺序 —— 三选一，同一时刻只有一个成立。 */
+  uniform float uPatPose;
 
   /* cover ：缝口的覆盖率   → 用缝色替换多少
      halo  ：缝外围的软暗带 → 只给 10% 权重，倒角不该被染成实心色
@@ -177,8 +202,14 @@ export const PATTERN_GLSL = /* glsl */ `
      tint  ：这一块的亮度乘数
      poseDq：这一格随机镜像/转向带来的"基底采样位移"（米，真实 q 空间）
      q     ：米 */
+  /* poseAngle / poseCenter：只有"跟随旋转"会用到 —— 基底纹理要绕板心转一个角，
+     颜色走 poseDq（位移形式），法线/整体凹凸靠这两个量在注入段做同一变换。
+     没有旋转时 poseAngle = 0，注入段直接跳过（不引入分支代价）。 */
   void h3dPattern(vec2 q, out float cover, out float halo, out vec2 gradQ,
-                  out float tint, out vec2 poseDq) {
+                  out float tint, out vec2 poseDq,
+                  out float poseAngle, out vec2 poseCenter) {
+    poseAngle = 0.0;
+    poseCenter = vec2(0.0);
     /* 整层旋转 90°：换轴即可（legacy 的 uPatRot）。
        只换纹样的坐标 —— 基底的木纹仍按原来的方向采样，这是调用者勾这个框的语义：
        "把拼缝/板条转 90°"，不是"把整块料转过来"（后者是 §8.8 textureRotation）。
@@ -187,6 +218,102 @@ export const PATTERN_GLSL = /* glsl */ `
     float len = max(uPatCell.x, 1e-3);
     float wid = max(uPatCell.y, 1e-3);
     float seam = max(uPatP.z, 1e-4);
+
+    /* ── 人字拼（herringbone，kind=4）───────────────────────────────
+       不是"格式塔"的人字（那种是平行四边形 / 鱼骨），是**长方形板的人字铺**：
+       板长 L、板宽 W（L/W 取整数），板在 ±45° 两个方向交替，端头顶着侧边。
+
+       做法：把 q 转 45°、除以板宽 → 得到"板宽为单位"的 p，再按行剪切
+       （p.x -= floor(p.y)），于是人字铺在 p 空间变成规整的 A×1 矩形网格：
+       左半格（x<A）是横板，右半格（x∈[A,2A)）是竖板，竖板用一次转置
+       （x/y 互换）把局部坐标也归到 [0,A]×[0,1]。这是 zenn 那篇 GLSL 人字拼
+       的做法；**长宽比必须是整数**，非整数时 p 空间会有缝（实测 1.5 / 2.5 都漏）。
+
+       缝/倒角/渐变都复用矩形的四个边：局部坐标到四条边的最小值就是缝距，
+       解析梯度用局部轴的 ±1 再转回 q 空间（竖板多一次轴交换）—— 与其它纹样
+       共用同一套"手推梯度、不收面积平均"的规矩，所以缝不会出拉链齿。 */
+    if (uPatKind > 3.5) {
+      float A = max(2.0, floor(len / wid + 0.5));   // 长宽比取整（人字拼只对整数比成立）
+      float W = wid;
+      /* p = R(-45°)·q / W（单位：板宽） */
+      vec2 p = vec2(qp.x + qp.y, -qp.x + qp.y) * (0.70710678 / W);
+      p.x -= floor(p.y);                            // 每行错开一整块
+      vec2 pm = vec2(mod(p.x, 2.0 * A), mod(p.y, 1.0));
+      bool vert = pm.x >= A;
+      vec2 loc = vert
+        ? vec2(2.0 * A - ceil(pm.x) + pm.y, mod(pm.x, 1.0))
+        : pm;
+      /* 到最近的竖边 / 横边（米） */
+      float dX = min(loc.x, A - loc.x) * W;
+      float dY = min(loc.y, 1.0 - loc.y) * W;
+      float dC = max(min(dX, dY), 0.0);
+      float fd = max(fwidth(dC), seam * 0.5);
+
+      /* 一个像素跨了几块板 → tint 的淡出（与网格纹样同一个口径） */
+      float fpCell = max(fwidth(loc.x), fwidth(loc.y));
+      float hbLod = 1.0 - smoothstep(0.12, 0.45, fpCell);
+
+      cover = clamp((seam * 0.42 - dC) / max(fd, seam * 0.16) + 0.5, 0.0, 1.0);
+      halo = 1.0 - smoothstep(0.0, seam * 1.9, dC);
+
+      /* 倒角与解析梯度：方向取"最近的那条边"的局部轴，再转回 q。
+         横板：q = W·R(+45)·loc；竖板：loc 是 p 的转置，轴交换一次。 */
+      float Wh = seam * 0.90 + 0.0025;
+      float Hh = min(0.0016 + max(0.0, seam - 0.005) * 0.08, 0.0026) * smoothstep(0.0, 0.35, uPatP.w);
+      float pt = clamp(dC / Wh, 0.0, 1.0);
+      vec2 axis = dX <= dY
+        ? (loc.x < A * 0.5 ? vec2(1.0, 0.0) : vec2(-1.0, 0.0))
+        : (loc.y < 0.5 ? vec2(0.0, 1.0) : vec2(0.0, -1.0));
+      if (vert) axis = axis.yx;
+      vec2 gd = vec2(axis.x + axis.y, -axis.x + axis.y) * 0.70710678;
+      float gpx = max(fwidth(dC), 1e-6);
+      float gLod = smoothstep(0.7, 1.8, seam / gpx);
+      gradQ = (1.5707963 * Hh / Wh) * sin(3.14159265 * pt) * gd * (uPatAmt * gLod);
+
+      /* 板心：q = W·R(+45)·p（见上面的映射），所以 p→q 要用**正** 45°：
+         R(+45)·(x,y) = ((x−y)/√2, (x+y)/√2)。这个正负号很关键 ——
+         写反了板心就落在镜像位置，跟随旋转会绕一个错的点转，
+         每块板采到的是纹理里八竿子打不着的区域（表现为"两种方向的木纹
+         缩放不一样、角度也不对"）。 */
+      vec2 cLocal = vec2(A * 0.5, 0.5) - loc;
+      vec2 cQ = qp + vec2(cLocal.x - cLocal.y, cLocal.x + cLocal.y) * (0.70710678 * W);
+      float hsh = h3dHash(vec2(round(cQ.x / (W * 0.5)), round(cQ.y / (W * 0.5))), 7.0);
+      tint = mix(1.0, 1.0 + (hsh - 0.5) * 2.0 * uPatTint, hbLod);
+
+      cover *= uPatAmt;
+      halo *= uPatAmt;
+      tint = mix(1.0, tint, uPatAmt);
+      if (uPatRot > 0.5) gradQ = gradQ.yx;
+
+      /* ── 每格姿态：跟随旋转（人字拼）─────────────────────────────
+         和方砖的随机镜像/转向是**同一个机制**：给基底纹理一个逐格的采样变换。
+         这里只是把"镜像/随机转向"换成"沿板长方向的 ±90°"：
+           · 横板长轴在 q 空间是 +45°，竖板是 +135°；
+           · 采样坐标绕板心转 −φ → 木纹就顺着板长（相邻板差 90°，棋盘交替）。
+         位移 poseDq 用 (R(−φ) − I)(q − 板心) 表示，注入段直接加到米制 uv 上；
+         法线/整体凹凸不能靠位移推断，另给出角度与板心（注入段用切基旋转世界坐标）。 */
+      poseDq = vec2(0.0);
+      if (uPatAmt > 0.001 && uPatPose > 3.5) {
+        /* φ 是"基底纹理 u（木纹）要摆到 q 空间的哪个方向"。
+           人字拼的两族板本来就在 ±45°：把基底整张料按**纹样自身的 45°**
+           转过一次、再绕**每块板自己的板心**定位，族与族之间自然错开 90°
+           （拼接位移 (R(−φ)−I)(q−板心) 已经带上了板心，别再按族加 45° ——
+           那样会两族同向，木纹不跟板走）。90° 变体就是 φ 再加 90°。 */
+        float phi = 0.78539816 + (uPatPose > 4.5 ? 1.57079633 : 0.0);
+        float cphi = cos(phi);
+        float sphi = sin(phi);
+        vec2 pvRot = qp - cQ;
+        vec2 prRot = vec2(cphi * pvRot.x + sphi * pvRot.y,
+                          -sphi * pvRot.x + cphi * pvRot.y);
+        poseDq = prRot - pvRot;
+        /* 整层旋转是转置（反射），角度跟着镜像；否则细节层的世界旋转方向会反 */
+        poseAngle = uPatRot > 0.5 ? phi : -phi;
+        poseCenter = uPatRot > 0.5 ? cQ.yx : cQ;
+        if (uPatRot > 0.5) poseDq = poseDq.yx;
+      }
+      return;
+    }
+
     vec2 fq = fwidth(qp);
 
     /* 一个像素跨了几块料 → 0 表示还能分辨缝，1 表示整块料都装进一个像素了 */
@@ -311,30 +438,32 @@ export const PATTERN_GLSL = /* glsl */ `
     halo *= uPatAmt;
     tint = mix(1.0, tint, uPatAmt);
 
-    /* ── 每格的随机镜像 / 随机转向（legacy 的 uPatMir / uPatRot4）────────
-       缝是格边，镜像/转向之后仍然落在同一条缝上 —— 所以这两个开关**不动缝**，
+    /* ── 每格姿态（三选一：随机镜像 / 随机转向 / 棋盘格隔块 90°）────────
+       缝是格边，姿态变换之后仍然落在同一条缝上 —— 所以这一层**不动缝**，
        只把"基底纹理在本格内的采样坐标"挪一下：相邻几块板的木纹不再一模一样。
        绕格心做：格心必须在这里算，板条有错缝偏移，外面自己 floor(q / cell)
        会算出跨了两块板的中心，绕那个点翻转，缝两边直接错半块。
        位移最后换回真实 q 空间（qp = q.yx 的转置），调用方直接加在基底 uv 上。 */
     poseDq = vec2(0.0);
-    if (uPatAmt > 0.001 && (uPatMir > 0.5 || uPatRot4 > 0.5)) {
+    if (uPatAmt > 0.001 && uPatPose > 0.5) {
       vec2 pv = qp - vec2((cx + 0.5) * len - off, (ry + 0.5) * wid);
       vec2 pr = pv;
-      if (uPatMir > 0.5) {
-        /* 三选一：翻 x / 翻 y / 两轴都翻。随机数只跟格号有关 → 整格一个姿态 */
+      if (uPatPose < 1.5) {
+        /* 1 随机镜像：翻 x / 翻 y / 两轴都翻。随机数只跟格号有关 → 整格一个姿态 */
         float pm = floor(h3dHash(vec2(cx, ry) + vec2(11.7, 5.3), 3.0) * 3.0);
         vec2 mfl = vec2((pm < 0.5 || pm > 1.5) ? -1.0 : 1.0, pm > 0.5 ? -1.0 : 1.0);
         pr = pr * mfl;
-      }
-      if (uPatRot4 > 0.5) {
-        /* 0 / 90 / 180 / 270 四选一。只对方形格成立（转 90° 尺寸才守恒），
-           这一点由调用方在写 uniform 时按格子是否为正方形把关。 */
+      } else if (uPatPose < 2.5) {
+        /* 2 随机转向：0 / 90 / 180 / 270 四选一。只对方形格成立（转 90° 尺寸才守恒），
+           由调用方在写 uniform 时按格子是否为正方形把关。 */
         float pk = floor(h3dHash(vec2(cx, ry) + vec2(2.9, 7.1), 4.0) * 4.0);
         vec2 pr0 = pr;
         if (pk > 0.5 && pk < 1.5) pr = vec2(pr0.y, -pr0.x);
         else if (pk > 1.5 && pk < 2.5) pr = -pr0;
         else if (pk > 2.5) pr = vec2(-pr0.y, pr0.x);
+      } else {
+        /* 3 棋盘格错位旋转：按格子奇偶隔一块转 90°（确定性，不是随机） */
+        if (mod(cx + ry, 2.0) > 0.5) pr = vec2(pr.y, -pr.x);
       }
       poseDq = pr - pv;
       if (uPatRot > 0.5) poseDq = poseDq.yx;
@@ -351,12 +480,11 @@ export interface PatternUniforms {
   uPatAmt: { value: number };
   uPatKind: { value: number };
   uPatRot: { value: number };
-  uPatMir: { value: number };
-  uPatRot4: { value: number };
+  uPatPose: { value: number };
 }
 
 const KIND_CODE: Record<NormalizedPattern['kind'], number> = {
-  plank: 0, tile: 1, stripe: 2, checker: 3,
+  plank: 0, tile: 1, stripe: 2, checker: 3, herringbone: 4,
 };
 
 /** 把一条纹样写进已有的 uniform 槽（不换对象：材质已经编译过，换对象等于没写） */
@@ -371,12 +499,23 @@ export function writePatternUniforms(
   u.uPatAmt.value = clampNum(amount, 0, 1);
   u.uPatKind.value = KIND_CODE[p.kind] ?? 0;
   u.uPatRot.value = p.rotate ? 1 : 0;
-  u.uPatMir.value = p.mirror ? 1 : 0;
-  /* 随机转向只对正方形格成立：非方形格转 90° 尺寸不守恒，基底会被拉变形。
-     UI 只给方砖这个开关，但 API 是公开的 —— 在这里把关，别让调用者
-     传一个 rotate4 就把板条拧成斜的。 */
+  /* 姿态是一个枚举，落成 0/1/2/3。生成侧把关两条：
+     · 转向类（random 90° / 棋盘格 90°）只对正方形格成立 —— 非方形格转 90° 尺寸不守恒，
+       基底会被拉变形；
+     · 'tileRotate' 只属于方砖（板条的隔块转 90° 不是正交格网）。
+     越界的值静默降级成 'none'：API 是公开的，调用者可能从旧数据里带过来。 */
   const square = Math.abs(p.cell[0] - p.cell[1]) <= p.cell[0] * 0.02;
-  u.uPatRot4.value = p.rotate4 && square ? 1 : 0;
+  const isTile = p.kind === 'tile';
+  let poseCode = 0;
+  const isHerring = p.kind === 'herringbone';
+  if (isHerring) {
+    /* 人字拼两种"跟随"：沿板长（4）/ 再转 90°（5）（颜色/法线/整体凹凸一起转） */
+    if (p.pose === 'followRotate') poseCode = 4;
+    else if (p.pose === 'followRotate90') poseCode = 5;
+  } else if (p.pose === 'mirror') poseCode = 1;
+  else if (p.pose === 'rotate4' && square) poseCode = 2;
+  else if (p.pose === 'tileRotate' && square && isTile) poseCode = 3;
+  u.uPatPose.value = poseCode;
 }
 
 export function patternUniforms(p: NormalizedPattern | null, amount = 1): PatternUniforms | null {
@@ -390,8 +529,7 @@ export function patternUniforms(p: NormalizedPattern | null, amount = 1): Patter
     uPatAmt: { value: amount },
     uPatKind: { value: KIND_CODE[p.kind] ?? 0 },
     uPatRot: { value: p.rotate ? 1 : 0 },
-    uPatMir: { value: p.mirror ? 1 : 0 },
-    uPatRot4: { value: 0 },
+    uPatPose: { value: 0 },
   };
   writePatternUniforms(u, p, amount);
   return u;
