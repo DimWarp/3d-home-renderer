@@ -658,8 +658,25 @@ export function buildScene(
           new Color(slot.color), slot.intensity, slot.distance, slot.decay,
         );
         light.position.set(...(slot.pos ?? [0, 0, 2]));
+        /* 点光阴影是 cube map：6 个面各画一遍全场景，比聚光贵得多，
+           所以默认关；打开后由逐灯 shadow 开关控制，不设全局预算。 */
+        if (slot.shadow) {
+          light.castShadow = true;
+          light.userData.h3dShadowWanted = true;
+          light.userData.h3dShadowSize = 1024;
+          const sh = light.shadow;
+          sh.mapSize.set(1024, 1024);
+          sh.bias = -0.0008;
+          sh.normalBias = 0.02;
+          /* distance=0 是无限远；有限距离时把 cube 面的远裁剪收到照射范围内 */
+          if (slot.distance > 0) {
+            sh.camera.far = slot.distance;
+            sh.camera.updateProjectionMatrix();
+          }
+        }
+        freezeIfOff(light, slot.intensity);
         lights.add(light);
-        lightSlots[i] = { slot: i, type: 'point', light, dir: null, shadow: false };
+        lightSlots[i] = { slot: i, type: 'point', light, dir: null, shadow: slot.shadow };
         break;
       }
       case 'hemi': {

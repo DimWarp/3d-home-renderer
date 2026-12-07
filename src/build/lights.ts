@@ -45,7 +45,7 @@ export interface LightSlotPatch {
   angle?: number;
   /** spot：半影 0~1 */
   penumbra?: number;
-  /** sun / spot：这盏灯要不要投影子（逐灯开关，等价于 IR 里的 `shadow`） */
+  /** sun / spot / point：这盏灯要不要投影子（逐灯开关，等价于 IR 里的 `shadow`） */
   shadow?: boolean;
 }
 
@@ -66,12 +66,12 @@ const FIXED_FIELDS = new Set(['type', 'visible', 'castShadow']);
 /** 每种类型认哪些字段。写错了给"这个类型没有这项"，而不是静默忽略。
     也是 `describe().lights[].fields` 的来源：UI 不该自己抄第二份表。
 
-    `shadow` 只有 sun/spot 有：点光阴影是 cube map（6 遍），area/hemi 在 three 里
-    根本不投影。打开代价是每盏多一趟全场景深度渲染，没有全局预算替用户做选择。 */
+    `shadow` 只有 sun/spot/point 有：点光阴影是 cube map（6 遍），area/hemi 在 three 里
+    根本不投影。打开代价是每盏多一趟全场景深度渲染（点光 6 趟），没有全局预算替用户做选择。 */
 export const LIGHT_FIELDS: Record<BuiltLight['type'], ReadonlySet<string>> = {
   sun: new Set(['intensity', 'color', 'dir', 'shadow']),
   spot: new Set(['intensity', 'color', 'pos', 'rot', 'distance', 'decay', 'angle', 'penumbra', 'shadow']),
-  point: new Set(['intensity', 'color', 'pos', 'distance', 'decay']),
+  point: new Set(['intensity', 'color', 'pos', 'distance', 'decay', 'shadow']),
   area: new Set(['intensity', 'color', 'pos', 'size', 'rot']),
   hemi: new Set(['intensity', 'color']),
 };
@@ -298,7 +298,7 @@ export function applyLights(built: BuiltScene | null, patch: LightsPatch, warn: 
     }
 
     if (p.shadow !== undefined) {
-      if (entry.type !== 'sun' && entry.type !== 'spot') {
+      if (entry.type !== 'sun' && entry.type !== 'spot' && entry.type !== 'point') {
         /* 上面的字段白名单已经给了 LIGHT_FIELD_UNSUPPORTED，这里不重复报一条 */
       } else if (typeof p.shadow !== 'boolean') {
         push(emit, 'LIGHT_BAD_VALUE', `${path}.shadow`, 'shadow 要 true / false');

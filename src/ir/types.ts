@@ -351,11 +351,11 @@ export interface IRLight {
   skyColor?: string | number;
   groundColor?: string | number;
   /**
-   * 只有 sun / spot 允许投影。缺省 `false`。
+   * sun / spot / point 允许投影；area / hemi 在 three 里不投影。缺省 `false`。
    *
    * 这是逐灯开关，运行时可用 `setLights({slots:[{slot, shadow}]})` 改。
-   * 每盏投影灯 = 每帧多一趟全场景深度渲染，没有全局预算替你截断。
-   * `intensity:0` 的灯即便 `shadow:true` 也会冻结阴影贴图，不额外花钱。
+   * 每盏投影灯 = 每帧多一趟全场景深度渲染（点光是 cube map = 6 趟），
+   * 没有全局预算替你截断。`intensity:0` 的灯即便 `shadow:true` 也会冻结阴影贴图，不额外花钱。
    */
   shadow?: boolean;
 }

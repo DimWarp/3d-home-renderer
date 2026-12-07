@@ -139,7 +139,7 @@ export interface DescribeLight {
   value: {
     intensity: number;
     color: string;
-    /** 这盏灯想不想投影；只有 sun/spot 有这一项 */
+    /** 这盏灯想不想投影；sun/spot/point 有这一项 */
     shadow?: boolean;
     pos?: [number, number, number];
     /** spot = [rx, ry]，area = [rx, ry, rz]，弧度 */

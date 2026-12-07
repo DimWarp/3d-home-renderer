@@ -250,8 +250,8 @@ export interface NormalizedIR {
 
 const UNIT_SCALE: Record<LengthUnit, number> = { m: 1, mm: 0.001, cm: 0.01 };
 const LIGHT_TYPES = new Set(['sun', 'area', 'point', 'spot', 'hemi']);
-/** 只有这些类型能投影；点光阴影是 cube map，不支持 */
-const SHADOWABLE = new Set(['sun', 'spot']);
+/** 能投影的灯：点光是 cube map（6 遍），代价高但确实能用；area/hemi 在 three 里没有阴影 */
+const SHADOWABLE = new Set(['sun', 'spot', 'point']);
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);

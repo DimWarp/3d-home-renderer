@@ -1,6 +1,6 @@
 import {
   ACESFilmicToneMapping, Box3, Color, DirectionalLight, Euler, Group, InstancedMesh, Matrix4, Mesh,
-  PCFShadowMap, PMREMGenerator, Quaternion, SRGBColorSpace, Scene, SpotLight, Vector3, VSMShadowMap,
+  PCFShadowMap, PMREMGenerator, PointLight, Quaternion, SRGBColorSpace, Scene, SpotLight, Vector3, VSMShadowMap,
   WebGLRenderer, type Camera, type Light, type Object3D, type Texture,
 } from 'three';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
@@ -65,9 +65,11 @@ const toBackground = (bg: string | number | object): string | object =>
 
 let ltcReady = false;
 
-/** 投影只可能来自这两类灯（点光的 cube map 太贵，库不支持）；也给 TS 一个窄化依据 */
-const isShadowLight = (o: Object3D): o is DirectionalLight | SpotLight =>
-  (o as DirectionalLight).isDirectionalLight === true || (o as SpotLight).isSpotLight === true;
+/** 投影灯：太阳/聚光用 2D 贴图，点光用 cube map（6 遍）——代价高但确实能投影 */
+const isShadowLight = (o: Object3D): o is DirectionalLight | SpotLight | PointLight =>
+  (o as DirectionalLight).isDirectionalLight === true
+  || (o as SpotLight).isSpotLight === true
+  || (o as PointLight).isPointLight === true;
 
 const isDrawableMesh = (o: Object3D): o is Mesh | InstancedMesh =>
   (o as Mesh).isMesh === true || (o as InstancedMesh).isInstancedMesh === true;

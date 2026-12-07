@@ -113,6 +113,26 @@ test('不支持投影的灯给 shadow 会告警，不静默吞掉', () => {
   assert.equal(light(0).castShadow, false, '半球光没被偷偷打开投影');
 });
 
+test('点光也能投影：cube map 六面，运行时可切', () => {
+  const { apply, light } = run(scene([{
+    type: 'point', color: '#ffffff', intensity: 3, pos: [0, 0, 2.2], distance: 6, shadow: true,
+  }]));
+  const lamp = light(0);
+  assert.equal(lamp.isPointLight, true);
+  assert.equal(lamp.castShadow, true, 'IR 说投影就建出投影点光');
+  assert.equal(lamp.userData.h3dShadowWanted, true, '画质档位不能把开关改回去');
+  assert.equal(lamp.shadow.camera.far, 6, '有限 distance 时 cube 面远裁剪收到照射范围');
+
+  assert.deepEqual(apply({ slots: [{ slot: 0, shadow: false }] }), []);
+  assert.equal(lamp.castShadow, false);
+  assert.equal(lamp.userData.h3dShadowWanted, false);
+  assert.equal(lamp.shadow.autoUpdate, false, '关投影时贴图也该冻住');
+
+  assert.deepEqual(apply({ slots: [{ slot: 0, shadow: true }] }), []);
+  assert.equal(lamp.castShadow, true);
+  assert.equal(lamp.shadow.needsUpdate, true, '重新打开要重画一次影子');
+});
+
 test('坏槽位 / 空槽 / 类型不支持的字段都只说，不抛', () => {
   const { built, apply, light } = run(scene([SUN, null, HEMI]));
   assert.equal(built.lights[1], null, '空槽留着 null');
@@ -251,6 +271,13 @@ test('describe().lights：字段按类型给，范围与 setLights 同口径', (
     '锥光要有投影/位置/XY旋转/距离/衰减/锥角/半影，靶点不再是控制手柄');
   assert.deepEqual(keys(2), ['intensity', 'color'], '半球光只有强度/颜色，不给投影开关');
   assert.equal(list.find((l) => l.slot === 1).fields.find((f) => f.key === 'shadow').type, 'bool');
+
+  const point = describeLights([{
+    slot: 4, type: 'point', castShadow: true,
+    value: { intensity: 2, color: '#ffffff', shadow: true, pos: [0, 0, 2], distance: 5, decay: 2 },
+  }])[0];
+  assert.deepEqual(point.fields.map((f) => f.key), ['intensity', 'color', 'shadow', 'pos', 'distance', 'decay'],
+    '点光也要把投影开关报给 UI');
 
   const angleField = list.find((l) => l.slot === 1).fields.find((f) => f.key === 'angle');
   assert.equal(angleField.unit, 'rad', '锥角按弧度给，面板自己换算成度数');

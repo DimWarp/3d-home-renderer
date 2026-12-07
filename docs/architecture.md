@@ -440,7 +440,7 @@ setRender({ msaa, aoScale, aoStrength, fogScale, bloom, dof,
 
 **投不投影归每盏灯自己**：`IR.lights.slots[i].shadow` / `setLights({slots:[{slot, shadow}]})`。
 每盏投影灯 = 一次全场景深度 pass，代价由调用者逐灯权衡；没有全局预算替他截断。
-只有 sun / spot 支持 —— 点光阴影是 cube map（6 遍），area / hemi 在 three 里不投影。
+sun / spot / point 支持 —— 点光阴影是 cube map（6 遍，代价高）；area / hemi 在 three 里不投影。
 `describe().lights[].fields` 只给可投影的灯放 `shadow` 这一项，UI 不另抄类型表。
 
 `shadowUpdateHz` 是**阴影节流**（默认 0 = 每帧）：动画期间阴影更新频率可以低于渲染帧率（建议 15）。影子本来就软，慢半拍肉眼几乎看不出，成本降到 1/4。

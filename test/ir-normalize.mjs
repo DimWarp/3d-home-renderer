@@ -114,13 +114,14 @@ test('坏数据不抛异常：缺矩阵 / 未知资产 / 未知材质 / 重复 i
   }
 });
 
-test('灯槽：点光不能投影，投影灯超过 2 盏要告警', () => {
+test('灯槽：点光可以投影，area/hemi 不行；投影灯太多只提醒不截断', () => {
   const ir0 = baseIR();
   ir0.lights.slots = [
     { type: 'sun', shadow: true },
     { type: 'spot', shadow: true },
     { type: 'spot', shadow: true },
     { type: 'point', shadow: true },
+    { type: 'area', shadow: true },
     { type: 'nope' },
     null,
   ];
@@ -128,11 +129,12 @@ test('灯槽：点光不能投影，投影灯超过 2 盏要告警', () => {
   const { ir, warnings } = normalizeIR(ir0);
   const c = codes({ warnings });
 
-  assert.equal(ir.lights.slots.length, 6);
-  assert.equal(ir.lights.slots[3].shadow, false, '点光阴影应被关掉');
-  assert.equal(ir.lights.slots[4], null, '非法类型留空槽');
-  assert.ok(c.includes('LIGHT_SHADOW_UNSUPPORTED'));
-  assert.ok(c.includes('LIGHTS_SHADOW_BUDGET'));
+  assert.equal(ir.lights.slots.length, 7);
+  assert.equal(ir.lights.slots[3].shadow, true, '点光阴影应保留（cube map，代价由用户权衡）');
+  assert.equal(ir.lights.slots[4].shadow, false, '面光在 three 里不投影');
+  assert.equal(ir.lights.slots[5], null, '非法类型留空槽');
+  assert.ok(c.includes('LIGHT_SHADOW_UNSUPPORTED'), '面光的 shadow 要告警');
+  assert.ok(c.includes('LIGHTS_SHADOW_BUDGET'), '超过 2 盏只提醒，不关掉任何一盏');
 });
 
 test('同一输入归一化两次结果相同（无隐藏状态）', () => {
