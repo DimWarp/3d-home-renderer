@@ -189,3 +189,58 @@ test('setLights 不认识的顶层键要告警（别让人以为 env 能在这�
   assert.equal(out.length, 1);
   assert.equal(out[0].code, 'LIGHTS_UNKNOWN_KEY');
 });
+
+/* ── describe().lights：光源编辑器的唯一数据源 ───────────────────────────
+ *
+ * UI 不能自己抄一份"哪种灯能调什么"的表（抄了就会和 setLights 的白名单漂移）。
+ * 这里钉三件事：字段按类型给、范围来自 LIGHT_RANGES、值是**当前值**不是 IR 初值。
+ */
+const { describeLights } = await import(pathToFileURL(path.join(ROOT, 'dist/query/describe.js')).href);
+const { LIGHT_RANGES } = await import(pathToFileURL(path.join(ROOT, 'dist/build/lights.js')).href);
+
+test('describe().lights：字段按类型给，范围与 setLights 同口径', () => {
+  const { built } = run(scene([SUN, LAMP_OFF, HEMI]));
+  const list = describeLights(built.lights.map((e) => e && {
+    slot: e.slot,
+    type: e.type,
+    castShadow: e.shadow,
+    value: {
+      intensity: e.light.intensity,
+      color: `#${e.light.color.getHexString()}`,
+      ...(e.type === 'spot' ? {
+        pos: e.light.position.toArray(),
+        target: e.light.target.position.toArray(),
+        distance: e.light.distance,
+        decay: e.light.decay,
+        angle: e.light.angle,
+        penumbra: e.light.penumbra,
+      } : {}),
+    },
+  }));
+  const keys = (slot) => list.find((l) => l.slot === slot).fields.map((f) => f.key);
+  assert.deepEqual(keys(0), ['intensity', 'color', 'dir'], '太阳只有强度/颜色/方向');
+  assert.deepEqual(keys(1), ['intensity', 'color', 'pos', 'target', 'distance', 'decay', 'angle', 'penumbra'],
+    '锥光要有位置/靶点/距离/衰减/锥角/半影');
+  assert.deepEqual(keys(2), ['intensity', 'color'], '半球光只有强度/颜色');
+
+  const angleField = list.find((l) => l.slot === 1).fields.find((f) => f.key === 'angle');
+  assert.equal(angleField.unit, 'rad', '锥角按弧度给，面板自己换算成度数');
+  assert.equal(angleField.min, LIGHT_RANGES.angle[0]);
+  assert.equal(angleField.max, LIGHT_RANGES.angle[1]);
+});
+
+test('describe().lights：给的是当前值（setLights 之后立刻变）', () => {
+  const { built, apply } = run(scene([SUN, LAMP_OFF]));
+  apply({ slots: [{ slot: 1, intensity: 3.5, angle: 0.9, pos: [2, 2, 1] }] });
+  const live = built.lights[1].light;
+  assert.equal(live.intensity, 3.5, 'setLights 没落到灯上');
+  assert.ok(Math.abs(live.angle - 0.9) < 1e-6);
+  assert.deepEqual(live.position.toArray(), [2, 2, 1]);
+  const list = describeLights(built.lights.map((e) => e && {
+    slot: e.slot, type: e.type, castShadow: e.shadow,
+    value: { intensity: e.light.intensity, color: `#${e.light.color.getHexString()}` },
+  }));
+  assert.equal(list.find((l) => l.slot === 1).value.intensity, 3.5);
+  assert.equal(list.find((l) => l.slot === 1).off, false);
+  assert.equal(list.find((l) => l.slot === 0).off, false);
+});

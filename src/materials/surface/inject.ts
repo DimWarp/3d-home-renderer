@@ -77,6 +77,13 @@ export interface Extensions {
   patternAmount?: number;
   /** 几何 uv 一个单位等于多少米。基底和拼缝层共用 */
   uvMeters?: [number, number];
+  /**
+   * 内建材质不吃资产自己的 uv，改吃 `uv1`（构建期按顶点法线做的**米制**盒式投影）。
+   *
+   * 为什么：GLB 的 uv 是给文件贴图的摊平图（atlas 岛、任意尺度与朝向）。拿它铺木纹，
+   * 同一块料在柜门上和在茶几上会变成两种大小，板缝也会跟着摊平图的接缝乱走。
+   */
+  uvBox?: boolean;
   /** 这个材质会挂在 InstancedMesh 上：注入 `aSurf`（逐实例粗糙度/金属度乘数） */
   instanced?: boolean;
   /**
@@ -168,6 +175,7 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
   const pattern = ext.pattern ?? null;
   const instanced = ext.instanced === true;
   const glass = ext.glass === true;
+  const uvBox = ext.uvBox === true;
   if (!surface && !detail && !pattern) return false;
   /* 纹样层在**有基底时始终注入**，只是缺省 uPatAmt=0（不生效）。
      好处：`patch({op:'materialParams', params:{overlayTexture}})` 能把一个
@@ -216,6 +224,9 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
   };
 
   mat.defines = { ...(mat.defines ?? {}), H3D_SURFACE: '' };
+  /* 自有 define（理由同 H3D_INSTANCED：别赌 three 的宏在片元前缀里存在）。
+     顶点着色器据此把 vUvM/vUvP 的来源从 `uv` 换成 `uv1`。 */
+  if (uvBox) mat.defines.H3D_UV_BOX = '';
 
   /* 运行时调参句柄：patch 的 materialParams 靠它只写 uniform，
      不重建材质、不重编译着色器。基底参数含义随基底不同（uP 四个分量），
@@ -279,6 +290,9 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
         '#include <common>',
         '#include <common>\n  varying vec3 vH3dWPos;\n  varying vec2 vUvM;'
           + (patternReady ? '\n  varying vec2 vUvP;' : '')
+          /* three 只在有贴图挂到 uv1 时才声明它；盒式投影不一定带这种贴图，自己补一个。
+             `#ifndef` 是为了不和 three 的声明撞车（重复声明是编译错误）。 */
+          + (uvBox ? '\n#ifdef H3D_UV_BOX\n#ifndef USE_UV1\n  attribute vec2 uv1;\n#endif\n#endif' : '')
           + '\n  uniform vec2 uUvMeters;\n  uniform float uTexScale;\n  uniform float uTexRot;'
           + (instanced ? INST_VERT_PARS : ''),
       )
@@ -289,19 +303,31 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
         `#include <begin_vertex>
         /* §8.8 贴图层旋转：绕 0.5 中心转 —— 是"整块料在转"，不是每个格子各转各的。
            放在顶点里做一次，比在片元里每处 st 各转一遍省。 */
-        vec2 h3dUvC = uv - 0.5;
         float h3dTc = cos(uTexRot);
         float h3dTs = sin(uTexRot);
-        vec2 h3dUvR = vec2(h3dTc * h3dUvC.x - h3dTs * h3dUvC.y,
-                           h3dTs * h3dUvC.x + h3dTc * h3dUvC.y) + 0.5;
+        /* 两套坐标来源：
+           · 资产 UV（uv 属性）：绕 0.5 中心转，再乘 uvMeters 换成米；
+           · 盒式投影（uv1 属性）：构建期就按位置算好了，单位已经是米 —— 不居中、不再缩放，
+             只跟着"贴图层旋转"绕原点转。 */
+        #ifdef H3D_UV_BOX
+          vec2 h3dUvC = uv1;
+          vec2 h3dUvR = vec2(h3dTc * h3dUvC.x - h3dTs * h3dUvC.y,
+                             h3dTs * h3dUvC.x + h3dTc * h3dUvC.y);
+          vec2 h3dUvMet = h3dUvR;
+        #else
+          vec2 h3dUvC = uv - 0.5;
+          vec2 h3dUvR = vec2(h3dTc * h3dUvC.x - h3dTs * h3dUvC.y,
+                             h3dTs * h3dUvC.x + h3dTc * h3dUvC.y) + 0.5;
+          vec2 h3dUvMet = h3dUvR * uUvMeters;
+        #endif
         /* 两条 uv，差别只有缩放这一项：
            · vUvM（基底 / 烘焙贴图）吃 textureScale —— 拖"贴图缩放"是把这块料的花纹放大；
            · vUvP（拼缝 / 纹样）**不吃** —— 板条多长、砖多大是施工尺寸，不该跟着花纹一起变。
              以前两者共用 vUvM：拖一下贴图缩放，地板上的板缝跟着一起放大/缩小，
              板长从 1.9m 变成 3.8m，看着像换了一种铺法。（旋转是另一回事：整块料在转，
              缝当然跟着转 —— 只有缩放要拆开。） */
-        vUvM = h3dUvR * uUvMeters * uTexScale;`
-          + (patternReady ? '\n        vUvP = h3dUvR * uUvMeters;' : '') + `
+        vUvM = h3dUvMet * uTexScale;`
+          + (patternReady ? '\n        vUvP = h3dUvMet;' : '') + `
         /* 世界位置。three 是到 project_vertex 才乘 instanceMatrix / batchingMatrix，
            begin_vertex 之后 transformed 还只是"实例前的局部坐标" —— 漏了它们，
            合批实例的世界位置会全叠在原点附近：细节层（世界空间噪声）按实例错位，
@@ -360,9 +386,10 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
              它们只用于法线/整体凹凸的世界坐标旋转；颜色走 h3dPatDq 位移。 */
           float h3dPatAngle;
           vec2 h3dPatCenter;
+          float h3dPatFade;
           /* 纹样层吃 vUvP（不含贴图缩放）：板长/砖边是施工尺寸，与花纹大小无关 */
           h3dPattern(vUvP, h3dPatCover, h3dPatHalo, h3dPatGrad, h3dPatTint, h3dPatDq,
-                     h3dPatAngle, h3dPatCenter);
+                     h3dPatAngle, h3dPatCenter, h3dPatFade);
           /* 跟随旋转时，整体凹凸（世界空间噪声）也要跟着板转：
              把"板心到本点的 q 偏移"转 h3dPatAngle，再经切基换回世界位移。
              切基在这里单独求一次（与缝的解析梯度同一套公式）——那是 10 来条指令，
@@ -548,12 +575,17 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
           vec2 h3dDslope = vec2(dFdx(h3dN1), dFdy(h3dN1)) / h3dFpx * (0.02 * h3dD);
           float h3dDl = length(h3dDslope);
           if (h3dDl > 0.6) h3dDslope *= 0.6 / h3dDl;   // 掠射角下会爆到几十，法线会被甩到背面
+          /* 缝边两像素把这一层收掉：跟随旋转是"绕板心转"，板心在缝两侧不同，
+             噪声采样位置在缝上不连续 → dFdx(噪声) 出尖峰，法线被掰出一排锯齿。
+             位置不能改成连续（那样过渡带里导数更大），收**结果**才是对的：
+             缝本身是暗的，这一层在那儿本来也看不出来。 */
+          h3dDslope *= h3dPatFade;
           normal = normalize(normal - vec3(h3dDslope, 0.0));
 
           /* 颜色 / 粗糙度的调制是**副作用**（让平面在斜光下不死板），也正是"脏"的
              来源。两条约束：① 系数从 9% 收到 6%；② 跟 h3dD 走但**封顶 0.7** ——
              拖强度时几何（法线）继续长，脏斑不跟着长。 */
-          float h3dA = min(h3dD, 0.7);
+          float h3dA = min(h3dD, 0.7) * h3dPatFade;
           float h3dHh = h3dN1 * 0.70 + h3dN2 * 0.30;
           diffuseColor.rgb *= mix(1.0 - 0.06 * h3dA, 1.0 + 0.06 * h3dA, h3dHh);
           /* h3dA = 0（这一层在当前位置看不见了）时必须回到 1.0，不能留 0.9 的偏置 */

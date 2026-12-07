@@ -1,5 +1,5 @@
 /**
- * 画质参数集（`setQuality`）。
+ * 画质参数（`setRender` 的 quality 那一半）。
  *
  * 刻意**不是** `'high' | 'low'` 这种枚举：不同低端设备的瓶颈不一样（有的怕填充率，
  * 有的怕顶点，有的怕后期 pass），任何一档枚举总有一头不合适。这里暴露的是
@@ -8,7 +8,7 @@
  * 参数分两半，处理方式完全不同：
  *
  * - **管线那一半**（`aoScale` / `aoStrength` / `fogScale` / `bloom` / `msaa` …）走
- *   `setPipeline` 的老路：uniform 级的即时生效，开关/缓冲尺寸的会重建 composer。
+ *   管线那一半的老路：uniform 级的即时生效，开关/缓冲尺寸的会重建 composer。
  *   它们不在这里重复定义 —— 两套默认值一定会漂移。
  * - **这一半**（`dprCap` / `shadow*`）不碰 composer，改的是渲染器像素比与灯/物件的
  *   投影预算。代价是"下一次阴影更新"，不是"重建整条 pass 链"。
@@ -21,10 +21,15 @@ import {
 
 export interface QualityParams {
   /**
-   * 设备像素比上限。0 = 不设限（用 `window.devicePixelRatio`）。
+   * 渲染像素比**绝对值**：缓冲 = CSS 尺寸 × 这个数，不跟设备 dpr 取 min，
+   * 也没有"0 = 跟随设备"这个特例 —— 绝对值下它不是个有意义的取值。
+   * 1 = 一个 CSS 像素一个缓冲像素；2 = 超采样；0.5 = 半分辨率。
    *
    * 高分屏上 `dpr` 是填充率的第一杀手：2 → 4 倍像素。家装场景的 AO/雾/辉光都是
    * 全屏 pass，降 dpr 的收益比降 AO 缓冲比例大得多。
+   *
+   * 注意：在 dpr=2 的屏上取 1，缓冲只有物理像素的一半，画面会发虚（细缝尤其明显）。
+   * 想要"和屏幕一样清楚"就给 2 —— 这个数就是面板上的数，不再和隐藏的 dpr 相乘。
    */
   dprCap: number;
   /**
@@ -38,10 +43,6 @@ export interface QualityParams {
    * 代价是 4 倍显存（2048² 约 16MB、4096² 约 64MB）。大户型（阴影相机覆盖 > 25m）才划得来。
    */
   shadowSize: number;
-  /** 超过这个距离（米）的物件不投影。0 = 不限。 */
-  shadowDistance: number;
-  /** 低于这个高度（米）的物件不投影（小摆件的影子看不见，却要跑顶点）。 */
-  castShadowMinHeight: number;
   /**
    * 最多几盏灯投影（硬预算，上限 2）。每盏投影灯 = 一趟全场景 pass。
    *
@@ -57,44 +58,51 @@ export interface QualityParams {
    */
   shadowUpdateHz: number;
   /**
-   * 阴影柔化：0 = PCF（默认，硬边、便宜）；1 = VSM（方差阴影，宽半影）。
+   * 阴影柔化**算法**：`'pcf'`（默认，硬边、便宜）或 `'vsm'`（方差阴影，宽半影）。
+   *
+   * 这不是"柔化程度"，是**换算法**：两者生成和采样 shadow map 的方式完全不同，
+   * 没有中间态。所以对外是枚举，不是 0~1 的滑杆 —— 滑杆上 0.3 和 0.7 行为完全一样。
    *
    * three r187 废弃了 PCFSoftShadowMap（用了会退化成 PCF），想要柔和阴影只剩 VSM。
    * VSM 的代价：每盏投影灯多两遍高斯模糊、有 light bleeding 风险，且 receiver 也
-   * 会投阴影；所以默认关，由调用者按美术需求开。
+   * 会投阴影。两种算法都吃 `shadowRadius`（见那一项的说明）。
    */
-  shadowSoftness: number;
+  shadowAlgorithm: 'pcf' | 'vsm';
   /**
-   * VSM 半影半径（像素，只在 shadowSoftness=1 时生效）。0 = three 默认 1。
-   * 调大 = 影子更软、边缘过渡更宽。
+   * 半影半径（像素）。**两种模式都生效**，只是作用方式不同：
+   * PCF 用它放大采样核（硬边被摊开成几档），VSM 用它做高斯模糊的半径。
+   * 0 = three 默认 1。
    */
   shadowRadius: number;
 }
 
 export const DEFAULT_QUALITY: QualityParams = {
-  dprCap: 0,
+  /* 1 = 一个 CSS 像素一个缓冲像素。绝对映射，不跟设备 dpr 走：
+     库没法知道调用者想看多清楚，只能给一个"不超采样也不含糊"的中性值。 */
+  dprCap: 1,
   shadowSize: 2048,
-  shadowDistance: 0,
-  castShadowMinHeight: 0,
   shadowLights: 2,
   shadowUpdateHz: 0,
-  shadowSoftness: 0,
+  shadowAlgorithm: 'pcf',
   shadowRadius: 1,
 };
 
-/** 画质参数的合法范围；`describe()` 直接引用，不另写一份 */
-export const QUALITY_RANGES: Record<keyof QualityParams, [number, number]> = {
-  dprCap: [0, 4],
+/** 画质里的枚举键：只认列出来的那几种字符串 */
+export const QUALITY_ENUMS: Record<'shadowAlgorithm', readonly string[]> = {
+  shadowAlgorithm: ['pcf', 'vsm'],
+};
+
+/** 画质参数的合法范围；`describe()` 直接引用，不另写一份。枚举键不在表里 */
+export const QUALITY_RANGES: Record<Exclude<keyof QualityParams, 'shadowAlgorithm'>, [number, number]> = {
+  /* 0.25 = 省 16 倍填充率；2 = 4 倍像素。再往上没有可看的收益，只有显存和热量 */
+  dprCap: [0.25, 2],
   shadowSize: [256, 4096],
-  shadowDistance: [0, 100],
-  castShadowMinHeight: [0, 5],
   shadowLights: [0, 2],
   shadowUpdateHz: [0, 120],
-  shadowSoftness: [0, 1],
   shadowRadius: [0, 16],
 };
 
-/** `setQuality` 能收的键 = 画质 + 管线的全部键；两组在这里交汇 */
+/** 画质 + 管线两组键在这里交汇（管线那一组原样转交，画质这一组在这里校验） */
 export type QualityInput = Partial<QualityParams & PipelineParams>;
 
 const QUALITY_KEYS = new Set<string>(Object.keys(DEFAULT_QUALITY));
@@ -105,7 +113,7 @@ const PIPELINE_KEYS = new Set<string>([
 ]);
 
 export interface SplitQuality {
-  /** 要交给 `setPipeline` 的那部分（已剔除画质键） */
+  /** 管线那一半（已剔除画质键），由 HomeRenderer 内部落值 */
   pipeline: Partial<PipelineParams>;
   /** 要落到渲染器/灯/物件上的那部分（已 clamp） */
   quality: Partial<QualityParams>;
@@ -140,18 +148,31 @@ export function splitQuality(input: QualityInput): SplitQuality {
     if (!known.has(key)) {
       warnings.push({
         code: 'QUALITY_UNKNOWN_KEY',
-        path: `setQuality.${key}`,
+        path: `setRender.${key}`,
         message: `不认识的画质参数 ${key}，已忽略（现有：${[...known].join(', ')}）`,
       });
       continue;
     }
+    if (key in QUALITY_ENUMS) {
+      const opts = QUALITY_ENUMS[key as keyof typeof QUALITY_ENUMS];
+      if (typeof raw !== 'string' || !opts.includes(raw)) {
+        warnings.push({
+          code: 'QUALITY_BAD_VALUE',
+          path: `setRender.${key}`,
+          message: `${key} 只收 ${opts.join(' / ')}，收到 ${String(raw)}，已忽略`,
+        });
+        continue;
+      }
+      quality[key] = raw as never;
+      continue;
+    }
     if (QUALITY_KEYS.has(key)) {
-      const [lo, hi] = QUALITY_RANGES[key as keyof QualityParams];
+      const [lo, hi] = QUALITY_RANGES[key as keyof typeof QUALITY_RANGES];
       const n = Number(raw);
       if (!Number.isFinite(n)) {
         warnings.push({
           code: 'QUALITY_BAD_VALUE',
-          path: `setQuality.${key}`,
+          path: `setRender.${key}`,
           message: `${key} 需要一个数字，收到 ${String(raw)}，已忽略`,
         });
         continue;
@@ -165,7 +186,7 @@ export function splitQuality(input: QualityInput): SplitQuality {
         if (snapped !== v) {
           warnings.push({
             code: 'QUALITY_SNAPPED',
-            path: 'setQuality.shadowSize',
+            path: 'setRender.shadowSize',
             message: `阴影贴图边长向下取 2 的幂（它是上限）：${v} → ${snapped}`,
           });
         }
@@ -175,7 +196,7 @@ export function splitQuality(input: QualityInput): SplitQuality {
       if (outOfRange) {
         warnings.push({
           code: 'QUALITY_CLAMPED',
-          path: `setQuality.${key}`,
+          path: `setRender.${key}`,
           message: `${key} 超出范围，已收到 ${lo}~${hi}：${n} → ${v}`,
         });
       }

@@ -14,7 +14,7 @@ import {
 } from '../materials/pattern.js';
 import { resolveBase } from '../materials/surface/bases.js';
 import type {
-  IR, IRAsset, IRItem, IRLight, IRLights, IRMaterial, LengthUnit, UpAxis,
+  IR, IRBackground, IRAsset, IRItem, IRLight, IRLights, IRMaterial, LengthUnit, UpAxis,
 } from './types.js';
 
 export interface Warning {
@@ -41,6 +41,8 @@ export interface NormalizedAsset {
   slots: number;
   bounds: [number[], number[]] | null;
   uvMeters: [number, number] | null;
+  /** 内建材质要不要绕开资产 UV 走米制盒式投影（见 IRAsset.uv） */
+  uvBox: boolean;
   normalFlipY: boolean;
   lods: IRAsset['lods'];
   clips: NormalizedClip[];
@@ -232,7 +234,13 @@ export interface NormalizedIR {
   textures: Map<string, NonNullable<IR['textures']>[string]>;
   items: NormalizedItem[];
   lights: { slots: (NormalizedLight | null)[]; shadowFocus: [number, number, number] | null };
-  env: { preset: string; intensity: number; rotation: number; exposure: number; background: string | number };
+  env: {
+    preset: string;
+    intensity: number;
+    rotation: number;
+    exposure: number;
+    background: IRBackground;
+  };
   atmosphere: { fog: NormalizedFog };
   /** 用于 stats 与验收 */
   counts: { assets: number; items: number; materials: number; textures: number; triangles: number };
@@ -258,6 +266,17 @@ const num2 = (v: unknown): [number, number] | null => {
 const num4 = (v: unknown): [number, number, number, number] | null => {
   if (!Array.isArray(v) || v.length !== 4) return null;
   return v.every(n => typeof n === 'number' && Number.isFinite(n)) ? (v as [number, number, number, number]) : null;
+};
+/** 资产自带哪套 UV（`IRAsset.uv`）。未知值告警后按缺省 `'authored'` */
+const parseUvMode = (
+  v: unknown,
+  path: string,
+  warn: (code: string, path: string, message: string) => void,
+): 'authored' | 'box' => {
+  if (v === undefined || v === null || v === 'authored') return 'authored';
+  if (v === 'box') return 'box';
+  warn('ASSET_BAD_UV', path, `uv 只认 'authored' / 'box'，实际 ${JSON.stringify(v)}，按 authored 处理`);
+  return 'authored';
 };
 const clamp01 = (v: number): number => (v < 0 ? 0 : v > 1 ? 1 : v);
 
@@ -671,6 +690,7 @@ export function normalizeIR(ir: IR): { ir: NormalizedIR; warnings: Warning[] } {
         ? [b[0] as number[], b[1] as number[]]
         : null,
       uvMeters: num2(raw.uvMeters),
+      uvBox: parseUvMode(raw.uv, `assets.${id}.uv`, warn) === 'box',
       normalFlipY: raw.normalFlipY === true,
       lods: Array.isArray(raw.lods) ? raw.lods : undefined,
       clips,
@@ -895,10 +915,15 @@ export function normalizeIR(ir: IR): { ir: NormalizedIR; warnings: Warning[] } {
       preset: typeof env.preset === 'string' ? env.preset : 'interior-day',
       intensity: num(env.intensity, 1),
       rotation: num(env.rotation, 0),
-      exposure: num(env.exposure, 1),
-      background: typeof env.background === 'string' || typeof env.background === 'number'
+      /* 缺省 0.93：旧版本这一份曝光（1）× 调色 pass 里的 0.93，效果一样。
+         两处合一份之后，0.93 只能落在这一处。 */
+      exposure: num(env.exposure, 0.93),
+      /* 字符串 / 数值颜色 / 程序化天空对象，三种都原样带下去。
+         （数值颜色在 HomeRenderer 里转成 #rrggbb，色值本身的解析归那一处） */
+      background: (typeof env.background === 'string' || typeof env.background === 'number'
+        || (isObj(env.background) && typeof env.background.zenith === 'string')
         ? env.background
-        : '#000000',
+        : '#000000') as IRBackground,
     },
     atmosphere,
     counts: {

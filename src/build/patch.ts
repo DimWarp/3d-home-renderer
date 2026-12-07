@@ -700,6 +700,7 @@ export function applyPatch(built: BuiltScene | null, ops: readonly PatchOp[], wa
         const current = slotsOf(mesh);
         const next = current.slice();
         const uv = built.uvByItem.get(op.id) ?? [1, 1];
+        const box = built.uvBoxByItem.get(op.id) ?? false;
         let changed = false;
         for (let i = 0; i < Math.min(op.slots.length, next.length); i++) {
           const raw = op.slots[i];
@@ -714,7 +715,7 @@ export function applyPatch(built: BuiltScene | null, ops: readonly PatchOp[], wa
             /* `built.bake` 必须一路传下去：漏了它，换一次材质就从"烘焙贴图"
                退回解析式 shader —— 木纹的锯齿/摩尔纹当场回来，而且切回原来的
                基底也救不回（换回走的是新描述符 → 新材质 → 还是解析式）。 */
-            mat = createMaterial(desc!, uv as [number, number], built.textures, false, built.bake);
+            mat = createMaterial(desc!, uv as [number, number], built.textures, false, built.bake, box);
             built.patchMats.set(key, mat);
           }
           if (next[i] !== mat) {
@@ -725,7 +726,7 @@ export function applyPatch(built: BuiltScene | null, ops: readonly PatchOp[], wa
         if (changed) {
           mesh.material = next.length === 1 ? next[0]! : next;
           /* 材质可能否决投影（玻璃）。换掉之后要重记一次，并立刻把 castShadow 关掉；
-             想重新打开的人调一次 setQuality（它会按 h3dCastShadow 全量重算）。 */
+             想重新打开的人调一次 setRender（它会按 h3dCastShadow 全量重算）。 */
           const veto = next.some((m) => m.userData?.h3dNoShadow === true);
           mesh.userData.h3dMatNoShadow = veto;
           if (veto && mesh.castShadow) mesh.castShadow = false;

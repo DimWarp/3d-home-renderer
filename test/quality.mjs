@@ -9,12 +9,24 @@ const q = await import(pathToFileURL(path.join(ROOT, 'dist/core/quality.js')).hr
 const describeMod = await import(pathToFileURL(path.join(ROOT, 'dist/query/describe.js')).href);
 const pipeMod = await import(pathToFileURL(path.join(ROOT, 'dist/pipeline/createPipeline.js')).href);
 
-test('默认值本身必须落在合法范围内', () => {
+test('默认值本身必须落在合法范围内（枚举键除外）', () => {
   for (const [k, v] of Object.entries(q.DEFAULT_QUALITY)) {
+    if (typeof v === 'string') {
+      assert.equal(q.QUALITY_RANGES[k], undefined, `${k} 是枚举，不该再给范围`);
+      assert.ok(q.QUALITY_ENUMS[k]?.includes(v), `${k} 的默认值 ${v} 不在枚举里`);
+      continue;
+    }
     const [lo, hi] = q.QUALITY_RANGES[k];
-    assert.ok(typeof v === 'number', `${k} 应该是数字`);
     assert.ok(v >= lo && v <= hi, `${k} 默认值 ${v} 不在 ${lo}~${hi}`);
   }
+});
+
+test('阴影柔化算法是枚举：只认 pcf/vsm，别的告警', () => {
+  assert.deepEqual(q.splitQuality({ shadowAlgorithm: 'vsm' }).quality, { shadowAlgorithm: 'vsm' });
+  assert.deepEqual(q.splitQuality({ shadowAlgorithm: 'pcf' }).quality, { shadowAlgorithm: 'pcf' });
+  const bad = q.splitQuality({ shadowAlgorithm: 'variance' });
+  assert.deepEqual(bad.quality, {});
+  assert.equal(bad.warnings[0].code, 'QUALITY_BAD_VALUE');
 });
 
 test('画质键进 quality、管线键进 pipeline', () => {
@@ -29,22 +41,22 @@ test('画质键进 quality、管线键进 pipeline', () => {
 });
 
 test('未知键要告警，不静默吞掉', () => {
-  const { pipeline, quality, warnings } = q.splitQuality({ bloomRadius: 2, dprCap: 1 });
+  const { pipeline, quality, warnings } = q.splitQuality({ bloomRadiusFuture: 2, dprCap: 1 });
   assert.deepEqual(pipeline, {});
   assert.deepEqual(quality, { dprCap: 1 });
   assert.equal(warnings.length, 1);
   assert.equal(warnings[0].code, 'QUALITY_UNKNOWN_KEY');
-  assert.match(warnings[0].message, /bloomRadius/);
+  assert.match(warnings[0].message, /bloomRadiusFuture/);
 });
 
 test('超范围会被 clamp，并如实告警', () => {
   const { quality, warnings } = q.splitQuality({
-    dprCap: 99, shadowLights: 9, shadowUpdateHz: -1, castShadowMinHeight: 50,
+    dprCap: 99, shadowLights: 9, shadowUpdateHz: -1, shadowRadius: 99,
   });
-  assert.equal(quality.dprCap, 4);
+  assert.equal(quality.dprCap, 2, '像素比的绝对上限是 2（4 倍像素），再高没有可看的收益');
   assert.equal(quality.shadowLights, 2, '投影灯硬上限是 2');
   assert.equal(quality.shadowUpdateHz, 0);
-  assert.equal(quality.castShadowMinHeight, 5);
+  assert.equal(quality.shadowRadius, 16);
   assert.equal(warnings.filter((w) => w.code === 'QUALITY_CLAMPED').length, 4);
 });
 
@@ -76,12 +88,13 @@ test('undefined 当作"没传"，不动当前值', () => {
 
 test('describe() 把画质档位也报出来（调用者别自己抄一份滑杆表）', () => {
   const d = describeMod.describeRenderer();
-  const keys = d.params.filter((p) => p.key.startsWith('quality.')).map((p) => p.key);
+  const qKeys = new Set(Object.keys(q.DEFAULT_QUALITY));
+  const keys = d.params.filter((p) => qKeys.has(p.key)).map((p) => p.key);
   assert.deepEqual(keys.sort(), [
-    'quality.castShadowMinHeight', 'quality.dprCap', 'quality.shadowDistance',
-    'quality.shadowLights', 'quality.shadowSize', 'quality.shadowUpdateHz',
+    'dprCap', 'shadowAlgorithm', 'shadowLights', 'shadowRadius',
+    'shadowSize', 'shadowUpdateHz',
   ]);
-  for (const p of d.params.filter((x) => x.key.startsWith('quality.'))) {
+  for (const p of d.params.filter((x) => qKeys.has(x.key))) {
     assert.equal(p.scope, 'render', `${p.key} 的作用域应该是 render`);
     assert.equal(p.affects, 'uniform', `${p.key} 不该标成要重建 composer`);
     assert.ok(p.note, `${p.key} 缺 note：这些参数光看名字不知道代价`);
@@ -93,14 +106,15 @@ test('describe() 把画质档位也报出来（调用者别自己抄一份滑杆
 test('describe() 的默认值跟随传入的档位', () => {
   const d = describeMod.describeRenderer(undefined, { ...q.DEFAULT_QUALITY, dprCap: 1.25, shadowLights: 0 });
   const by = Object.fromEntries(d.params.map((p) => [p.key, p]));
-  assert.equal(by['quality.dprCap'].def, 1.25);
-  assert.equal(by['quality.shadowLights'].def, 0);
+  assert.equal(by.dprCap.value, 1.25);
+  assert.equal(by.shadowLights.value, 0);
+  assert.equal(by.dprCap.def, q.DEFAULT_QUALITY.dprCap, 'def 是出厂值，不跟着当前档位走');
 });
 
 test('msaa 是管线拓扑键：改它必然重建 composer', () => {
   assert.ok(pipeMod.PIPELINE_TOPOLOGY_KEYS.includes('msaa'));
   const d = describeMod.describeRenderer();
-  const msaa = d.params.find((p) => p.key === 'pipeline.msaa');
+  const msaa = d.params.find((p) => p.key === 'msaa');
   assert.equal(msaa.affects, 'regroup');
   assert.deepEqual(msaa.options, ['0', '2', '4']);
 });

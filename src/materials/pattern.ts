@@ -204,12 +204,17 @@ export const PATTERN_GLSL = /* glsl */ `
      q     ：米 */
   /* poseAngle / poseCenter：只有"跟随旋转"会用到 —— 基底纹理要绕板心转一个角，
      颜色走 poseDq（位移形式），法线/整体凹凸靠这两个量在注入段做同一变换。
-     没有旋转时 poseAngle = 0，注入段直接跳过（不引入分支代价）。 */
+     没有旋转时 poseAngle = 0，注入段直接跳过（不引入分支代价）。
+     poseFade：离板缝 3 像素内衰减到 0，给整体凹凸那层"在缝边收手"用。绕板心转
+     意味着采样坐标在板边不连续，而那一层的法线吃 dFdx(噪声)——不连续处导数是
+     尖峰，缝边会排出一串锯齿。收的是**这一层的输出**（不是采样位置：把 0.8m 的
+     位移摊到几像素上，导数只会更大）。 */
   void h3dPattern(vec2 q, out float cover, out float halo, out vec2 gradQ,
                   out float tint, out vec2 poseDq,
-                  out float poseAngle, out vec2 poseCenter) {
+                  out float poseAngle, out vec2 poseCenter, out float poseFade) {
     poseAngle = 0.0;
     poseCenter = vec2(0.0);
+    poseFade = 1.0;
     /* 整层旋转 90°：换轴即可（legacy 的 uPatRot）。
        只换纹样的坐标 —— 基底的木纹仍按原来的方向采样，这是调用者勾这个框的语义：
        "把拼缝/板条转 90°"，不是"把整块料转过来"（后者是 §8.8 textureRotation）。
@@ -247,13 +252,22 @@ export const PATTERN_GLSL = /* glsl */ `
       float dX = min(loc.x, A - loc.x) * W;
       float dY = min(loc.y, 1.0 - loc.y) * W;
       float dC = max(min(dX, dY), 0.0);
-      float fd = max(fwidth(dC), seam * 0.5);
+      /* 同网格分支：AA 宽度用光滑的 qp 足迹（fwidth(dC) 在人字拼里跳得更凶） */
+      /* AA 过渡带宽：取像素足迹的 2 倍。1 倍时缝只有约一个像素宽，斜着看就是
+       "一像素黑 + 旁边全白"——缝深拉到 1 就成了一串黑点；2 倍能把沿线的采样
+       摊平（覆盖率沿线起伏从 2 倍降到 1.1 倍），代价只是缝略软。 */
+    float fpx = max(length(dFdx(qp)), length(dFdy(qp)));
+    float fd = min(max(fpx * 2.0, seam * 0.5), seam * 2.0);
 
       /* 一个像素跨了几块板 → tint 的淡出（与网格纹样同一个口径） */
       float fpCell = max(fwidth(loc.x), fwidth(loc.y));
       float hbLod = 1.0 - smoothstep(0.12, 0.45, fpCell);
 
-      cover = clamp((seam * 0.42 - dC) / max(fd, seam * 0.16) + 0.5, 0.0, 1.0);
+      /* 亚像素缝：斜坡保持 1 像素宽，把**墨量**按"缝宽/像素足迹"降下来。
+         只拉伸斜坡的话，像素比越低缝越宽越淡 —— 那正是"缝晕开"。
+         宽 w 的线落在 f 宽的像素里，覆盖率就是 w/f，能量守恒才不会糊。 */
+      float ink = clamp(seam * 0.84 / max(fwidth(dC), 1e-6), 0.0, 1.0);
+      cover = clamp((seam * 0.42 - dC) / max(fd, seam * 0.16) + 0.5, 0.0, 1.0) * ink;
       halo = 1.0 - smoothstep(0.0, seam * 1.9, dC);
 
       /* 倒角与解析梯度：方向取"最近的那条边"的局部轴，再转回 q。
@@ -266,8 +280,16 @@ export const PATTERN_GLSL = /* glsl */ `
         : (loc.y < 0.5 ? vec2(0.0, 1.0) : vec2(0.0, -1.0));
       if (vert) axis = axis.yx;
       vec2 gd = vec2(axis.x + axis.y, -axis.x + axis.y) * 0.70710678;
-      float gpx = max(fwidth(dC), 1e-6);
-      float gLod = smoothstep(0.7, 1.8, seam / gpx);
+      /* 像素足迹用**纹样坐标**的导数估，不用 fwidth(dC)：dC 是 min() 出来的分段
+         线性场，在十字口和板端它的导数逐像素忽大忽小，gLod 跟着跳 →
+         倒角在同一行像素里一会儿开一会儿关，缝边就是一排锯齿。
+         qp 是光滑的，导数不会跳；斜缝上会高估 √2 倍，等于倒角早一点淡出，安全。 */
+      float gpx = max(max(length(dFdx(qp)), length(dFdy(qp))), 1e-6);
+      /* 倒角只在"缝够宽"时画：缝宽/像素 < 1.2 时完全不画，>3 才满强度。
+         倒角是一条 5mm 宽的法线倾斜带，屏幕上只有一两个像素时它的坡度在
+         像素之间跳变 —— 缝边就被画成一串珠子（珠光锯齿）。实测该机位
+         seam/px ≈ 1.6，旧阈值 0.7~1.8 让它半开，珠子就在。 */
+      float gLod = smoothstep(1.2, 3.0, seam / gpx);
       gradQ = (1.5707963 * Hh / Wh) * sin(3.14159265 * pt) * gd * (uPatAmt * gLod);
 
       /* 板心：q = W·R(+45)·p（见上面的映射），所以 p→q 要用**正** 45°：
@@ -305,7 +327,14 @@ export const PATTERN_GLSL = /* glsl */ `
         vec2 pvRot = qp - cQ;
         vec2 prRot = vec2(cphi * pvRot.x + sphi * pvRot.y,
                           -sphi * pvRot.x + cphi * pvRot.y);
-        poseDq = prRot - pvRot;
+        /* 离缝 3 像素内把"跟随旋转"收回到 0。两件事都靠它：
+           · 基底采样坐标在板两侧不同（板心不同），不收就是一条硬边 —— 放大看是
+             一串台阶，而且颜色/法线贴图在缝上会错开半个纹样；
+           · 整体凹凸的法线吃 dFdx(噪声)，采样位置一跳，导数是尖峰 → 珠光锯齿。
+           收位移（不是收结果）对贴图是安全的：过渡带里只是沿一个方向把纹理糊一下，
+           宽度就两三个像素，压在缝里看不见。远景整块板不到 3 像素时自然整体淡出。 */
+        poseFade = smoothstep(0.0, 3.0 * fd, dC);
+        poseDq = (prRot - pvRot) * poseFade;
         /* 整层旋转是转置（反射），角度跟着镜像；否则细节层的世界旋转方向会反 */
         poseAngle = uPatRot > 0.5 ? phi : -phi;
         poseCenter = uPatRot > 0.5 ? cQ.yx : cQ;
@@ -365,7 +394,19 @@ export const PATTERN_GLSL = /* glsl */ `
        只靠 fwidth(dC0) 不行：dC0 在缝上是 V 形尖角，它的导数在 2×2 quad 里忽大忽小，
        同一个缝在不同像素上的覆盖率就会一跳一跳 —— 5.5mm 板缝在 2~4m 处被画成
        一串"虚线点"就是这么来的。把下限抬到半个缝宽，过渡带至少和缝同量级，覆盖率连续。 */
-    float fd = max(fwidth(dC0), seam * 0.5);
+    /* AA 过渡带宽度用**光滑的纹样坐标足迹**估，不用 fwidth(dC0)：
+       dC0 是 min() 出来的分段线性场，导数在拐角和错缝处逐像素忽大忽小，
+       缝心的覆盖率就跟着一跳一跳 —— 缝深拉到 1 时（缝是近黑色）表现为一串黑点。
+       qp 是光滑的，导数不会跳；斜缝上会高估 √2 倍，等于过渡带略宽，安全。 */
+    /* AA 过渡带宽：取像素足迹的 2 倍。1 倍时缝只有约一个像素宽，斜着看就是
+       "一像素黑 + 旁边全白"——缝深拉到 1 就成了一串黑点；2 倍能把沿线的采样
+       摊平（覆盖率沿线起伏从 2 倍降到 1.1 倍），代价只是缝略软。 */
+    float fpx = max(length(dFdx(qp)), length(dFdy(qp)));
+    float fd = min(max(fpx * 2.0, seam * 0.5), seam * 2.0);
+    /* 缝边"每格姿态"要收手：绕格心转会让基底采样坐标在格边跳变，缝上就是一条
+       硬边（放大看是一串台阶）。在缝宽量级的过渡带里把位移收回到 0，两侧都回到
+       "不转"，纹理就连续了；带内只是把纹理沿一点方向糊一下，被缝压住看不见。 */
+    poseFade = smoothstep(0.0, 3.0 * fd, dC0);
     float wobAmt = lod;
     float wob = 1.0 + (sin(qp.x * 8.3 + qp.y * 5.7) * 0.5 + sin(qp.x * 17.1 - qp.y * 11.9) * 0.22) * 0.07 * wobAmt;
 
@@ -385,8 +426,12 @@ export const PATTERN_GLSL = /* glsl */ `
        高频一起算进软边宽度，掠射角下软边忽宽忽窄，缝又变回虚线。 */
     /* 缝口：中间一条硬暗线，宽度跟缝宽走。1 - smoothstep 的软边在这里够用，
        因为宽度已经按像素导数归一化了。 */
-    cover = clamp((seam * 0.42 - dC) / max(fd, seam * 0.16) + 0.5, 0.0, 1.0);
+    /* 亚像素缝的墨量（理由见人字拼分支同一处注释）：斜坡不动，只把该暗多少
+       按"缝宽/像素足迹"降下来。否则像素比一低，缝就被摊成一条又宽又淡的带子。 */
+    float ink = clamp(seam * 0.84 / max(fwidth(dC), 1e-6), 0.0, 1.0);
+    cover = clamp((seam * 0.42 - dC) / max(fd, seam * 0.16) + 0.5, 0.0, 1.0) * ink;
     halo = 1.0 - smoothstep(0.0, seam * 1.9, dC);
+
 
     /* 倒角：h(t) = 0.5 + 0.5·cos(πt)，两端斜率都是 0（缝底不鼓、外缘不折）。
        折线版的坡度是常数，缝一宽就成两条硬棱，像机加工削出来的角。
@@ -427,7 +472,9 @@ export const PATTERN_GLSL = /* glsl */ `
        是"平"，而解析梯度与距离无关 —— 不收的话远处地板会闪。
        （dFdx 这条路是白捡这个淡出的：高度差除以大足迹自然趋 0。换成解析就得自己补。）
        注意 gate 用的是**未封底的** fwidth(dC0)：它才代表真实的像素足迹。 */
-    float gpx = max(fwidth(dC0), 1e-6);
+    /* 像素足迹用纹样坐标的导数估（理由见人字拼分支同一处注释）：
+       fwidth(dC0) 在缝的拐角处逐像素跳动，倒角会跟着一格一格地开关 —— 锯齿。 */
+    float gpx = max(max(length(dFdx(qp)), length(dFdy(qp))), 1e-6);
     float gLod = smoothstep(0.7, 1.8, seam / gpx);
     gradQ = (1.5707963 * H / W) * sin(3.14159265 * pt) * gd * (uPatAmt * gLod);
     /* 换过轴就要把梯度换回真实 q 空间：qp = q.yx 是个转置，
@@ -465,7 +512,7 @@ export const PATTERN_GLSL = /* glsl */ `
         /* 3 棋盘格错位旋转：按格子奇偶隔一块转 90°（确定性，不是随机） */
         if (mod(cx + ry, 2.0) > 0.5) pr = vec2(pr.y, -pr.x);
       }
-      poseDq = pr - pv;
+      poseDq = (pr - pv) * poseFade;
       if (uPatRot > 0.5) poseDq = poseDq.yx;
     }
   }

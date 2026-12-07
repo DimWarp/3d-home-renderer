@@ -51,7 +51,7 @@ test('clip 元数据进 describe，播放状态默认关闭', () => {
   assert.equal(built.status()[0].clips[0].on, false);
   assert.equal(built.active, 0);
 
-  const desc = describeRenderer(undefined, undefined, {
+  const desc = describeRenderer(undefined, undefined, undefined, {
     fan: [{ key: '0', name: 'spin', duration: clip.duration, tracks: 1 }],
   });
   assert.equal(desc.capabilities.animation, 1);

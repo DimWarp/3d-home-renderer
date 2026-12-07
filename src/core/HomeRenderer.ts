@@ -16,14 +16,15 @@ import {
 import { applyLights, type LightsPatch } from '../build/lights.js';
 import { applyOverrides, applyPatch, type OverrideParams, type PatchOp } from '../build/patch.js';
 import { createSurfaceBaker, type SurfaceBaker } from '../materials/surface/bake.js';
-import { createEnvTexture } from '../env/preset.js';
-import { applyEnv, writeEnv, type EnvPatch, type EnvState } from '../env/runtime.js';
+import { createEnvTexture, createSkyTexture } from '../env/preset.js';
+import {
+  applyImaging, backgroundKind, isTexture, resolveSky, writeImaging,
+  DEFAULT_IMAGING, type BackgroundSpec, type ImagingParams, type ImagingPatch, type SkySpec,
+} from './imaging.js';
 import { createPipeline, DEFAULT_PIPELINE, type Pipeline, type PipelineParams } from '../pipeline/createPipeline.js';
 import { RollWindow, type StatsOptions, type TimingSnapshot } from '../pipeline/timing.js';
-import {
-  DEFAULT_QUALITY, splitQuality, type QualityInput, type QualityParams,
-} from './quality.js';
-import { describeRenderer, type DescribeResult } from '../query/describe.js';
+import { DEFAULT_QUALITY, splitQuality, type QualityParams } from './quality.js';
+import { describeLights, describeRenderer, type DescribeLight, type DescribeResult } from '../query/describe.js';
 
 /** 渲染目标：自建上下文，或注入调用者已有的 three 渲染器 */
 export type RenderTarget = HTMLCanvasElement | { canvas: HTMLCanvasElement; renderer: WebGLRenderer };
@@ -35,9 +36,32 @@ export interface HomeRendererOptions {
   up?: 'y' | 'z';
   /** 管线参数覆盖，缺的沿用 DEFAULT_PIPELINE */
   pipeline?: Partial<PipelineParams>;
-  /** 画质参数覆盖（像素比上限、阴影预算），缺的沿用 DEFAULT_QUALITY */
+  /** 画质参数覆盖（像素比、阴影预算），缺的沿用 DEFAULT_QUALITY */
   quality?: Partial<QualityParams>;
+  /** 成像参数覆盖（色调映射 / 曝光 / 背景 / 环境图），缺的沿用 DEFAULT_IMAGING */
+  imaging?: Partial<ImagingParams>;
 }
+
+/** 一次 `setRender` 能收的全部键：三个参数集的并集（名字互不重叠） */
+export type RenderPatch = Partial<PipelineParams & QualityParams & ImagingParams>;
+
+/**
+ * 渲染参数快照。`params` 里的键就是 `setRender` 能收的那些名字 ——
+ * 导出与应用共用同一个命名空间，中间不做前缀转换。
+ */
+export interface RenderState {
+  version: 1;
+  params: Record<string, unknown>;
+}
+
+const PIPELINE_KEYS = new Set<string>(Object.keys(DEFAULT_PIPELINE));
+const QUALITY_KEYS = new Set<string>(Object.keys(DEFAULT_QUALITY));
+const IMAGING_KEYS = new Set<string>(Object.keys(DEFAULT_IMAGING));
+const RENDER_KEYS = new Set<string>([...PIPELINE_KEYS, ...QUALITY_KEYS, ...IMAGING_KEYS]);
+
+/** IR 只允许数值颜色（0xrrggbb），这里转成 '#rrggbb'。本来就行原样返回 */
+const toBackground = (bg: string | number | object): string | object =>
+  typeof bg === 'number' ? `#${(bg & 0xffffff).toString(16).padStart(6, '0')}` : bg;
 
 let ltcReady = false;
 
@@ -50,7 +74,8 @@ const isDrawableMesh = (o: Object3D): o is Mesh | InstancedMesh =>
 
 /** 只有这些变化会改变 pass 拓扑或缓冲尺寸，必须重建 composer */
 const topologyKey = (p: PipelineParams): string => [
-  p.bloomOn, p.fogOn, p.aoStrength > 0, p.aoScale, p.fogScale, p.bloomScale, p.msaa,
+  p.bloomOn, p.fogOn, p.fogDensity > 0, p.aoStrength > 0,
+  p.aoScale, p.fogScale, p.bloomScale, p.msaa,
 ].join('|');
 
 /**
@@ -119,11 +144,17 @@ export class HomeRenderer {
 
   #baker: SurfaceBaker | null = null;
   #pmrem: PMREMGenerator | null = null;
-  #envPreset = '';
+  /** 成像参数的当前值（色调映射 / 曝光 / 背景 / 环境图 / 强度 / 旋转）。`setRender` 改它 */
+  #imaging: ImagingParams = { ...DEFAULT_IMAGING };
+  /** 已烘好的环境贴图（照明用）。只在环境图真的换了时重建 */
   #envTexture: Texture | null = null;
-  /** 画面底子的当前值（IBL 强度 / 曝光 / 旋转 / 底色）。`setEnv` 只改它 */
-  #env: EnvState = { intensity: 1, exposure: 1, rotation: 0, background: '#000000' };
-  /** 底色复用同一个 Color：setEnv 可能每帧调，不该每帧 new */
+  /** 环境图的源图身份：`preset:名字` / `tex:uuid`，用来判断要不要重烘 */
+  #envKey = '';
+  /** 程序化天空生成的背景贴图 */
+  #skyTexture: Texture | null = null;
+  /** 天空参数的指纹，变了才重画那 13 万个像素 */
+  #skyKey = '';
+  /** 底色复用同一个 Color：这些接口可能每帧调，不该每帧 new */
   readonly #clearColor = new Color();
 
   #warnings: Warning[] = [];
@@ -143,6 +174,7 @@ export class HomeRenderer {
     this.#quality = { ...DEFAULT_QUALITY, ...q.quality };
     /* 构造时给的是"初始档位"，不产生告警噪声；非法值已在 splitQuality 里被 clamp */
     this.#pipelineParams = { ...this.#pipelineParams, ...q.pipeline };
+    this.#imaging = { ...DEFAULT_IMAGING, ...(options.imaging ?? {}) };
   }
 
   get options(): Readonly<Required<Pick<HomeRendererOptions, 'units' | 'up'>>> {
@@ -234,7 +266,56 @@ export class HomeRenderer {
         key: c.key, name: c.name, duration: c.duration, tracks: c.tracks,
       }));
     }
-    return describeRenderer(this.#pipelineParams, this.#quality, animations);
+    return describeRenderer(
+      this.#pipelineParams, this.#quality, this.#imaging, animations, this.#describeLights(),
+    );
+  }
+
+  /**
+   * 灯槽的当前值（库坐标：米 / Y-up；锥角与方位仰角都是弧度/度，见 `LightSlotPatch`）。
+   *
+   * 为什么要从库读：`setLights` 之后调用者手里的初始值已经不是画面上那盏灯了
+   * （mood 一类的驱动每帧都在改）。这里读的是 three 对象本身，所见即所得。
+   */
+  #describeLights(): ReturnType<typeof describeLights> {
+    const built = this.#built;
+    if (!built) return [];
+    return describeLights(built.lights.map((e) => {
+      if (!e) return null;
+      const l = e.light as unknown as {
+        intensity: number; color: Color;
+        position: Vector3; distance?: number; decay?: number;
+        angle?: number; penumbra?: number;
+        target?: { position: Vector3 };
+      };
+      const pos = (): [number, number, number] => [l.position.x, l.position.y, l.position.z];
+      const value: DescribeLight['value'] = {
+          intensity: l.intensity,
+          color: `#${l.color.getHexString()}`,
+        };
+      if (e.type === 'point' || e.type === 'spot' || e.type === 'area') value.pos = pos();
+      if (e.type === 'spot') {
+        const t = l.target?.position ?? new Vector3();
+        value.target = [t.x, t.y, t.z];
+        value.distance = l.distance ?? 0;
+        value.decay = l.decay ?? 2;
+        value.angle = l.angle ?? Math.PI / 6;
+        value.penumbra = l.penumbra ?? 0;
+      }
+      if (e.type === 'point') {
+        value.distance = l.distance ?? 0;
+        value.decay = l.decay ?? 2;
+      }
+      if (e.type === 'sun') {
+        /* 方向 → 方位角/仰角（度），与 `LightSlotPatch.dir` 同口径 */
+        const d = e.dir ?? new Vector3(0, 1, 0);
+        value.dir = [
+          (Math.atan2(d.x, d.z) * 180) / Math.PI,
+          (Math.asin(Math.max(-1, Math.min(1, d.y))) * 180) / Math.PI,
+        ];
+      }
+      return { slot: e.slot, type: e.type, castShadow: e.shadow, value };
+    }));
   }
 
   /** 全量快照：替换一切，旧 id 立刻失效 */
@@ -267,7 +348,17 @@ export class HomeRenderer {
       RectAreaLightUniformsLib.init();
       ltcReady = true;
     }
-    this.#applyEnvironment(renderer, scene, normalized);
+    /* IR 给的是"这个场景的底子"，记进状态后由 #applyImaging 统一落地；
+       之后 setRender 改的就是同一份状态，不会出现"setScene 一半、setRender 一半"的分裂。 */
+    this.#imaging = {
+      ...this.#imaging,
+      environment: normalized.env.preset,
+      environmentIntensity: normalized.env.intensity,
+      environmentRotation: normalized.env.rotation,
+      exposure: normalized.env.exposure,
+      background: toBackground(normalized.env.background) as BackgroundSpec,
+    };
+    this.#applyImagingOn(renderer, scene);
     fitShadowToScene(built.root);
 
     // 场景包围盒：体积雾的体积盒缺省就用它。actors 参与场景语义，也要算进去
@@ -291,6 +382,18 @@ export class HomeRenderer {
     this.#scene = scene;
     this.#normalized = normalized;
     this.#rebuilds++;
+    /* 空气参数是场景内容（IR.atmosphere）：换场景要把它们同步进管线参数，
+       否则"拖完密度、导入一件家具"会悄悄回到旧浓度。 */
+    this.#pipelineParams = {
+      ...this.#pipelineParams,
+      fogDensity: normalized.atmosphere.fog.density,
+      fogShaft: normalized.atmosphere.fog.shaftGain,
+      fogUniform: normalized.atmosphere.fog.uniform,
+      /* IR 的 haze 可能是数值颜色（0xrrggbb），Color 两种都吃，但类型上收成字符串 */
+      fogHaze: typeof normalized.atmosphere.fog.haze === 'number'
+        ? `#${(normalized.atmosphere.fog.haze & 0xffffff).toString(16).padStart(6, '0')}`
+        : normalized.atmosphere.fog.haze,
+    };
     this.#pipeline = null;          // 场景换了，旧管线连的树已经不在
     this.#pipelineKey = '';
     /* 新场景的灯与物件是新的：当前档位（阴影预算/高度门槛/像素比）要重新落一遍。
@@ -334,33 +437,6 @@ export class HomeRenderer {
     /* 雾色与光轴用的是太阳快照：改了太阳不通知管线，会变成"太阳暖了，空气里那束还是旧的" */
     this.#pipeline?.setSun(built.sun);
     return warnings;
-  }
-
-  /**
-   * 画面底子：IBL 强度 / 曝光 / 环境旋转 / 底色。**只写 uniform 级的值**，
-   * 不重建场景、不重建管线、不重编译材质 —— 可以每帧跟着滑杆调。
-   *
-   * 典型用法是"一天里的时间"：太阳的方向/颜色/强度走 `setLights`，
-   * 同一次操作里用它把环境压暗、把窗光调暖，两边必须一起动，
-   * 否则会出现"太阳落山了，屋里还是白天"的假夜景。
-   *
-   * 换 IBL preset **不在这里**：要重新生成等距柱状图并过一遍 PMREM，
-   * 属于 `setScene` 的范畴，写了只会得到 `ENV_PRESET_NEEDS_SCENE` 告警。
-   */
-  setEnv(patch: EnvPatch): readonly Warning[] {
-    this.#assertAlive();
-    const warnings = applyEnv(this.#env, patch, (w) => this.#warnings.push(w));
-    /* 还没 setScene 时只记状态：等场景建好，`#applyEnvironment` 会把它落进去 */
-    if (this.#renderer && this.#scene) writeEnv(this.#env, {
-      scene: this.#scene,
-      renderer: this.#renderer,
-    }, this.#clearColor);
-    return warnings;
-  }
-
-  /** 当前画面底子（只读快照）。"现在环境到底是什么样"以它为准，不要从 three 对象反查 */
-  get env(): Readonly<EnvState> {
-    return { ...this.#env };
   }
 
   /**
@@ -516,22 +592,201 @@ export class HomeRenderer {
     if (this.#built) fitShadowToScene(this.#built.root);
   }
 
+  /**
+   * **唯一的渲染参数入口**。参数名与 `describe().params[].key` 完全一致（不带前缀），
+   * 全部参数见 docs/render-params.md。
+   *
+   * 内部按每个键的 `affects` 自动分流：uniform 级的只改一个值，拓扑级的重建 composer。
+   * 调用者不需要知道某个键原来属于 `setPipeline` 还是 `setQuality`。
+   *
+   * 三类键混在一起收：
+   * - 管线（`aoStrength` / `bloom` / `dofFocus` / `msaa` / 调色五系数…）
+   * - 画质（`dprCap` / `shadow*`）
+   * - 成像（`toneMapping` / `exposure` / `background` / `environment`…）
+   *
+   * 坏值逐项跳过并告警，不影响同一批里别的键（**不是整批否决**：手写 JSON 里
+   * 一个拼写错误不该让整份设置失效）。
+   */
+  setRender(patch: RenderPatch): readonly Warning[] {
+    this.#assertAlive();
+    const warnings: Warning[] = [];
+    if (!patch || typeof patch !== 'object') return warnings;
+
+    const pipeline: Record<string, unknown> = {};
+    const quality: Record<string, unknown> = {};
+    const imaging: Record<string, unknown> = {};
+    const unknown: string[] = [];
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined) continue;
+      if (PIPELINE_KEYS.has(k)) pipeline[k as keyof PipelineParams] = v;
+      else if (QUALITY_KEYS.has(k)) quality[k as keyof QualityParams] = v;
+      else if (IMAGING_KEYS.has(k)) imaging[k as keyof ImagingParams] = v;
+      else unknown.push(k);
+    }
+    if (unknown.length) {
+      warnings.push({
+        code: 'RENDER_UNKNOWN_KEY',
+        path: 'setRender',
+        message: `不认识的渲染参数：${unknown.join(' / ')}（合法名字见 describe().params）`,
+      });
+    }
+
+    if (Object.keys(imaging).length) {
+      /* 成像参数可能带贴图（环境图 / 背景），换图要重烘一次 */
+      const prevTone = this.#imaging.toneMapping;
+      warnings.push(...applyImaging(this.#imaging, imaging as ImagingPatch, () => {}));
+      /* 可调曲线那一趟 pass 只在 custom 时存在 —— 拓扑变了，管线得重建 */
+      if (this.#imaging.toneMapping !== prevTone) {
+        this.#pipeline?.dispose();
+        this.#pipeline = null;
+        this.#pipelineKey = '';
+      }
+      this.#applyImagingOn(this.#renderer, this.#scene);
+    }
+    if (Object.keys(quality).length) {
+      const split = splitQuality(quality as Partial<QualityParams>);
+      warnings.push(...split.warnings);
+      if (Object.keys(split.pipeline).length) this.#applyPipeline(split.pipeline);
+      if (Object.keys(split.quality).length) {
+        this.#quality = { ...this.#quality, ...split.quality };
+        this.#applyQuality();
+      }
+    }
+    if (Object.keys(pipeline).length) this.#applyPipeline(pipeline as Partial<PipelineParams>);
+
+    this.#warnings.push(...warnings);
+    return warnings;
+  }
+
   /** 当前管线参数（只读快照，改它不生效） */
   get pipeline(): Readonly<PipelineParams> {
-    return this.#pipelineParams;
+    return { ...this.#pipelineParams };
+  }
+
+  /** 当前画质档位（只读快照） */
+  get quality(): Readonly<QualityParams> {
+    return { ...this.#quality };
+  }
+
+  /** 当前成像参数（只读快照）。"现在画面底子到底是什么样"以它为准，不要从 three 反查 */
+  get imaging(): Readonly<ImagingParams> {
+    return { ...this.#imaging };
   }
 
   /**
-   * 改管线参数。只做合并，没传的沿用当前值。
+   * 导出当前渲染参数。**每次现算，不缓存** —— 这是"重复导入导出不累积脏数据"的保证：
+   * 库里没有一份会越攒越多的 state 字典，删掉的场景物件不会在快照里留下痕迹。
    *
-   * 只改 uniform 级的（光圈、弥散、对焦、AO/辉光强度、调色开关）时是即时的，
-   * 不重建 buffer。改 pass 拓扑（开关 AO/雾/辉光、改缓冲比例）才重建 composer。
-   * 典型用法：
-   *   `setPipeline({ dofOn: false })` 看材质细节
-   *   `setPipeline({ dofFocus: camera.position.distanceTo(controls.target) })` 跟焦
+   * 不含派生参数（`dofFocus` 跟相机走）与贴图类值（`Texture` 不能进 JSON）：
+   * 它们是**不导出**，应用时等价于**不动**，所以不需要占位标记。跳过了哪些贴图参数
+   * 会以告警形式进 `warnings`，不会静默放过。
    */
-  setPipeline(patch: Partial<PipelineParams>): void {
+  getRenderState(): RenderState {
     this.#assertAlive();
+    const params: Record<string, unknown> = {};
+    const skipped: string[] = [];
+
+    for (const k of Object.keys(DEFAULT_PIPELINE) as (keyof PipelineParams)[]) {
+      if (k === 'dofFocus') continue;          // 派生值，存了也会被覆盖
+      const v = this.#pipelineParams[k];
+      params[k] = Array.isArray(v) ? [...v] : v;
+    }
+    for (const k of Object.keys(DEFAULT_QUALITY) as (keyof QualityParams)[]) {
+      params[k] = this.#quality[k];
+    }
+    for (const [k, v] of Object.entries(this.#imaging)) {
+      if (isTexture(v)) { skipped.push(k); continue; }
+      params[k] = typeof v === 'object' && v !== null ? { ...v } : v;
+    }
+    if (skipped.length) {
+      this.#warnings.push({
+        code: 'STATE_UNSERIALIZABLE',
+        path: 'getRenderState',
+        message: `${skipped.join(' / ')} 是贴图，没法写进 JSON，已跳过（恢复时保持当前值）`,
+      });
+    }
+    return { version: 1, params };
+  }
+
+  /**
+   * 应用一份渲染参数快照。**逐项应用**：认得的键生效，认不得的跳过并告警。
+   *
+   * 与 `setRender` 的区别只在调用者的意图，不在语义：两者都是"给什么改什么"。
+   * 要"恢复存档且不留残留"，显式两步：`resetRenderState()` → `setRenderState(s)`。
+   * 不做一个"猜这次是不是恢复"的开关。
+   */
+  setRenderState(state: RenderState): readonly Warning[] {
+    this.#assertAlive();
+    const warnings: Warning[] = [];
+    if (!state || typeof state !== 'object') {
+      warnings.push({
+        code: 'STATE_BAD_VALUE', path: 'setRenderState',
+        message: `快照得是一个对象，收到 ${String(state)}，整份已忽略`,
+      });
+      this.#warnings.push(...warnings);
+      return warnings;
+    }
+    const src = (state as { params?: unknown }).params;
+    if (!src || typeof src !== 'object') {
+      warnings.push({
+        code: 'STATE_BAD_VALUE', path: 'setRenderState',
+        message: '快照缺 params 对象，整份已忽略',
+      });
+      this.#warnings.push(...warnings);
+      return warnings;
+    }
+    if (state.version !== 1) {
+      warnings.push({
+        code: 'STATE_BAD_VERSION', path: 'setRenderState',
+        message: `快照版本 ${String(state.version)} 不是 1：按认识的字段尽量应用，认不得的忽略`,
+      });
+    }
+
+    const patch: Record<string, unknown> = {};
+    const unknown: string[] = [];
+    const derived: string[] = [];
+    for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+      if (!RENDER_KEYS.has(k)) { unknown.push(k); continue; }
+      if (k === 'dofFocus') { derived.push(k); continue; }
+      patch[k] = v;
+    }
+    if (unknown.length) {
+      warnings.push({
+        code: 'STATE_UNKNOWN_KEY', path: 'setRenderState',
+        message: `快照里有当前版本不认识的参数：${unknown.join(' / ')}，已忽略`,
+      });
+    }
+    if (derived.length) {
+      warnings.push({
+        code: 'STATE_DERIVED', path: 'setRenderState',
+        message: `${derived.join(' / ')} 是派生参数（跟相机走），快照里不该有它，已忽略`,
+      });
+    }
+    warnings.push(...this.setRender(patch as RenderPatch));
+    return warnings;
+  }
+
+  /** 全部渲染参数回出厂值。与 `setRenderState` 配合就是"干净地恢复一份存档" */
+  resetRenderState(): readonly Warning[] {
+    this.#assertAlive();
+    const params: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(DEFAULT_PIPELINE)) {
+      if (k === 'dofFocus') continue;
+      params[k] = Array.isArray(v) ? [...v] : v;
+    }
+    for (const [k, v] of Object.entries(DEFAULT_QUALITY)) params[k] = v;
+    for (const [k, v] of Object.entries(DEFAULT_IMAGING)) params[k] = v;
+    return this.setRenderState({ version: 1, params });
+  }
+
+  /**
+   * 管线参数落值（内部）。只做合并，没传的沿用当前值。
+   *
+   * 只改 uniform 级的（光圈、弥散、对焦、AO/辉光强度、调色五系数）时是即时的，
+   * 不重建 buffer。改 pass 拓扑（开关 AO/雾/辉光、改缓冲比例）才重建 composer。
+   * 对外的入口是 `setRender` —— 这里不对调用者开放，免得又多一条要知道参数归属的路。
+   */
+  #applyPipeline(patch: Partial<PipelineParams>): void {
     const next = { ...this.#pipelineParams, ...patch };
     this.#pipelineParams = next;
     if (this.#pipeline && topologyKey(next) === this.#pipelineTopology) {
@@ -541,36 +796,6 @@ export class HomeRenderer {
     this.#pipeline?.dispose();
     this.#pipeline = null;
     this.#pipelineKey = '';
-  }
-
-  /** 当前画质档位（只读快照） */
-  get quality(): Readonly<QualityParams> {
-    return this.#quality;
-  }
-
-  /**
-   * 改画质参数。**能力化参数集，不是 `'high' | 'low'`**：不同设备的瓶颈不一样
-   * （有的怕填充率、有的怕顶点、有的怕后期 pass），枚举档位总有一头不合适。
-   *
-   * 两类键混在一起收：
-   * - 管线键（`aoScale` / `aoStrength` / `fogScale` / `bloom` / `msaa` …）转交 `setPipeline`，
-   *   uniform 级即时生效，开关与缓冲尺寸才会重建 composer；
-   * - 画质键（`dprCap` / `shadow*`）不碰 composer，改的是渲染器像素比与投影预算 ——
-   *   代价是"下一次阴影更新"，不是"重建整条 pass 链"。
-   *
-   * 所有值都 clamp 到合法范围并**如实告警**（`QUALITY_CLAMPED` / `QUALITY_BAD_VALUE`），
-   * 不静默吞掉调用者写错的数。
-   */
-  setQuality(patch: QualityInput): readonly Warning[] {
-    this.#assertAlive();
-    const { pipeline, quality, warnings } = splitQuality(patch);
-    this.#warnings.push(...warnings);
-    if (Object.keys(pipeline).length) this.setPipeline(pipeline);
-    if (Object.keys(quality).length) {
-      this.#quality = { ...this.#quality, ...quality };
-      this.#applyQuality();
-    }
-    return warnings;
   }
 
   /**
@@ -640,6 +865,7 @@ export class HomeRenderer {
         boxMin: this.#boxMin,
         boxMax: this.#boxMax,
         sun: this.#built?.sun ?? null,
+        customTone: this.#imaging.toneMapping === 'custom',
         near: (camera as unknown as { near?: number }).near ?? 0.1,
         far: (camera as unknown as { far?: number }).far ?? 200,
       }, this.#pipelineParams);
@@ -668,7 +894,6 @@ export class HomeRenderer {
       renderer.shadowMap.autoUpdate = true;
     }
 
-    this.#updateShadowDistance(camera);
 
     // 内部时间同时交给动画与管线（雾的漂移）：render(0) 表示"画一帧但不推进"，
     // 用于出图与冻结测试。上限 0.1s，防止切标签页回来时雾/动画跳一下。
@@ -693,6 +918,8 @@ export class HomeRenderer {
     this.#baker?.dispose();
     this.#baker = null;
     this.#envTexture?.dispose();
+    this.#skyTexture?.dispose();
+    this.#skyTexture = null;
     this.#pmrem?.dispose();
     this.#renderer?.dispose();
     this.#renderer = null;
@@ -738,13 +965,15 @@ export class HomeRenderer {
     /* PCF（硬边但便宜）↔ VSM（宽半影，多两遍模糊）。r187 已废弃 PCFSoftShadowMap，
        VSM 是唯一能做出 sense 那种柔和半影的类型。切类型要让所有灯的 map 重建。 */
     if (renderer) {
-      const wantType = q.shadowSoftness >= 0.5 ? VSMShadowMap : PCFShadowMap;
+      const wantType = q.shadowAlgorithm === 'vsm' ? VSMShadowMap : PCFShadowMap;
       if (renderer.shadowMap.type !== wantType) {
         renderer.shadowMap.type = wantType;
         renderer.shadowMap.needsUpdate = true;
       }
-      const dpr = typeof devicePixelRatio === 'number' ? devicePixelRatio : 1;
-      const want = q.dprCap > 0 ? Math.min(dpr, q.dprCap) : dpr;
+      /* 绝对值：拖到多少就是多少（缓冲 = CSS × 这个数）。不再跟设备 dpr 取 min，
+         也没有"0 = 跟随设备"的特例 —— 绝对值下 0 没有意义，范围由 setRender 夹到 0.25~2。
+         面板上的数与缓冲尺寸一一对应，不再和一个隐藏的 dpr 相乘。 */
+      const want = Math.max(0.05, q.dprCap);
       if (Math.abs(renderer.getPixelRatio() - want) > 1e-6) {
         /* setPixelRatio 只改内部比例，不动 canvas.width —— 所以下一帧 render 的
            "像素尺寸对不上"判断会成立，自动走一次 setSize（不用在这里手动置 0）。 */
@@ -783,58 +1012,25 @@ export class HomeRenderer {
         l.shadow.map?.dispose();
         l.shadow.map = null;
       }
-      /* VSM 的半影宽度：radius（像素）越大越软。blurSamples 固定 8 足够平滑，
-         three 的 VSM 用两遍可分离高斯，samples 超过 8 收益极小。 */
-      if (q.shadowSoftness >= 0.5) {
-        l.shadow.radius = q.shadowRadius;
-        l.shadow.blurSamples = 8;
-      }
+      /* 半影半径两种模式都用：PCF 拿它放大采样核（硬边被摊成几档），
+         VSM 拿它当高斯半径。以前只在 VSM 下写，于是"先在 VSM 下调大半径、再切回 PCF"
+         半径还留着继续生效 —— UI 说它依赖柔化，其实不依赖。 */
+      l.shadow.radius = q.shadowRadius;
+      /* blurSamples 只有 VSM 用：两遍可分离高斯，8 已经足够平滑 */
+      if (q.shadowAlgorithm === 'vsm') l.shadow.blurSamples = 8;
     });
 
-    /* ── 物件：高度门槛（距离门槛在 render 里按相机算） ── */
+    /* ── 物件：IR 想让它投影、材质又没否决，就投。
+       不做"高度/距离门槛"：家装场景没有远景，把远处的墙和天花板排除掉省不了多少，
+       却会让"远墙没影子"这种问题变成调参问题。要省就关整节（shadowLights=0）。 ── */
     root.traverse((o) => {
       if (!isDrawableMesh(o)) return;
       const mesh = o;
-      const wants = mesh.userData.h3dCastShadow === true;
-      const veto = mesh.userData.h3dMatNoShadow === true;
-      const h = typeof mesh.userData.h3dHeight === 'number' ? mesh.userData.h3dHeight : 0;
-      const on = wants && !veto && h >= q.castShadowMinHeight;
+      const on = mesh.userData.h3dCastShadow === true && mesh.userData.h3dMatNoShadow !== true;
       if (mesh.castShadow !== on) mesh.castShadow = on;
     });
 
     if (renderer) renderer.shadowMap.needsUpdate = true;
-  }
-
-  /**
-   * 按相机距离决定"这件还配不配投影"。每帧一次，O(物件数)，一次矩阵平移读取，
-   * 比"为了省顶点而全场景重算"便宜得多。
-   */
-  #updateShadowDistance(camera: Camera): void {
-    const limit = this.#quality.shadowDistance;
-    if (limit <= 0 || !this.#built) return;
-    const cam = camera as unknown as { matrixWorld: Matrix4 };
-    const e = cam.matrixWorld.elements;
-    const cx = e[12]!, cy = e[13]!, cz = e[14]!;
-    const minH = this.#quality.castShadowMinHeight;
-    let changed = false;
-
-    this.#built.root.traverse((o) => {
-      if (!isDrawableMesh(o)) return;
-      const mesh = o;
-      if (mesh.userData.h3dCastShadow !== true) return;
-      /* 材质否决（玻璃）与距离无关：一旦否决就永不投 */
-      if (mesh.userData.h3dMatNoShadow === true) return;
-      const h = typeof mesh.userData.h3dHeight === 'number' ? mesh.userData.h3dHeight : 0;
-      const m = mesh.matrixWorld.elements;
-      const dist = Math.hypot(m[12]! - cx, m[13]! - cy, m[14]! - cz);
-      const on = h >= minH && dist <= limit;
-      if (mesh.castShadow !== on) {
-        mesh.castShadow = on;
-        changed = true;
-      }
-    });
-
-    if (changed && this.#renderer) this.#renderer.shadowMap.needsUpdate = true;
   }
 
   #ensureRenderer(): WebGLRenderer {
@@ -846,7 +1042,7 @@ export class HomeRenderer {
     r.toneMapping = ACESFilmicToneMapping;
     r.toneMappingExposure = 1;
     r.shadowMap.enabled = true;
-    /* 默认每帧更新；setQuality({shadowUpdateHz}) 会改成节流并把 autoUpdate 关掉。
+    /* 默认每帧更新；setRender({shadowUpdateHz}) 会改成节流并把 autoUpdate 关掉。
        这里先标一次，保证第一帧就有影子。 */
     r.shadowMap.needsUpdate = true;
     /* r187 移除了 PCFSoftShadowMap（用到会退化成 PCFShadowMap 并告警），直接指定现行类型 */
@@ -907,30 +1103,63 @@ export class HomeRenderer {
     return { canvas: o.canvas, renderer: o.renderer };
   }
 
-  #applyEnvironment(renderer: WebGLRenderer, scene: Scene, ir: NormalizedIR): void {
-    /* IR 给的是"这个场景的底子"，记进状态后由 writeEnv 统一落地；
-       之后 setEnv 改的就是同一份状态，不会出现"setScene 一半、setEnv 一半"的分裂。 */
-    this.#env = {
-      intensity: ir.env.intensity,
-      exposure: ir.env.exposure,
-      rotation: ir.env.rotation,
-      background: ir.env.background,
-    };
-    /* 底色要经过色调映射与调色，所以"看起来和 CSS 里那个颜色一样"是做不到的：
-       给 #000000 经 ACES + 抬阴影之后输出约 #0e0e0f，正好是深色片的观感。 */
-
-    if (ir.env.preset !== this.#envPreset || !this.#envTexture) {
-      this.#pmrem ??= new PMREMGenerator(renderer);
-      const source = createEnvTexture(ir.env.preset);
-      const target = this.#pmrem.fromEquirectangular(source);
-      source.dispose();
-
-      this.#envTexture?.dispose();
-      this.#envTexture = target.texture;
-      this.#envPreset = ir.env.preset;
-    }
-
+  /**
+   * 把成像参数落到 three 上。`renderer` / `scene` 可能还没建（构造后未 setScene），
+   * 那时只记状态，等 setScene 里再落一遍。
+   */
+  #applyImagingOn(renderer: WebGLRenderer | null, scene: Scene | null): void {
+    if (!renderer || !scene) return;
+    this.#resolveEnvironment(renderer);
+    const bg = this.#resolveBackground();
     scene.environment = this.#envTexture;
-    writeEnv(this.#env, { scene, renderer }, this.#clearColor);
+    writeImaging(this.#imaging, { renderer, scene }, bg, this.#clearColor);
+  }
+
+  /**
+   * 环境图（照明用）：预设名或调用者传的等距柱状贴图，过一遍 PMREM 烘成环境贴图。
+   *
+   * **只在环境图真的换了时才烘**（指纹变了）。这是"一帧十几毫秒、每帧烘必然卡死"
+   * 那条边界的唯一防线：随时间变的是**天空**（不烘），环境图是固定的。
+   */
+  #resolveEnvironment(renderer: WebGLRenderer): void {
+    const e = this.#imaging.environment;
+    const owned = !isTexture(e);
+    const key = owned ? `preset:${e as string}` : `tex:${(e as Texture).uuid}`;
+    if (key === this.#envKey && this.#envTexture) return;
+
+    /* 源图可能是调用者的贴图（谁传谁释放），也可能是我们生成的等距柱状图。
+       PMREM 会把数据拷走，所以自己生成的那张**烘完立刻释放** —— 只有背景才需要源图，
+       而背景已经不跟随环境图了。 */
+    const source = owned ? createEnvTexture(e as string) : (e as Texture);
+    this.#pmrem ??= new PMREMGenerator(renderer);
+    const target = this.#pmrem.fromEquirectangular(source);
+    if (owned) source.dispose();
+    this.#envTexture?.dispose();
+    this.#envTexture = target.texture;
+    this.#envKey = key;
+  }
+
+  /** 背景解析成一张贴图（纯色返回 null，走 clearColor） */
+  #resolveBackground(): Texture | null {
+    const bg = this.#imaging.background;
+    const kind = backgroundKind(bg);
+    if (kind === 'sky') {
+      const c = resolveSky(bg as SkySpec);
+      const key = `${c.zenith}|${c.horizon}|${c.ground}|${c.band}`;
+      if (key !== this.#skyKey || !this.#skyTexture) {
+        this.#skyTexture?.dispose();
+        this.#skyTexture = createSkyTexture(c);
+        this.#skyKey = key;
+      }
+      return this.#skyTexture;
+    }
+    /* 不用天空了就把那张图放掉：它是一整张 512×256 的贴图，留着没意义 */
+    if (this.#skyTexture) {
+      this.#skyTexture.dispose();
+      this.#skyTexture = null;
+      this.#skyKey = '';
+    }
+    if (kind === 'texture') return bg as Texture;
+    return null;
   }
 }

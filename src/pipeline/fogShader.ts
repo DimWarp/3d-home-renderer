@@ -106,9 +106,15 @@ export const FogShader = {
       vec3 h = p + uSunDir * t;
       float u = dot(h, uWinU);
       float v = dot(h, uWinV);
+      /* uWinRect = [uMin, vMin, uMax, vMax]（IR 的 aperture.rect 顺序）。
+      /* uWinRect = [uMin, vMin, uMax, vMax]（IR 的 aperture.rect 顺序）。
+         **取对分量**：u 用 .x/.z，v 用 .y/.w。以前 u 的上界错取了 .y（vMin）、
+         v 的下界错取了 .z（uMax），于是遮罩成了 4.3m×3.2m 的一个大窗口 ——
+         比真窗宽 1.8m、还往下糊到地板以下，光柱自然"比光还宽"，
+         窗右边那面墙也跟着透光。 */
       float mx = smoothstep(uWinRect.x, uWinRect.x + uWinSoft, u)
-               * (1.0 - smoothstep(uWinRect.y - uWinSoft, uWinRect.y, u));
-      float my = smoothstep(uWinRect.z, uWinRect.z + uWinSoft, v)
+               * (1.0 - smoothstep(uWinRect.z - uWinSoft, uWinRect.z, u));
+      float my = smoothstep(uWinRect.y, uWinRect.y + uWinSoft, v)
                * (1.0 - smoothstep(uWinRect.w - uWinSoft, uWinRect.w, v));
       return mx * my;
     }

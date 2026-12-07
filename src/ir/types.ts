@@ -259,8 +259,19 @@ export interface IRAsset {
   geometry: BufferGeometry;
   bounds?: [number[], number[]];
   slots?: number;
-  /** 一个 UV 单位等于多少米；缺省由包围盒推断 */
+  /** 一个 UV 单位等于多少米；缺省由包围盒推断。`uv: 'box'` 时对内建材质不再生效 */
   uvMeters?: [number, number];
+  /**
+   * 几何自带哪一套 UV，默认 `'authored'`。
+   *
+   * - `'authored'`：`mesh.uv` 就是米制的（`uv × uvMeters` = 米）。调用者自己建的
+   *   几何（地板/墙/盒子）属于这一类。
+   * - `'box'`：`mesh.uv` 是**资产自己的摊平图**（GLB 常见：atlas 岛、任意尺度与朝向），
+   *   它只对文件材质（`base:'generic'` + 贴图）有意义。内建材质改按顶点法线做
+   *   **米制盒式投影**（构建期写进 `uv1`），完全不碰资产 UV —— 同一块料在柜门上
+   *   和在茶几上一样大。
+   */
+  uv?: 'authored' | 'box';
   /** 该资产的源文件单位，覆盖 IR 的全局 units */
   units?: LengthUnit;
   /** 该资产的源文件上方向，覆盖 IR 的全局 up */
@@ -343,17 +354,35 @@ export interface IRLights {
   shadowFocus?: [number, number, number] | null;
 }
 
+/**
+ * 程序化天空的形状。与 `core/imaging.ts` 的 `SkySpec` 结构相同，
+ * 这里再写一遍是为了不让 IR 类型层依赖运行时模块（IR 是纯类型层）。
+ */
+export interface IRSky {
+  zenith: string;
+  horizon: string;
+  /** 渐变带宽 0~1（越小越晴、越大越阴），缺省 0.35 */
+  band?: number;
+  /** 地平线以下的颜色，缺省 = horizon × 0.6 */
+  ground?: string;
+}
+
+/** 底色：颜色 / 数值颜色 / 程序化天空。`'environment'` 与贴图只在 setRender 里给 */
+export type IRBackground = string | number | IRSky;
+
 export interface IREnv {
   preset?: string;
   intensity?: number;
   rotation?: number;
   exposure?: number;
   /**
-   * 空场景处的底色（缺省 '#000000'）。
+   * 空场景处的显示物（缺省 '#000000'）。
    * 注意它会被调色的抬阴影抬起来一点：黑色经 ACES + lift 之后输出约 #0e0e0f，
-   * 想要"纯黑"是做不到的，除非关掉调色。
+   * 想要"纯黑"是做不到的（调色五系数调到中性可以）。
+   *
+   * 给 `{ zenith, horizon }` 就是程序化天空 —— 窗户是真的洞、能看见外面时才需要。
    */
-  background?: string | number;
+  background?: IRBackground;
 }
 
 /**

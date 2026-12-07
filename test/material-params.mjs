@@ -692,9 +692,13 @@ test('贴图缩放不再影响纹样层：纹样走不含 texScale 的 uv，基�
       + '\n#include <roughnessmap_fragment>\n#include <normal_fragment_maps>\n#include <metalnessmap_fragment>',
   };
   mat.onBeforeCompile(shader);
-  assert.match(shader.vertexShader, /vUvM = h3dUvR \* uUvMeters \* uTexScale;/,
+  /* 资产 UV 分支：先换成米（× uUvMeters），再分两条 —— 基底吃缩放，纹样不吃。
+     `uv:'box'` 的资产走另一条分支（uv1 本身就是米），见 test/uv-box.mjs */
+  assert.match(shader.vertexShader, /vec2 h3dUvMet = h3dUvR \* uUvMeters;/,
+    '资产 UV 要先换成米');
+  assert.match(shader.vertexShader, /vUvM = h3dUvMet \* uTexScale;/,
     '基底 / 烘焙贴图要跟着贴图缩放');
-  assert.match(shader.vertexShader, /vUvP = h3dUvR \* uUvMeters;/,
+  assert.match(shader.vertexShader, /vUvP = h3dUvMet;/,
     '纹样层不吃贴图缩放（板长/砖边是施工尺寸）');
   assert.match(shader.fragmentShader, /varying vec2 vUvP;/);
   assert.match(shader.fragmentShader, /h3dPattern\(vUvP,/,

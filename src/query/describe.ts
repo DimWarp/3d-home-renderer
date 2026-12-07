@@ -4,11 +4,21 @@
  * 这里只声明库**真的做得到**的事。`affects:'uniform'` 的参数必须满足
  * 验收 #24：改它绝不重建 composer，而且下一次渲染真的生效。
  * 分类常量从 createPipeline 引入，不在这里另写一份，避免两边漂移。
+ *
+ * **参数名不带前缀**：`aoStrength` / `dprCap` / `exposure`。
+ * describe 的 `key`、`setRender` 的键、快照的键是同一套名字 —— 调用者不必记住
+ * "这个键原来属于哪个 setter"。
  */
 import {
   DEFAULT_PIPELINE, type PipelineParams,
 } from '../pipeline/createPipeline.js';
 import { DEFAULT_QUALITY, QUALITY_RANGES, type QualityParams } from '../core/quality.js';
+import {
+  BACKGROUND_KINDS, DEFAULT_IMAGING, IMAGING_RANGES, TONE_MAPPING_MODES, TONE_CURVES, RENDER_PRESETS,
+  type BackgroundKind, type ImagingParams, type RenderPreset, type ToneMappingMode,
+  type ToneCurveInfo,
+} from '../core/imaging.js';
+import { ENV_PRESETS } from '../env/preset.js';
 import {
   BASES, BASE_ALIASES, resolveBase, type BaseDef, type MaterialCategory,
 } from '../materials/surface/bases.js';
@@ -17,25 +27,45 @@ import {
   categoryOf, type MaterialParamSchema,
 } from '../materials/params.js';
 import { OVERLAY_DEFAULT } from '../materials/pattern.js';
+import { LIGHT_FIELDS, LIGHT_RANGES } from '../build/lights.js';
 
+/** 参数在 IR 的哪一层（材质 / 实例 / 纹样 / 渲染 / 场景） */
 export type ParamScope = 'material' | 'instance' | 'overlay' | 'render' | 'scene';
 
 /**
- * 渲染参数的一个**大项**（AO / 阴影 / 辉光 / 雾 / 景深 / 调色 / 分辨率）。
+ * 持久化归属：这个参数该写进**场景文件**还是**观看文件**。
+ *
+ * 判据一句话：改了它，房间本身变了吗？变了 → `content`；只是"看的方式"变了 → `view`。
+ * 被时间曲线驱动的参数（环境强度、灯的颜色强度）算 `view` —— 它们描述"此刻"，
+ * 不是"这个房间永远的样子"。
+ */
+export type ParamPersist = 'view' | 'content';
+
+/** 五个大桶：面板的第一层分组 */
+export interface ParamBucket {
+  key: string;
+  label: string;
+}
+
+/**
+ * 渲染参数的一个**大项**（折叠块）。
  *
  * 为什么要库来声明：分组不是"界面喜好"，而是**特性边界** —— 关掉辉光整趟 pass 都不跑，
- * 关掉 AO 是强度归零，这些语义只有库知道。调用者如果自己按 `group` 分，只会得到
+ * 关掉 AO 是强度归零，这些语义只有库知道。调用者如果自己按旧 `group` 分，只会得到
  * "管线 / 画质"两个筐，把 AO 半径和阴影预算堆在一起。
  */
 export interface ParamSection {
   key: string;
   label: string;
+  /** 属于哪个大桶（`buckets[].key`） */
+  bucket: string;
   /**
    * 这一节的**整体开关**：哪个参数承载它、什么值代表关。
    *
-   * 两种形态：bool 型直接就是开关（`bloomOn`，off=false）；强度型用 0 表示关
-   * （`aoStrength` / `shadowLights`，off=0）。没有总开关的节（分辨率与抗锯齿）
-   * 不写这一项，UI 就不画勾选框。
+   * 规则：**有独立渲染趟的用布尔**（`bloomOn` / `fogOn` / `dofOn`，off=false）——
+   * 关掉真的少一趟；**没有独立趟的用强度归零**（`aoStrength` / `shadowLights`，off=0）——
+   * 布尔省不到东西，只会多一个"关掉"和"归零"的区别要解释。
+   * 调色属于后者（这一趟永远在链上），所以它的"关"就是五系数归中性，没有 toggle。
    */
   toggle?: { key: string; off: boolean | number };
 }
@@ -45,16 +75,23 @@ export type ParamType = 'float' | 'int' | 'bool' | 'vec2' | 'vec3' | 'enum' | 'c
 export interface ParamSchema {
   key: string;
   label: string;
+  /** 大桶的中文名（和 `buckets[].label` 一致），给不做二级分组的 UI 兜底 */
   group: string;
-  /**
-   * 属于哪个**大项**（`sections[].key`）。UI 拿它把参数收进折叠节里；
-   * 缺省表示"调用者自己决定放哪"。`group` 仍然是数据来源（管线 / 画质），
-   * 两者不是一回事：同一个 group 会拆到好几个大项里（管线 → AO / 辉光 / 雾…）。
-   */
+  /** 属于哪个折叠块（`sections[].key`）。缺省表示"调用者自己决定放哪" */
   section?: string;
   type: ParamType;
+  /** 出厂默认值。做"恢复默认"用它，**不要**拿它当活值 */
   def: unknown;
+  /** 当前活值。快照、面板回显用它 */
+  value: unknown;
   scope: ParamScope;
+  /** 持久化归属：场景文件还是观看文件 */
+  persist: ParamPersist;
+  /**
+   * 派生参数：值由别的东西推出来（典型是 `dofFocus` 跟相机距离走）。
+   * 派生值**不进快照** —— 存了也会被立刻覆盖，等于假数据。
+   */
+  derived?: true;
   affects: ParamAffects;
   cost: 'cheap' | 'medium' | 'expensive';
   min?: number;
@@ -63,8 +100,14 @@ export interface ParamSchema {
   unit?: string;
   /** enum 的候选项 */
   options?: string[];
-  /** 生效前提，供调用者置灰控件 */
+  /** 生效前提，供调用者置灰控件（按"非零 / true"判断） */
   requires?: string[];
+  /**
+   * 生效前提的**精确值**：这些键必须**等于**给定值，控件才可编辑。
+   * 典型是"曲线系数只在 toneMapping=custom 时可改" —— 用 `requires` 表达不了
+   * "等于某个字符串"。
+   */
+  requiresValue?: Record<string, string | number>;
   /** 不能塞进 enum 的例外说明，UI 可以原样显示 */
   note?: string;
 }
@@ -76,12 +119,59 @@ export interface DescribeAnimation {
   tracks: number;
 }
 
+/** 一盏灯的**可编辑面**：哪些字段、范围多少、现在是什么值。UI 据此生成控件 */
+export interface DescribeLightField {
+  key: 'intensity' | 'color' | 'pos' | 'target' | 'dir' | 'distance' | 'decay' | 'angle' | 'penumbra';
+  type: 'float' | 'color' | 'vec3' | 'vec2';
+  min?: number;
+  max?: number;
+  step?: number;
+  /** 'rad' 的角度按弧度给（与 setLights 同口径），面板要显示成度数自己换算 */
+  unit?: 'm' | 'rad' | 'cd';
+}
+
+export interface DescribeLight {
+  /** `IR.lights.slots` 的下标，`setLights({slot})` 用它 */
+  slot: number;
+  type: 'sun' | 'spot' | 'point' | 'area' | 'hemi';
+  /** 当前值（库坐标：米 / Y-up；角度弧度）。形状随类型而定 */
+  value: {
+    intensity: number;
+    color: string;
+    pos?: [number, number, number];
+    target?: [number, number, number];
+    dir?: [number, number];
+    distance?: number;
+    decay?: number;
+    angle?: number;
+    penumbra?: number;
+  };
+  /** 这盏灯能调什么。类型与投影不可改（`setScene` 时定死） */
+  fields: DescribeLightField[];
+  /** 是否投影（只读） */
+  castShadow: boolean;
+  /** 强度是否被 `setLights` 压成 0（等价于"关着"） */
+  off: boolean;
+}
+
 export interface DescribeResult {
   version: 1;
   capabilities: Record<string, 0 | 1>;
   params: ParamSchema[];
-  /** 渲染参数的大项，顺序即面板上从上到下的顺序 */
+  /** 五个大桶，顺序即面板一级分组的顺序 */
+  buckets: ParamBucket[];
+  /** 折叠块，顺序即面板第二层从上到下的顺序 */
   sections: ParamSection[];
+  /** 建议搭配（哪一刻的天空配哪张环境图）。**只是数据**，库不联动 */
+  renderPresets: Record<string, RenderPreset>;
+  /** 背景的四种填法，给 UI 选类型用 */
+  backgroundKinds: readonly BackgroundKind[];
+  /** 色调映射曲线名 */
+  toneMappings: ToneMappingMode[];
+  /** 每条曲线的具体说明（只读展示：内置曲线的系数写死在 three 里，改不了） */
+  toneCurves: Record<ToneMappingMode, ToneCurveInfo>;
+  /** 内建环境图预设名 */
+  envPresets: string[];
   /** 可写进 IR.material.base 的名字（含别名） */
   bases: string[];
   /**
@@ -93,7 +183,7 @@ export interface DescribeResult {
   baseCategory: Record<string, MaterialCategory>;
   /**
    * 每个基底的**内部**默认值（内核参数 / 配色 / 一块料多大）。
-   * 它不是对外可调的旋钮 —— 对外的那套是 `materialParams`（§8.8 的 29 项）。
+   * 它不是对外可调的旋钮 —— 对外的那套是 `materialParams`。
    */
   baseParams: Record<string, BaseParams>;
   /**
@@ -101,7 +191,7 @@ export interface DescribeResult {
    * 调用者据此生成材质编辑器，不用自己抄一份表，也不会给织物放出清漆滑杆。
    */
   materialParams: Record<string, MaterialParamSchema[]>;
-  /** §8.8 的「有/无」矩阵本体：参数键 → 暴露它的类别。给文档与审查用 */
+  /** 参数键 → 暴露它的类别。给文档与审查用 */
   materialParamMatrix: Record<string, MaterialCategory[]>;
   /**
    * **没有基底**的材质（GLB 原材质）的可调参数面。它不在六类矩阵里：
@@ -112,18 +202,18 @@ export interface DescribeResult {
    * 纹样层**逐项**参数面，按纹样种类各一份（对应 legacy 面板里的「纹 · xx」）。
    * 面板选了什么种类就渲染哪一份 —— 板条才有"错位行数"，方砖才有"砖边"；
    * 全塞一张表会出现"拖着没反应"的滑杆，看着像控件坏了。
-   * 每一项的 `ir` 就是 `patch({op:'materialParams'})` 的字段名（`overlaySeam` 等）。
    */
   overlayParams: Record<string, MaterialParamSchema[]>;
-  /**
-   * 四种纹样（`overlayTexture` 的下拉值）的**出厂工艺参数**：格子 / 缝宽 / 缝深 /
-   * 块间色差 / 缝色。给两件事用：UI 拿它把老场景里手写的 `pattern` 反推成
-   * "缩放几倍"（`pattern.cell ÷ 出厂格子`），以及审查"这条缝是从哪来的"。
-   * 调用者不该自己抄这张表 —— 库内 normalize 与 patch 用的就是同一份。
-   */
+  /** 四种纹样的出厂工艺参数。UI 拿它把老场景里手写的 `pattern` 反推成"缩放几倍" */
   overlayDefault: Record<string, OverlayDefault>;
   /** 资产级动画片段清单：UI 从库拿，调用者不必再自己解析一遍 GLB */
   animations: Record<string, DescribeAnimation[]>;
+  /**
+   * 灯槽的**可编辑面**（槽位、类型、能调哪些字段、范围、当前值）。
+   * 光源编辑器由它生成控件，页面不抄第二份表；增删灯不在其中
+   * （灯的类型与数量在 `setScene` 时编译进 shader）。
+   */
+  lights: DescribeLight[];
 }
 
 /** 一种纹样的出厂工艺参数（米制） */
@@ -167,219 +257,423 @@ const CAPABILITIES: Record<string, 0 | 1> = {
   bloom: 1,
   grade: 1,
   shadows: 1,
+  /* 调色：曝光 / 色调映射曲线（含可调系数）/ 影调五系数；背景与环境图各有自己的节 */
+  imaging: 1,
+  sky: 1,
   /* M3-1：只写矩阵的高频通道已经可用；结构 patch / 逐实例覆写还没做 */
   transforms: 1,
   /* M3-2：换槽位材质 / 改材质参数（只写 uniform）/ 显隐 */
   patch: 1,
   /* M2-4：颜色 / 法线 / ORM / 自发光 四路贴图，按 id 引用 `ir.textures` */
   textures: 1,
-  /* M3-4：颜色 / 粗糙度 / 金属度可逐实例给，不拆组（前提见 roadmap 的维度表） */
+  /* M3-4：颜色 / 粗糙度 / 金属度可逐实例给，不拆组 */
   overrides: 1,
-  /* 选中态仍然没有：库不替调用者判断"什么被选中"。
-     但已经有 overlay 挂载点，调用者可以自己把线框挂进渲染场景 */
+  /* 选中态仍然没有：库不替调用者判断"什么被选中" */
   selection: 0,
   overlay: 1,
-  /* 动画时间轴在库内，节点树仍归调用者 */
   animation: 1,
   /* M4：composer 主缓冲带 samples，运行时可切 0/2/4 */
   msaa: 1,
-  /* M4：setQuality 的画质档位（像素比上限 + 阴影预算） */
   quality: 1,
-  /* M3-3：同几何同材质的物件并成 InstancedMesh */
   instancing: 1,
-  /* §8.8：清漆 / 柔光 / 各向异性 / 镜面 / 真折射都走 MeshPhysicalMaterial 直映射 */
   sheen: 1,
   clearcoat: 1,
   anisotropy: 1,
   specular: 1,
   transmission: 1,
   triplanar: 0,
-  /* 程序化玻璃：透明混合 + 菲涅耳 + IBL 反射（不走 three 的 transmission，
-     那个一开就要把整个场景再渲一遍）。见 bases.glass */
   glass: 1,
   /* 灯：按槽位改强度 / 颜色 / 位置 / 锥角。关灯用 intensity:0，不重编译 */
   lights: 1,
+  /* 快照：getRenderState / setRenderState（不缓存，每次现算） */
+  state: 1,
 };
 
-/**
- * 渲染参数的**大项**表：面板上一节一个折叠块，标题右侧一个总开关。
- *
- * 顺序 = 面板顺序，也是"从影响大到底噪"的顺序：AO → 阴影 → 辉光 → 雾 → 景深 → 调色 → 分辨率。
- *
- * `toggle` 的两种形态都由库自己定义，调用者不用猜"哪个参数代表这一节开着"：
- * - bool：`bloomOn` / `fogOn` / `dofOn` / `gradeOn`，off = false；
- * - 强度：`aoStrength` / `shadowLights`，off = 0（0 就是"这趟 pass 不跑"）。
- *   强度型关掉只写 0、不备份原值 —— 库不做"关掉再打开恢复原样"的记忆，那是调用者的事。
- * - 分辨率与抗锯齿没有"整体关掉"这回事（画面总得渲），所以不给 toggle。
- */
-const RENDER_SECTIONS: ParamSection[] = [
-  { key: 'ao', label: '环境光遮蔽', toggle: { key: 'pipeline.aoStrength', off: 0 } },
-  { key: 'shadow', label: '阴影', toggle: { key: 'quality.shadowLights', off: 0 } },
-  { key: 'bloom', label: '辉光', toggle: { key: 'pipeline.bloomOn', off: false } },
-  { key: 'fog', label: '雾与光轴', toggle: { key: 'pipeline.fogOn', off: false } },
-  { key: 'dof', label: '景深', toggle: { key: 'pipeline.dofOn', off: false } },
-  { key: 'grade', label: '调色', toggle: { key: 'pipeline.gradeOn', off: false } },
+/** 五个大桶，顺序 = 面板一级分组顺序 */
+export const RENDER_BUCKETS: ParamBucket[] = [
+  /* 曝光 / 色调映射 / 对比饱和这些是同一件事的三个层次（先压高光、再微调影调），
+     拆成两个大项只会让人在两个折叠块之间来回找 */
+  { key: 'grade', label: '调色' },
+  /* 环境光、天空背景、影子都是"光从哪来、落在哪"，合成一桶 */
+  { key: 'light', label: '环境&光影' },
+  { key: 'post', label: '后处理' },
   { key: 'res', label: '分辨率与抗锯齿' },
 ];
+
+/**
+ * 折叠块表：面板上一节一个块，标题右侧一个总开关（有的话）。
+ * 顺序 = 面板顺序。`sched`（调度与预算）是第二批，表里先不占位。
+ */
+const RENDER_SECTIONS: ParamSection[] = [
+  /* 桶叫「调色」，节叫「影调」：一级说的是这件事，二级说的是这一节管什么。
+     两个都叫「调色」会在面板上连出两行一样的字，看着像 bug。 */
+  { key: 'grade', label: '影调', bucket: 'grade' },
+  { key: 'env', label: '环境光', bucket: 'light' },
+  { key: 'background', label: '背景', bucket: 'light' },
+  { key: 'shadow', label: '阴影', bucket: 'light', toggle: { key: 'shadowLights', off: 0 } },
+  { key: 'ao', label: '环境光遮蔽', bucket: 'post', toggle: { key: 'aoStrength', off: 0 } },
+  { key: 'bloom', label: '辉光', bucket: 'post', toggle: { key: 'bloomOn', off: false } },
+  { key: 'fog', label: '雾与光轴', bucket: 'post', toggle: { key: 'fogOn', off: false } },
+  { key: 'dof', label: '景深', bucket: 'post', toggle: { key: 'dofOn', off: false } },
+  { key: 'res', label: '分辨率', bucket: 'res' },
+];
+
+const BUCKET_LABEL = Object.fromEntries(RENDER_BUCKETS.map((b) => [b.key, b.label]));
+
+/**
+ * 一盏灯的 schema：字段按类型挑（`LIGHT_FIELDS` 就是 setLights 的白名单），
+ * 数值范围取 `LIGHT_RANGES`。**不给** UI 抄表的机会。
+ */
+export function describeLights(
+  slots: readonly ({
+    slot: number; type: DescribeLight['type']; castShadow: boolean;
+    value: DescribeLight['value'];
+  } | null)[],
+): DescribeLight[] {
+  const r = (k: keyof typeof LIGHT_RANGES) => LIGHT_RANGES[k];
+  return slots.filter((x): x is NonNullable<typeof x> => !!x).map((l) => {
+    const keys = LIGHT_FIELDS[l.type] ?? new Set<string>();
+    const fields: DescribeLightField[] = [];
+    if (keys.has('intensity')) {
+      fields.push({ key: 'intensity', type: 'float', min: r('intensity')[0], max: r('intensity')[1], step: r('intensity')[2], unit: 'cd' });
+    }
+    if (keys.has('color')) fields.push({ key: 'color', type: 'color' });
+    if (keys.has('pos')) fields.push({ key: 'pos', type: 'vec3', unit: 'm' });
+    if (keys.has('target')) fields.push({ key: 'target', type: 'vec3', unit: 'm' });
+    if (keys.has('dir')) fields.push({ key: 'dir', type: 'vec2', unit: 'rad' });
+    if (keys.has('distance')) {
+      fields.push({ key: 'distance', type: 'float', min: r('distance')[0], max: r('distance')[1], step: r('distance')[2], unit: 'm' });
+    }
+    if (keys.has('decay')) {
+      fields.push({ key: 'decay', type: 'float', min: r('decay')[0], max: r('decay')[1], step: r('decay')[2] });
+    }
+    if (keys.has('angle')) {
+      fields.push({ key: 'angle', type: 'float', min: r('angle')[0], max: r('angle')[1], step: r('angle')[2], unit: 'rad' });
+    }
+    if (keys.has('penumbra')) {
+      fields.push({ key: 'penumbra', type: 'float', min: r('penumbra')[0], max: r('penumbra')[1], step: r('penumbra')[2] });
+    }
+    return { slot: l.slot, type: l.type, value: l.value, fields, castShadow: l.castShadow, off: l.value.intensity <= 0 };
+  });
+}
 
 export function describeRenderer(
   current: PipelineParams = DEFAULT_PIPELINE,
   currentQuality: QualityParams = DEFAULT_QUALITY,
+  currentImaging: ImagingParams = DEFAULT_IMAGING,
   animations: Record<string, DescribeAnimation[]> = {},
+  lights: DescribeLight[] = [],
 ): DescribeResult {
   const bases = [...new Set([
     ...Object.keys(BASES),
-    ...Object.keys(BASE_ALIASES).filter(n => resolveBase(n) !== null),
+    ...Object.keys(BASE_ALIASES).filter((n) => resolveBase(n) !== null),
   ])];
-  const r = (k: keyof QualityParams) => QUALITY_RANGES[k];
+  const r = (k: keyof typeof QUALITY_RANGES) => QUALITY_RANGES[k];
   const q = currentQuality;
+  const im = currentImaging;
+  const ir = IMAGING_RANGES;
+
+  /** 每一项都要写 group（大桶名）与 section（折叠块），写错测试会抓出来 */
+  const groupOf = (section: string): string =>
+    BUCKET_LABEL[RENDER_SECTIONS.find((s) => s.key === section)?.bucket ?? ''] ?? '';
+
+  /* 渲染参数统一：scope 都是 render，persist 按上面的判据给 */
+  const R = (
+    p: Omit<ParamSchema, 'scope' | 'group'> & { group?: string },
+  ): ParamSchema => ({
+    scope: 'render',
+    group: p.group ?? groupOf(p.section ?? ''),
+    ...p,
+  });
 
   const params: ParamSchema[] = [
-    /* 每个参数都挂在自己的**大项**上（`section`），顺序在这里定义。
-       `group` 仍是数据来源（管线 / 画质 / setPipeline / setQuality 的归属），
-       和"面板上归到哪一节"是两件事：管线这一筐里同时住着 AO、辉光、雾、景深。 */
-    {
-      key: 'pipeline.aoStrength', label: 'AO 强度', group: '管线', type: 'float',
-      section: 'ao',
-      def: current.aoStrength, min: 0, max: 6, step: 0.05,
-      scope: 'render', affects: 'regroup', cost: 'medium',
-      note: '正值之间即时；0 ↔ 正值会摘/挂 AO pass（这一节的整体开关也是它）',
-    },
-    {
-      key: 'pipeline.aoRadius', label: 'AO 半径', group: '管线', type: 'float',
-      section: 'ao',
-      def: current.aoRadius, min: 0.05, max: 2, step: 0.01, unit: 'm',
-      scope: 'render', affects: 'uniform', cost: 'cheap', requires: ['pipeline.aoStrength'],
-    },
-    {
-      key: 'pipeline.aoScale', label: 'AO 缓冲比例', group: '管线', type: 'float',
-      section: 'ao',
-      def: current.aoScale, min: 0.25, max: 1, step: 0.05,
-      scope: 'render', affects: 'regroup', cost: 'medium',
-      requires: ['pipeline.aoStrength'],
-    },
+    /* ── 成像 ─────────────────────────────────────── */
+    R({
+      key: 'exposure', label: '曝光', section: 'grade', type: 'float',
+      def: DEFAULT_IMAGING.exposure, value: im.exposure,
+      min: ir.exposure[0], max: ir.exposure[1], step: 0.01,
+      persist: 'view', affects: 'uniform', cost: 'cheap',
+      note: '全库唯一的曝光（写 toneMappingExposure）。默认 0.93 = 旧版环境曝光 1 × 旧调色里的 0.93',
+    }),
+    R({
+      key: 'toneMapping', label: '色调映射', section: 'grade', type: 'enum',
+      def: DEFAULT_IMAGING.toneMapping, value: im.toneMapping,
+      options: TONE_MAPPING_MODES, persist: 'view',
+      /* 选 custom 会增删一整趟 pass —— 不是 uniform 级 */
+      affects: 'regroup', cost: 'cheap',
+      note: '把线性 HDR 压成屏幕能显示的 0~1。六条内置曲线的系数写死在 three 里（只能选），'
+        + 'custom 走本库的曲线：出厂值就是 ACES 的拟合系数，改哪个数都能看出变化',
+    }),
+    ...(['toneA', 'toneB', 'toneC', 'toneD', 'toneE', 'toneF'] as const).map((k, i) => R({
+      key: k,
+      label: ['曲线 A（分子 x²）', '曲线 B（分子 x）', '曲线 C（分子常数）',
+        '曲线 D（分母 x²）', '曲线 E（分母 x）', '曲线 F（分母常数）'][i]!,
+      section: 'grade', type: 'float' as const,
+      def: (DEFAULT_PIPELINE as unknown as Record<string, number>)[k]!,
+      value: (current as unknown as Record<string, number>)[k]!,
+      min: -4, max: 4, step: 0.0001,
+      persist: 'view' as const, affects: 'uniform' as const, cost: 'cheap' as const,
+      requiresValue: { toneMapping: 'custom' },
+      note: '曲线 = (A·x²+B·x+C)/(D·x²+E·x+F)，套在 ACES 输入/输出矩阵之间。'
+        + '抬 C 暗部发灰；抬 F 整条压暗；抬 D 高光提前滚落',
+    })),
+    R({
+      key: 'background', label: '背景', section: 'background', type: 'texture',
+      def: DEFAULT_IMAGING.background, value: im.background,
+      persist: 'view', affects: 'uniform', cost: 'cheap',
+      note: '三种填法：#rrggbb 纯色 / 已加载的贴图 / { zenith, horizon, band?, ground? } 程序化天空',
+    }),
+    R({
+      key: 'backgroundIntensity', label: '背景亮度', section: 'background', type: 'float',
+      def: DEFAULT_IMAGING.backgroundIntensity, value: im.backgroundIntensity,
+      min: ir.backgroundIntensity[0], max: ir.backgroundIntensity[1], step: 0.05,
+      persist: 'view', affects: 'uniform', cost: 'cheap',
+      note: '仅图类背景（贴图 / 环境图 / 程序化天空）生效，纯色背景时无作用',
+    }),
+    R({
+      key: 'backgroundBlurriness', label: '背景虚化', section: 'background', type: 'float',
+      def: DEFAULT_IMAGING.backgroundBlurriness, value: im.backgroundBlurriness,
+      min: ir.backgroundBlurriness[0], max: ir.backgroundBlurriness[1], step: 0.01,
+      persist: 'view', affects: 'uniform', cost: 'medium',
+      note: '>0 会让 three 为背景单独烘一张 PMREM（一次），之后才是免费的。默认 0 = 不烘。'
+        + '仅图类背景生效',
+    }),
 
-    {
-      key: 'quality.shadowLights', label: '投影灯预算', group: '画质', type: 'int',
-      section: 'shadow',
-      def: q.shadowLights, min: r('shadowLights')[0], max: r('shadowLights')[1], step: 1,
-      scope: 'render', affects: 'uniform', cost: 'expensive',
-      note: '每盏投影灯 = 一趟全场景 pass。超出预算的灯会关掉 castShadow；0 = 整节关闭',
-    },
-    {
-      key: 'quality.shadowSize', label: '阴影贴图上限', group: '画质', type: 'int',
-      section: 'shadow',
-      def: q.shadowSize, min: r('shadowSize')[0], max: r('shadowSize')[1], step: 512,
+    /* ── 调色（没有总开关：关掉省不到东西，五系数归中性就是关） ── */
+    R({
+      key: 'gradeContrast', label: '对比', section: 'grade', type: 'float',
+      def: DEFAULT_PIPELINE.gradeContrast, value: current.gradeContrast,
+      min: 0.2, max: 3, step: 0.01,
+      persist: 'view', affects: 'uniform', cost: 'cheap',
+      note: '围绕 18% 灰卡转，中间调不动；1 = 不调',
+    }),
+    R({
+      key: 'gradeSaturation', label: '饱和', section: 'grade', type: 'float',
+      def: DEFAULT_PIPELINE.gradeSaturation, value: current.gradeSaturation,
+      min: 0, max: 2, step: 0.01,
+      persist: 'view', affects: 'uniform', cost: 'cheap', note: '1 = 不调，0 = 全灰',
+    }),
+    R({
+      key: 'gradeTemperature', label: '色温', section: 'grade', type: 'float',
+      def: DEFAULT_PIPELINE.gradeTemperature, value: current.gradeTemperature,
+      min: -1, max: 1, step: 0.01,
+      persist: 'view', affects: 'uniform', cost: 'cheap', note: '正数偏暖（提红压蓝），0 = 不调',
+    }),
+    R({
+      key: 'gradeLift', label: '抬阴影', section: 'grade', type: 'float',
+      def: DEFAULT_PIPELINE.gradeLift, value: current.gradeLift,
+      min: 0, max: 0.2, step: 0.001,
+      persist: 'view', affects: 'uniform', cost: 'cheap',
+      note: '按 (1-smoothstep) 加权垫起暗部，纯黑仍然纯黑；0 = 不调',
+    }),
+    R({
+      key: 'gradeVignette', label: '暗角', section: 'grade', type: 'float',
+      def: DEFAULT_PIPELINE.gradeVignette, value: current.gradeVignette,
+      min: 0, max: 1, step: 0.01,
+      persist: 'view', affects: 'uniform', cost: 'cheap', note: '四角二次方压暗；0 = 不调',
+    }),
+
+    /* ── 环境光（环境图是"照亮房间的光"，持久化归内容） ──────── */
+    R({
+      key: 'environment', label: '环境图', section: 'env', type: 'enum',
+      def: DEFAULT_IMAGING.environment, value: im.environment,
+      options: ENV_PRESETS, persist: 'content', affects: 'recompile', cost: 'expensive',
+      note: '预设名或已加载的等距柱状贴图。换它要重烘一次环境贴图（几十毫秒，只一次）',
+    }),
+    R({
+      key: 'environmentIntensity', label: '环境强度', section: 'env', type: 'float',
+      def: DEFAULT_IMAGING.environmentIntensity, value: im.environmentIntensity,
+      min: ir.environmentIntensity[0], max: ir.environmentIntensity[1], step: 0.05,
+      persist: 'view', affects: 'uniform', cost: 'cheap', note: '0 = 没有环境光（夜里只留灯）',
+    }),
+    R({
+      key: 'environmentRotation', label: '环境旋转', section: 'env', type: 'float',
+      def: DEFAULT_IMAGING.environmentRotation, value: im.environmentRotation,
+      step: 0.01, unit: 'rad', persist: 'view', affects: 'uniform', cost: 'cheap',
+      note: '只绕竖直轴。转别的轴会把地平线转歪 —— 方向性交给主光',
+    }),
+
+    /* ── 阴影 ─────────────────────────────────────── */
+    R({
+      key: 'shadowLights', label: '可投影灯数', section: 'shadow', type: 'int',
+      def: DEFAULT_QUALITY.shadowLights, value: q.shadowLights,
+      min: r('shadowLights')[0], max: r('shadowLights')[1], step: 1,
+      persist: 'view', affects: 'uniform', cost: 'expensive',
+      note: '最多允许几盏灯投出影子。每盏投影灯 = 每帧多做一趟全场景的深度渲染，'
+        + '所以这是个硬上限：超出的灯照样亮，只是没有影子。0 = 所有灯都不投影',
+    }),
+    R({
+      key: 'shadowSize', label: '阴影贴图上限', section: 'shadow', type: 'int',
+      def: DEFAULT_QUALITY.shadowSize, value: q.shadowSize,
+      min: r('shadowSize')[0], max: r('shadowSize')[1], step: 512,
       options: ['256', '512', '1024', '2048', '4096'],
-      scope: 'render', affects: 'uniform', cost: 'medium',
-      requires: ['quality.shadowLights'],
+      persist: 'view', affects: 'uniform', cost: 'medium',
+      requires: ['shadowLights'],
       note: '方向光用这个值（升降都生效），聚光只做上限（≤1024）；向下取 2 的幂。'
         + '2048→4096 只在影子边缘有像素级差别，代价是 4 倍显存',
-    },
-    {
-      key: 'quality.shadowDistance', label: '投影距离', group: '画质', type: 'float',
-      section: 'shadow',
-      def: q.shadowDistance, min: r('shadowDistance')[0], max: r('shadowDistance')[1], step: 1,
-      unit: 'm', scope: 'render', affects: 'uniform', cost: 'cheap',
-      requires: ['quality.shadowLights'],
-      note: '0 = 不限。按相机距离逐帧判，拖完不重算场景',
-    },
-    {
-      key: 'quality.castShadowMinHeight', label: '投影最小高度', group: '画质', type: 'float',
-      section: 'shadow',
-      def: q.castShadowMinHeight, min: r('castShadowMinHeight')[0], max: r('castShadowMinHeight')[1],
-      step: 0.05, unit: 'm', scope: 'render', affects: 'uniform', cost: 'cheap',
-      requires: ['quality.shadowLights'],
-      note: '低于这个高度的物件不投影（小摆件的影子看不见，却要跑顶点）',
-    },
-    {
-      key: 'quality.shadowUpdateHz', label: '阴影更新频率', group: '画质', type: 'float',
-      section: 'shadow',
-      def: q.shadowUpdateHz, min: r('shadowUpdateHz')[0], max: r('shadowUpdateHz')[1], step: 1,
-      unit: 'Hz', scope: 'render', affects: 'uniform', cost: 'cheap',
-      requires: ['quality.shadowLights'],
+    }),
+    R({
+      key: 'shadowUpdateHz', label: '阴影更新频率', section: 'shadow', type: 'float',
+      def: DEFAULT_QUALITY.shadowUpdateHz, value: q.shadowUpdateHz,
+      min: r('shadowUpdateHz')[0], max: r('shadowUpdateHz')[1], step: 1,
+      unit: 'Hz', persist: 'view', affects: 'uniform', cost: 'cheap',
+      requires: ['shadowLights'],
       note: '0 = 每帧。动画/拖动期间降到 15 几乎看不出差别，成本只剩 1/4',
-    },
+    }),
+    R({
+      key: 'shadowAlgorithm', label: '阴影柔化算法', section: 'shadow', type: 'enum',
+      def: DEFAULT_QUALITY.shadowAlgorithm, value: q.shadowAlgorithm,
+      options: ['pcf', 'vsm'],
+      persist: 'view', affects: 'uniform', cost: 'expensive',
+      requires: ['shadowLights'],
+      note: 'pcf = 硬边、便宜；vsm = 宽半影，每盏投影灯多两遍模糊，有漏光风险。'
+        + '这是换算法（shadow map 的生成与采样方式不同），不是调节柔化程度',
+    }),
+    R({
+      key: 'shadowRadius', label: '半影半径', section: 'shadow', type: 'float',
+      def: DEFAULT_QUALITY.shadowRadius, value: q.shadowRadius,
+      min: r('shadowRadius')[0], max: r('shadowRadius')[1], step: 0.5,
+      persist: 'view', affects: 'uniform', cost: 'cheap',
+      requires: ['shadowLights'],
+      note: '两种柔化模式都生效：PCF 拿它放大采样核、VSM 拿它当高斯半径。调大 = 影子更软',
+    }),
 
-    {
-      key: 'pipeline.bloomOn', label: '辉光', group: '管线', type: 'bool',
-      section: 'bloom',
-      def: current.bloomOn, scope: 'render', affects: 'regroup', cost: 'medium',
-    },
-    {
-      key: 'pipeline.bloom', label: '强度 / 半径 / 阈值', group: '管线', type: 'vec3',
-      section: 'bloom',
-      def: [...current.bloom], scope: 'render', affects: 'uniform', cost: 'cheap',
-      requires: ['pipeline.bloomOn'],
-    },
-    {
-      key: 'pipeline.bloomScale', label: '起始缓冲比例', group: '管线', type: 'float',
-      section: 'bloom',
-      def: current.bloomScale, min: 0.25, max: 1, step: 0.05,
-      scope: 'render', affects: 'regroup', cost: 'medium',
-      requires: ['pipeline.bloomOn'],
-    },
-
-    {
-      key: 'pipeline.fogOn', label: '雾与光轴', group: '管线', type: 'bool',
-      section: 'fog',
-      def: current.fogOn, scope: 'render', affects: 'regroup', cost: 'medium',
+    /* ── 后处理 ───────────────────────────────────── */
+    R({
+      key: 'aoStrength', label: 'AO 强度', section: 'ao', type: 'float',
+      def: DEFAULT_PIPELINE.aoStrength, value: current.aoStrength,
+      min: 0, max: 6, step: 0.05,
+      persist: 'view', affects: 'regroup', cost: 'medium',
+      note: '正值之间即时；0 ↔ 正值会摘/挂 AO pass（这一节的整体开关也是它）',
+    }),
+    R({
+      key: 'aoRadius', label: 'AO 半径', section: 'ao', type: 'float',
+      def: DEFAULT_PIPELINE.aoRadius, value: current.aoRadius,
+      min: 0.05, max: 2, step: 0.01, unit: 'm',
+      persist: 'view', affects: 'uniform', cost: 'cheap', requires: ['aoStrength'],
+    }),
+    R({
+      key: 'aoScale', label: 'AO 缓冲比例', section: 'ao', type: 'float',
+      def: DEFAULT_PIPELINE.aoScale, value: current.aoScale,
+      min: 0.25, max: 1, step: 0.05,
+      persist: 'view', affects: 'regroup', cost: 'medium', requires: ['aoStrength'],
+    }),
+    R({
+      key: 'bloomOn', label: '辉光', section: 'bloom', type: 'bool',
+      def: DEFAULT_PIPELINE.bloomOn, value: current.bloomOn,
+      persist: 'view', affects: 'regroup', cost: 'medium',
+    }),
+    R({
+      key: 'bloomStrength', label: '辉光强度', section: 'bloom', type: 'float',
+      def: DEFAULT_PIPELINE.bloomStrength, value: current.bloomStrength,
+      min: 0, max: 3, step: 0.01,
+      persist: 'view', affects: 'uniform', cost: 'cheap', requires: ['bloomOn'],
+      note: '0 只是强度为零，这一趟仍然会跑 5 级 mip —— 要真的省掉请关整节',
+    }),
+    R({
+      key: 'bloomRadius', label: '辉光半径', section: 'bloom', type: 'float',
+      def: DEFAULT_PIPELINE.bloomRadius, value: current.bloomRadius,
+      min: 0, max: 1, step: 0.01,
+      persist: 'view', affects: 'uniform', cost: 'cheap', requires: ['bloomOn'],
+      note: '光晕铺多开。0 是一圈紧贴物体的边，1 是整片糊',
+    }),
+    R({
+      key: 'bloomThreshold', label: '辉光阈值', section: 'bloom', type: 'float',
+      def: DEFAULT_PIPELINE.bloomThreshold, value: current.bloomThreshold,
+      min: 0, max: 2, step: 0.01,
+      persist: 'view', affects: 'uniform', cost: 'cheap', requires: ['bloomOn'],
+      note: '多亮才开始发光：调高只有窗/灯这种真正过曝的地方晕，调低整间屋子都发灰',
+    }),
+    R({
+      key: 'bloomScale', label: '起始缓冲比例', section: 'bloom', type: 'float',
+      def: DEFAULT_PIPELINE.bloomScale, value: current.bloomScale,
+      min: 0.25, max: 1, step: 0.05,
+      persist: 'view', affects: 'regroup', cost: 'medium', requires: ['bloomOn'],
+    }),
+    R({
+      key: 'fogOn', label: '雾与光轴', section: 'fog', type: 'bool',
+      def: DEFAULT_PIPELINE.fogOn, value: current.fogOn,
+      persist: 'view', affects: 'regroup', cost: 'medium',
       note: 'IR 的 atmosphere.fog.density=0 时也会自动摘掉',
-    },
-    {
-      key: 'pipeline.fogScale', label: '雾缓冲比例', group: '管线', type: 'float',
-      section: 'fog',
-      def: current.fogScale, min: 0.1, max: 1, step: 0.05,
-      scope: 'render', affects: 'regroup', cost: 'medium',
-      requires: ['pipeline.fogOn'],
-    },
+    }),
+    R({
+      key: 'fogDensity', label: '雾浓度', section: 'fog', type: 'float',
+      def: DEFAULT_PIPELINE.fogDensity, value: current.fogDensity,
+      min: 0, max: 0.08, step: 0.001,
+      persist: 'view', affects: 'regroup', cost: 'medium', requires: ['fogOn'],
+      note: '0 = 没有雾（这一趟 pass 被摘掉）；正值之间即时生效',
+    }),
+    R({
+      key: 'fogShaft', label: '光轴强度', section: 'fog', type: 'float',
+      def: DEFAULT_PIPELINE.fogShaft, value: current.fogShaft,
+      min: 0, max: 1, step: 0.01,
+      persist: 'view', affects: 'uniform', cost: 'cheap', requires: ['fogOn'],
+      note: '从窗口透进来那束光有多亮。黄昏偏橙是因为它吃太阳色，不是单独一个色温参数',
+    }),
+    R({
+      key: 'fogUniform', label: '均匀雾比例', section: 'fog', type: 'float',
+      def: DEFAULT_PIPELINE.fogUniform, value: current.fogUniform,
+      min: 0, max: 1, step: 0.01,
+      persist: 'view', affects: 'uniform', cost: 'cheap', requires: ['fogOn'],
+      note: '0 = 全按体积盒算（房间边界清楚）；1 = 整片均匀（更平、更"闷"）',
+    }),
+    R({
+      key: 'fogHaze', label: '空气本色', section: 'fog', type: 'color',
+      def: DEFAULT_PIPELINE.fogHaze, value: current.fogHaze,
+      persist: 'view', affects: 'uniform', cost: 'cheap', requires: ['fogOn'],
+      note: '雾/霾的颜色。太阳色会再往上染 22%，所以黄昏时那束光自己会偏橙',
+    }),
+    R({
+      key: 'fogScale', label: '雾缓冲比例', section: 'fog', type: 'float',
+      def: DEFAULT_PIPELINE.fogScale, value: current.fogScale,
+      min: 0.1, max: 1, step: 0.05,
+      persist: 'view', affects: 'regroup', cost: 'medium', requires: ['fogOn'],
+      note: '**成本旋钮**：雾是低频信号，降分辨率几乎看不出来（1/4 → 1/16 像素量）。'
+        + '拖了观感没变化是正常的 —— 它省的是填充率，不是改样子',
+    }),
+    R({
+      key: 'dofOn', label: '景深', section: 'dof', type: 'bool',
+      def: DEFAULT_PIPELINE.dofOn, value: current.dofOn,
+      persist: 'view', affects: 'uniform', cost: 'cheap',
+    }),
+    R({
+      key: 'dofAperture', label: '光圈', section: 'dof', type: 'float',
+      def: DEFAULT_PIPELINE.dofAperture, value: current.dofAperture,
+      min: 0, max: 8, step: 0.1,
+      persist: 'view', affects: 'uniform', cost: 'cheap', requires: ['dofOn'],
+    }),
+    R({
+      key: 'dofMaxCoC', label: '最大弥散圆', section: 'dof', type: 'float',
+      def: DEFAULT_PIPELINE.dofMaxCoC, value: current.dofMaxCoC,
+      min: 0, max: 24, step: 0.5, unit: 'px',
+      persist: 'view', affects: 'uniform', cost: 'cheap', requires: ['dofOn'],
+    }),
+    R({
+      key: 'dofFocus', label: '对焦距离', section: 'dof', type: 'enum',
+      def: DEFAULT_PIPELINE.dofFocus,
+      value: current.dofFocus === 'auto' ? 'auto' : String(current.dofFocus),
+      options: ['auto'], unit: 'm', persist: 'view', affects: 'uniform', cost: 'cheap',
+      requires: ['dofOn'], derived: true,
+      note: "填 'auto' 或米数；米数由调用者按 controls.target 算。派生值，不进快照",
+    }),
 
-    {
-      key: 'pipeline.dofOn', label: '景深', group: '管线', type: 'bool',
-      section: 'dof',
-      def: current.dofOn, scope: 'render', affects: 'uniform', cost: 'cheap',
-    },
-    {
-      key: 'pipeline.dofAperture', label: '光圈', group: '管线', type: 'float',
-      section: 'dof',
-      def: current.dofAperture, min: 0, max: 8, step: 0.1,
-      scope: 'render', affects: 'uniform', cost: 'cheap', requires: ['pipeline.dofOn'],
-    },
-    {
-      key: 'pipeline.dofMaxCoC', label: '最大弥散圆', group: '管线', type: 'float',
-      section: 'dof',
-      def: current.dofMaxCoC, min: 0, max: 24, step: 0.5, unit: 'px',
-      scope: 'render', affects: 'uniform', cost: 'cheap', requires: ['pipeline.dofOn'],
-    },
-    {
-      key: 'pipeline.dofFocus', label: '对焦距离', group: '管线', type: 'enum',
-      section: 'dof',
-      def: current.dofFocus === 'auto' ? 'auto' : String(current.dofFocus),
-      options: ['auto'], unit: 'm', scope: 'render', affects: 'uniform', cost: 'cheap',
-      requires: ['pipeline.dofOn'],
-      note: "填 'auto' 或米数；米数由调用者按 controls.target 算",
-    },
-
-    {
-      key: 'pipeline.gradeOn', label: '调色', group: '管线', type: 'bool',
-      section: 'grade',
-      def: current.gradeOn, scope: 'render', affects: 'uniform', cost: 'cheap',
-    },
-
-    {
-      key: 'quality.dprCap', label: '像素比上限', group: '画质', type: 'float',
-      section: 'res',
-      def: q.dprCap, min: r('dprCap')[0], max: r('dprCap')[1], step: 0.25,
-      scope: 'render', affects: 'uniform', cost: 'medium',
-      note: '0 = 不设限。高分屏上这是填充率的第一杀手（2 → 4 倍像素）',
-    },
-    {
-      key: 'pipeline.msaa', label: 'MSAA', group: '管线', type: 'int',
-      section: 'res',
-      def: current.msaa, min: 0, max: 4, step: 2, options: ['0', '2', '4'],
-      scope: 'render', affects: 'regroup', cost: 'expensive',
-      note: 'composer 主缓冲的采样数；改它要重建 render target（不是 renderer 的 antialias，那个创建后改不了）',
-    },
+    /* ── 分辨率与抗锯齿 ────────────────────────────── */
+    R({
+      key: 'dprCap', label: '像素比', section: 'res', type: 'float',
+      def: DEFAULT_QUALITY.dprCap, value: q.dprCap,
+      min: r('dprCap')[0], max: r('dprCap')[1], step: 0.05,
+      persist: 'view', affects: 'uniform', cost: 'medium',
+      note: '绝对值：缓冲 = CSS × 这个数（2 = 超采样，0.5 = 半分辨率）。'
+        + '高分屏上取 1 意味着缓冲只有物理像素的一半，细缝会发虚',
+    }),
+    R({
+      key: 'msaa', label: 'MSAA', section: 'res', type: 'int',
+      def: DEFAULT_PIPELINE.msaa, value: current.msaa,
+      min: 0, max: 4, step: 2, options: ['0', '2', '4'],
+      persist: 'view', affects: 'regroup', cost: 'expensive',
+      note: '只管**几何边缘**；shader 里算出来的覆盖率（细花纹的走样）它管不了。'
+        + '改它要重建 render target（不是 renderer 的 antialias，那个创建后改不了）',
+    }),
   ];
 
   const baseParams: Record<string, BaseParams> = {};
@@ -396,7 +690,7 @@ export function describeRenderer(
     params: [...def.params],
     bump: def.bump,
     labels: [...def.labels],
-    ranges: def.ranges.map((r) => [...r] as [number, number, number]),
+    ranges: def.ranges.map((rr) => [...rr] as [number, number, number]),
     seed: def.seed,
     metalness: def.metalness ?? 0,
     sheen: def.sheen ?? 0,
@@ -420,7 +714,13 @@ export function describeRenderer(
     version: 1,
     capabilities: { ...CAPABILITIES },
     params,
+    buckets: RENDER_BUCKETS,
     sections: RENDER_SECTIONS,
+    renderPresets: RENDER_PRESETS,
+    backgroundKinds: BACKGROUND_KINDS,
+    toneMappings: TONE_MAPPING_MODES,
+    toneCurves: TONE_CURVES,
+    envPresets: ENV_PRESETS,
     bases,
     baseCategory,
     baseParams,
@@ -432,5 +732,6 @@ export function describeRenderer(
       k, { ...d, cell: [...d.cell] as [number, number] },
     ])),
     animations,
+    lights,
   };
 }

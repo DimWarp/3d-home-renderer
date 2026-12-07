@@ -9,7 +9,7 @@
 | 状态 | 方案闭合（v1.4）；**M1 已完成，M2 材质进行中**（基底 + 木材 + 世界空间颗粒已落地） |
 | 技术栈 | three.js **0.187.0**（精确锁定，`peerDependency`） |
 | 交付形态 | ESM + `.d.ts`，import 零副作用，不 export 任何 three 对象 |
-| 集成面 | 1 个构造 + 一组通道方法（`setScene` / `setTransforms` / `setLights` / `setEnv` / `setAnimations` / `patch` / `setOverrides` …）+ 只读查询 |
+| 集成面 | 1 个构造 + 一组通道方法（`setScene` / `setTransforms` / `setLights` / `setRender` / `setAnimations` / `patch` / `setOverrides` …）+ 只读查询 |
 | 输入 | 只支持 glTF（调用者加载后传 `BufferGeometry` / `Texture`） |
 
 ## 三条边界原则
@@ -49,7 +49,8 @@ renderer.describe().sections
 renderer.describe().params.find(p => p.key === 'pipeline.aoRadius').section  // → 'ao'
 ```
 
-- `section` 是**特性归属**，`group` 只是数据来源（`setPipeline` / `setQuality`）。按 `group`
+- `bucket` 是第一层大桶（成像 / 光照与阴影 / 后处理 / 分辨率），`section` 是第二层折叠块；
+  参数名**不带前缀**，就是 `setRender` 的键。按 `group`
   分只能得到"管线 / 画质"两个筐，AO 半径会和阴影预算挤在一起。
 - `toggle` 由库定义"哪个参数算这一节的总开关、什么值代表关"：bool 型 `off:false`，
   强度型 `off:0`（AO 强度 0 = 摘掉 pass，投影灯预算 0 = 所有灯不投影）。
@@ -91,9 +92,9 @@ renderer.describe().materialParams.boucle // → 没有 clearcoat（织物不清
 ## 环境与时间
 
 - `setLights({ slots })` 改灯：太阳/月亮的 `dir`（方位角/仰角）、`color`、`intensity`；灯的数量与类型在 `setScene` 定死。
-- `setEnv({ intensity, exposure, rotation, background })` 改"画面底子"：IBL 强度、曝光、环境旋转、底色。同样只写 uniform，可每帧调。
+- `setRender({ exposure, toneMapping, background, environment, ... })` 改"画面底子"：色调映射曲线、曝光、背景（纯色 / 跟随环境图 / 贴图 / 程序化天空）、环境图与其强度。同样只写 uniform，可每帧调。- `getRenderState()` / `setRenderState(s)` 是同一批参数的快照：每次现算（不缓存），坏值与未知键逐项跳过并告警。完整清单见 `docs/render-params.md`。
 - 两条要一起用：只压灯不压环境，会得到"太阳落山了屋里还是白天"的假夜景。`renderer.env` 读回当前底子。
-- 换 IBL preset 仍要 `setScene`（要重新生成贴图并过 PMREM），`setEnv({preset})` 只告警。
+- 换环境图（`setRender({ environment })`）会重烘一次环境贴图（几十毫秒，只一次）；背景天空不烘，所以可以随时刻随便重算。
 - "几点钟该是什么颜色/多亮"是业务语义，库里不写死；示例页的曲线在 `pages/mood.js`。
 
 ## 叠加层（overlay）

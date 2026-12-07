@@ -8,7 +8,8 @@ const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const describeMod = await import(pathToFileURL(path.join(ROOT, 'dist/query/describe.js')).href);
 const pipeMod = await import(pathToFileURL(path.join(ROOT, 'dist/pipeline/createPipeline.js')).href);
 
-const shortKey = k => k.replace(/^pipeline\./, '');
+/* 参数名不再带 setter 前缀：describe 的 key、setRender 的键、快照的键是同一套 */
+const noPrefix = k => k;
 
 test('describe() 版本与唯一键', () => {
   const d = describeMod.describeRenderer();
@@ -24,29 +25,40 @@ test('describe() 版本与唯一键', () => {
 
 test('验收 #24：标 uniform 的参数就是实现里不重建的那些', () => {
   const d = describeMod.describeRenderer();
+  const pipeKeys = new Set(Object.keys(pipeMod.DEFAULT_PIPELINE));
   const uniform = new Set(d.params
-    .filter(p => p.affects === 'uniform' && p.key.startsWith('pipeline.'))
-    .map(p => shortKey(p.key)));
+    .filter(p => p.affects === 'uniform' && pipeKeys.has(p.key))
+    .map(p => noPrefix(p.key)));
   assert.deepEqual(uniform, new Set(pipeMod.PIPELINE_UNIFORM_KEYS));
 
   const regroup = new Set(d.params
-    .filter(p => p.affects === 'regroup')
-    .map(p => shortKey(p.key)));
+    .filter(p => p.affects === 'regroup' && pipeKeys.has(p.key))
+    .map(p => noPrefix(p.key)));
   assert.deepEqual(regroup, new Set([
     ...pipeMod.PIPELINE_TOPOLOGY_KEYS,
     ...pipeMod.PIPELINE_MIXED_KEYS,
   ]));
 });
 
-test('describe() 默认值跟随当前管线参数', () => {
+test('describe()：value 跟随当前值，def 恒为出厂默认', () => {
   const d = describeMod.describeRenderer({
     ...pipeMod.DEFAULT_PIPELINE,
     aoRadius: 0.8,
     dofAperture: 2.5,
   });
   const byKey = Object.fromEntries(d.params.map(p => [p.key, p]));
-  assert.equal(byKey['pipeline.aoRadius'].def, 0.8);
-  assert.equal(byKey['pipeline.dofAperture'].def, 2.5);
+  assert.equal(byKey.aoRadius.value, 0.8);
+  assert.equal(byKey.dofAperture.value, 2.5);
+  /* def 是"恢复默认"用的出厂值：两者混成一个字段就再也回不到默认了 */
+  assert.equal(byKey.aoRadius.def, pipeMod.DEFAULT_PIPELINE.aoRadius);
+  assert.equal(byKey.dofAperture.def, pipeMod.DEFAULT_PIPELINE.dofAperture);
+
+  /* 每个渲染参数都要有 value / persist；派生参数要显式标出来（快照靠它跳过） */
+  for (const p of d.params.filter(x => x.scope === 'render')) {
+    assert.notEqual(p.value, undefined, `${p.key} 缺 value`);
+    assert.ok(['view', 'content'].includes(p.persist), `${p.key} 的 persist 不合法：${p.persist}`);
+  }
+  assert.equal(byKey.dofFocus.derived, true, 'dofFocus 是派生参数，快照不该收它');
 });
 
 test('describe() 自报的能力与已有基底一致', () => {
@@ -101,9 +113,22 @@ test('describe() 给出纹样出厂参数（调用者不该自己抄一张表）
 
 test('sections：每个 render 参数都归到某个大项，大项顺序 = 面板顺序', () => {
   const d = describeMod.describeRenderer();
-  assert.equal(d.sections.length, 7);
   assert.deepEqual(d.sections.map(s => s.label),
-    ['环境光遮蔽', '阴影', '辉光', '雾与光轴', '景深', '调色', '分辨率与抗锯齿']);
+    ['影调', '环境光', '背景', '阴影', '环境光遮蔽', '辉光', '雾与光轴', '景深', '分辨率']);
+  /* 桶和节不能同名：面板上会连出两行一样的字，看着像 bug */
+  for (const sec of d.sections) {
+    const bucket = d.buckets.find((b) => b.key === sec.bucket);
+    assert.notEqual(bucket?.label, sec.label, `桶和节都叫「${sec.label}」`);
+  }
+
+  /* 大项必须挂到四个大桶之一，桶的顺序即面板一级分组顺序。
+     曝光 / 色调映射 / 影调系数合成"调色"一桶：它们是同一件事的三个层次。 */
+  assert.deepEqual(d.buckets.map(b => b.label),
+    ['调色', '环境&光影', '后处理', '分辨率与抗锯齿']);
+  const buckets = new Set(d.buckets.map(b => b.key));
+  for (const s of d.sections) {
+    assert.ok(buckets.has(s.bucket), `${s.label} 的 bucket ${s.bucket} 不在 buckets 里`);
+  }
 
   const keys = new Set(d.sections.map(s => s.key));
   const known = new Set(d.params.filter(p => p.scope === 'render').map(p => p.key));
@@ -133,8 +158,11 @@ test('sections：总开关必须指向本节里的参数，off 值要能真的�
         `${s.label} 的 off=${s.toggle.off} 不在 ${t.key} 的 [${t.min}, ${t.max}] 里`);
     }
   }
-  /* 分辨率这节没有"整体关掉"，不该有开关 */
-  assert.equal(d.sections.find(s => s.key === 'res').toggle, undefined);
+  /* 分辨率、成像、调色、环境光没有"整体关掉"：
+     分辨率是画面总得渲；调色这一趟永远在链上，关掉省不到东西；成像/环境光是取值不是 pass */
+  for (const k of ['res', 'grade', 'env', 'background']) {
+    assert.equal(d.sections.find(s => s.key === k)?.toggle, undefined, `${k} 不该有总开关`);
+  }
 });
 
 test('sections：开关落地 —— 关 AO 写强度 0、关阴影写预算 0、关辉光写 bloomOn', () => {

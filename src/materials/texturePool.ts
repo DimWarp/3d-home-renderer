@@ -23,7 +23,8 @@ export interface TexturePool {
   resolve(
     id: string | null | undefined,
     uvMeters: [number, number],
-    transform?: { scale: number; rotation: number },
+    /** `channel: 1` = 挂到第二套 UV（盒式投影的米制 uv），见 `IRAsset.uv` */
+    transform?: { scale: number; rotation: number; channel?: number },
   ): Texture | null;
   /** 当前持有的贴图数（含克隆） */
   count(): number;
@@ -70,21 +71,24 @@ export function createTexturePool(textures: TextureMap): TexturePool {
       const size = tex.size;
       const scale = transform?.scale ?? 1;
       const rotation = transform?.rotation ?? 0;
+      const channel = transform?.channel === 1 ? 1 : 0;
       const touched = scale !== 1 || rotation !== 0;
-      /* 缺省：原图，不碰 repeat；没给 size 也不给变换时直接返回原图 */
-      if (!size && !touched) return source;
+      /* 缺省：原图，不碰 repeat；没给 size 也不给变换、而且要的正是它自带的 channel 时，
+         直接返回原图（省一次 clone） */
+      if (!size && !touched && channel === source.channel) return source;
 
       /* repeat = 米制（给了 size）× 贴图层倍率（§8.8 textureScale） */
       const rx = Math.max(1e-4, (size ? uvMeters[0] / size[0] : 1) * scale);
       const ry = Math.max(1e-4, (size ? uvMeters[1] / size[1] : 1) * scale);
       if (!Number.isFinite(rx) || !Number.isFinite(ry)) return source;
-      const key = `${id}|${rx.toFixed(4)}|${ry.toFixed(4)}|${rotation.toFixed(5)}`;
+      const key = `${id}|${rx.toFixed(4)}|${ry.toFixed(4)}|${rotation.toFixed(5)}|c${channel}`;
       let clone = clones.get(key);
       if (!clone) {
         clone = source.clone();
         clone.repeat.set(rx, ry);
         clone.center.set(0.5, 0.5);
         clone.rotation = rotation;
+        clone.channel = channel;
         clone.wrapS = RepeatWrapping;
         clone.wrapT = RepeatWrapping;
         clone.needsUpdate = true;

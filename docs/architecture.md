@@ -119,6 +119,7 @@
       bounds: [min, max],         // 局部包围盒（用于 getBounds 与 OBB）
       slots: 3,                   // = geometry.groups 的数量
       uvMeters: [1.2, 1.2],       // 可选：一个 UV 单位等于多少米；缺省用 bbox 推断
+      uv: 'authored',             // 可选：'authored'（缺省，uv 就是米制）| 'box'（GLB 摊平图）
       normalFlipY: false,         // 可选：DirectX 法线绿通道朝下
       lods: []                    // 可选：仅 shadow pass 消费
     },
@@ -229,8 +230,8 @@ setCachePolicy('auto' | 'locked')       // 浏览态长期锁定
 // ── 运行时 ───────────────────────────────────────
 setCamera(camera)                // 调用者拥有相机
 setLights({ slots, shadowFocus })   // 固定灯槽只改数值；关灯 = intensity:0（不重编译）
-setEnv({ intensity, exposure, rotation, background })  // 画面底子：IBL 强度/曝光/旋转/底色（不重建）
-setQuality(params)               // 能力化参数集，不是 'high'|'low'
+setRender(patch)                 // 唯一的渲染参数入口：管线/画质/成像一把收（按 affects 自动分流）
+getRenderState() / setRenderState(s)  // 快照：每次现算、不缓存；坏值/未知键逐项跳过
 render(dt)                       // 调用者 raf 调用；dt 单位秒，库内 clamp；dt=0 = 画但不推进内部时间
 warmup()                         // 返回 Promise，loading 屏里 await
 dispose()
@@ -276,7 +277,7 @@ lib.describe() → {
     { key:'bloom',  label:'辉光',       toggle:{ key:'pipeline.bloomOn', off:false } },
     { key:'fog',    label:'雾与光轴',   toggle:{ key:'pipeline.fogOn', off:false } },
     { key:'dof',    label:'景深',       toggle:{ key:'pipeline.dofOn', off:false } },
-    { key:'grade',  label:'调色',       toggle:{ key:'pipeline.gradeOn', off:false } },
+    { key:'grade',  label:'调色',       toggle: undefined },   // 调色没有总开关：五系数归中性就是关
     { key:'res',    label:'分辨率与抗锯齿' },   // 没有"整体关掉"，不给 toggle
   ],
 
@@ -305,7 +306,8 @@ lib.describe() → {
 
 **`affects` 是最值钱的字段**：调用者一看就知道哪根滑杆能实时拖，哪根要"松手再提交"。
 
-**`section` + `sections` 负责"面板怎么摆"**：`group` 是数据来源（`setPipeline` / `setQuality`），
+**`section` + `sections` 负责"面板怎么摆"**：`bucket` 是第一层大桶（成像 / 光照与阴影 / 后处理 /
+分辨率），`section` 是第二层折叠块（每个效果一个，带自己的总开关）。参数名不带前缀，
 `section` 才是特性归属。示例页据此生成折叠节，标题右侧的总开关直接读 `sections[].toggle`——
 关掉就是把那一个参数写成 `off` 值（强度 0 / 预算 0 / bool false），子项禁用但不消失。
 `res` 这节没有 `toggle`：画面总得渲，没有"把分辨率关掉"这回事。
@@ -419,17 +421,23 @@ lib.describe() → {
 - 贴图压缩（KTX2）从刚需降为可选；
 - **实例化只解 draw call，不解顶点**（同一个 2 万面模型放 6 份，顶点照样跑 6 遍）；
 - **阴影默认用原模**。OBB 粗壳会毁掉影子形状（椅子变一个实心方块），所以它只在**低档位**作为可选项，属于降档手段而非默认；
-- **LOD 只用于阴影**。调用者给不了低模，所以主视角永远用原模；`asset.lods` 字段预留，一旦提供，**只有 shadow pass 换低模**（影子本来就软，看不出差别，顶点直接减半）。主视角的顶点压力靠 `shadowSize` / `castShadowMinHeight` / 距离剔除降，不靠 LOD。
+- **LOD 只用于阴影**。调用者给不了低模，所以主视角永远用原模；`asset.lods` 字段预留，一旦提供，**只有 shadow pass 换低模**（影子本来就软，看不出差别，顶点直接减半）。主视角的顶点压力靠 `shadowSize` / 关整节（`shadowLights=0`）降，不靠 LOD。
 
 ### 7.6 画质参数集（不是档位枚举）
 
 ```js
-setQuality({ msaa, aoScale, aoStrength, fogScale, bloom, dof,
-             shadowSize, shadowDistance, castShadowMinHeight, shadowLights,
-             shadowUpdateHz, shadowSoftness, shadowRadius, dprCap })
+// 管线、画质、成像共用一个入口（键就是 describe().params[].key，不带前缀）
+setRender({ msaa, aoScale, aoStrength, fogScale, bloom, dof,
+            shadowSize, shadowLights,
+            shadowUpdateHz, shadowSoftness, shadowRadius, dprCap,
+            exposure, toneMapping, background, environment, environmentIntensity,
+            gradeContrast, gradeSaturation, gradeTemperature, gradeLift, gradeVignette })
 ```
 
-`shadowLights` 是硬预算（默认 1，上限 2）：每盏投影灯 = 一次全场景 pass。点光阴影是 cube map（6 遍），直接不支持。
+`dprCap` 是**绝对像素比**：`缓冲 = CSS × 这个数`（0.25~2，默认 1）。不跟设备 dpr 取 min，
+也没有"0 = 跟随设备"的特例 —— 绝对值下那个取值没有意义，而"面板上的数"与"缓冲多大"必须一一对应。
+
+`shadowLights` 是硬预算（默认 2，上限 2）：每盏投影灯 = 一次全场景 pass。点光阴影是 cube map（6 遍），直接不支持。
 
 `shadowUpdateHz` 是**阴影节流**（默认 0 = 每帧）：动画期间阴影更新频率可以低于渲染帧率（建议 15）。影子本来就软，慢半拍肉眼几乎看不出，成本降到 1/4。
 
@@ -437,9 +445,9 @@ setQuality({ msaa, aoScale, aoStrength, fogScale, bloom, dof,
 
 不做 `'high'|'low'` 这种黑盒枚举——不同低端设备的瓶颈不一样（有的怕填充，有的怕顶点），枚举档位总有一档不合适。**库不做自动降档**，只暴露 `stats`（draw call / 帧耗时 / 顶点数 / 显存估算）让调用者自己决定何时换档。
 
-> **M4-1 落地情况**：`setQuality` 已实现，键与初稿一致（`msaa` / `dprCap` / `shadowSize` /
-> `shadowLights` / `shadowDistance` / `castShadowMinHeight` / `shadowUpdateHz`），
-> 管线键同时收进同一个入口（转交 `setPipeline`），所以调用者不必记两个 API。
+> **M4-1 落地情况**：全部收在 `setRender` 一个入口里（`msaa` / `dprCap` / `shadowSize` /
+> `shadowLights` / `shadowDistance` / `castShadowMinHeight` / `shadowUpdateHz` /
+> `shadowSoftness` / `shadowRadius`）。调用者不必记哪个键归哪个 setter —— 那三个 setter 已经删了。
 >
 > 三处与初稿的偏差，都是实测逼出来的：
 >
@@ -623,13 +631,13 @@ setLights({ slots: [
 | 换 IBL preset | 换纹理，不重编译（前提：**永远绑着一张 envMap，从不设 null**）。当前只能改 `IR.env` 后 `setScene` |
 | 投影灯数量 | 默认 1，上限 2；点光阴影是 cube map（6 遍）→ 不支持 |
 
-**画面底子另有一条通道 `setEnv`**：IBL 强度、曝光、环境旋转、底色。和灯一样只写 uniform，
+**画面底子是 `setRender` 的 imaging 那一段**：色调映射、曝光、背景、环境图、环境强度与旋转。同样只写 uniform，
 可以每帧跟着滑杆调；`renderer.env` 读回当前值（"现在环境到底是什么样"以它为准，不要从
 three 对象反查）。**换 preset 不在这条通道**：要重新数学生成等距柱状图再过一遍 PMREM，
 写了只会得到 `ENV_PRESET_NEEDS_SCENE` 告警。
 
 典型用法是"一天里的时间"：`setLights` 把太阳/月亮的方向、颜色、强度一起带过去，
-`setEnv` 把环境压暗、把曝光抬一点。这两件事必须同时发生 —— 只改灯会出现
+`setRender` 把环境压暗、把曝光抬一点。这两件事必须同时发生 —— 只改灯会出现
 "太阳落山了，屋里还是白天"的假夜景。几点钟该是什么样（曲线、色温、室内灯何时亮）
 是家装业务语义，属于调用者，库里不写死；示例页把它收在 `pages/mood.js` 一个模块里。
 
@@ -801,6 +809,11 @@ CPU/GPU——GPU 查询还有驱动开销），`stats.frame` 读到全零、`sta
 >    角度 φ 是**常数**：把基底整张料按纹样自身的 45° 转一次，再绕**每块板自己的
 >    板心**定位 —— 两族板之间自然错开 90°。**不要再按族加 45°**：那样等于把
 >    已经错开的两族又转回去，两族木纹会同向（不跟板走）。
+>    **缝边 3 像素内要把整体凹凸「跟随旋转」收掉**（`poseFade`，见 `pattern.ts`）：
+>    绕板心转意味着采样坐标在缝两侧不连续，而整体凹凸的法线吃的是 `dFdx(噪声)`，
+>    不连续处导数是尖峰 → 缝边排出一串锯齿（只改光照、不改覆盖率，覆盖率类指标
+>    抓不到）。把**结果**按 `smoothstep(0, 3·像素, 缝距)` 收掉即可；改成"把采样
+>    位置插值连续"反而更糟 —— 过渡带里 0.8m 的位移压在 2 像素上，导数更大。
 >    默认关闭（不勾只叠一层干净的缝）。颜色走位移 `(R−I)(q−板心)`，法线与整体凹凸
 >    另给"角度 + 板心"，注入段用缝那套切基把世界坐标转过去 —— 与方砖姿态同一个机制。
 >    可选值按纹样种类给（`describe().overlayParams[kind]`）：板条只有 `mirror`，
@@ -1135,7 +1148,7 @@ CPU/GPU——GPU 查询还有驱动开销），`stats.frame` 读到全零、`sta
 > 自己往 overlay 里放对象，库不判断「什么被选中」。
 > **`setSelection` / `setHover` 已取消（v1 不做，后续也不做）**：描边与高亮完全归调用者，
 > 示例侧用 overlay + 自定义着色器自绘（像素恒定粗细的三维角标、槽位示意框）。
-| **M4** | 管线：AO/雾/辉光/调色/抗锯齿 + `setQuality` + 光照（灯槽/IBL） | 浏览态 p95 ≤16.7ms |
+| **M4** | 管线：AO/雾/辉光/调色/抗锯齿 + 渲染参数收敛（`setRender`）+ 光照（灯槽/IBL） | 浏览态 p95 ≤16.7ms |
 | **M5** | 生命周期 + context lost + `warmup` + `setCachePolicy` | 切换 20 次不涨、恢复不黑 |
 | **M6** | 契约测试套件（34 条） | 全绿 |
 
@@ -1160,11 +1173,13 @@ CPU/GPU——GPU 查询还有驱动开销），`stats.frame` 读到全零、`sta
 | `warmup()` | 预热 | loading 屏里编译与上传，不是持久化 |
 | `dynamic` | 可动标记 | `true` = 永不进合批 |
 | `setLights` | 光照输入 | 按槽位增量改数值；关灯 = `intensity:0`，不重编译 |
-| `setEnv` | 画面底子 | IBL 强度 / 曝光 / 环境旋转 / 底色，只写 uniform；`renderer.env` 读回 |
+| `setRender` / `getRenderState` | 渲染参数 | 管线 + 画质 + 成像；`imaging` 读回环境与背景，快照不缓存 |
 | 灯槽 `slot` | light slot | 数量与 type 在 `setScene` 定死；空槽 `null` |
 | `aGlow` | 逐实例自发光 | vec4 = rgb + 强度，灯具亮灭用，不拆组 |
 | IBL | 环境光照 | 全场景一张，只有方向没有位置，**不判断内外** |
 | `uvMeters` | UV 物理尺度 | 一个 UV 单位等于多少米；缺省由 bbox 推断 |
+| `uv:'box'` | 内建材质不吃资产 UV | 按顶点法线做**米制**盒式投影写进 `uv1`；资产自己的 uv 只留给文件贴图 |
+| `describe().lights` | 光源编辑器 | 槽位 / 类型 / 可编辑字段（`LIGHT_FIELDS`）/ 范围（`LIGHT_RANGES`）/ **当前值**；增删灯不在其中 |
 | `kind:'skinned'` | 骨骼件 | 收养整棵子树，不实例化、不剔视锥、不 dispose 子树 |
 | `pivot` | 枢轴 | 局部点，矩阵绕它生效；门/窗铰链用 |
 | `shadowUpdateHz` | 阴影节流 | 阴影更新频率可低于渲染帧率，动画期建议 15 |

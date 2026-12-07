@@ -53,14 +53,30 @@ const push = (warn: WarnFn, code: string, path: string, message: string) =>
 /** 类型与投影不可运行时改：说清楚原因，别让调用者以为是参数写错了 */
 const FIXED_FIELDS = new Set(['type', 'shadow', 'visible', 'castShadow']);
 
-/** 每种类型认哪些字段。写错了给"这个类型没有这项"，而不是静默忽略 */
-const FIELDS: Record<BuiltLight['type'], ReadonlySet<string>> = {
+/** 每种类型认哪些字段。写错了给"这个类型没有这项"，而不是静默忽略。
+    也是 `describe().lights[].fields` 的来源：UI 不该自己抄第二份表。 */
+export const LIGHT_FIELDS: Record<BuiltLight['type'], ReadonlySet<string>> = {
   sun: new Set(['intensity', 'color', 'dir']),
   spot: new Set(['intensity', 'color', 'pos', 'target', 'distance', 'decay', 'angle', 'penumbra']),
   point: new Set(['intensity', 'color', 'pos', 'distance', 'decay']),
   area: new Set(['intensity', 'color', 'pos']),
   hemi: new Set(['intensity', 'color']),
 };
+
+/** 老名字，内部还在用 */
+const FIELDS = LIGHT_FIELDS;
+
+/**
+ * 可编辑字段的范围（给 UI 生成滑杆）。**角度用弧度**，与 `LightSlotPatch.angle` 同口径；
+ * 面板要显示成度数自己乘 180/π，别在这个表里换单位。
+ */
+export const LIGHT_RANGES = {
+  intensity: [0, 40, 0.01],
+  distance: [0, 40, 0.1],
+  decay: [0, 4, 0.01],
+  angle: [0.05, Math.PI / 2, 0.005],
+  penumbra: [0, 1, 0.01],
+} as const;
 
 const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 const isVec3 = (v: unknown): v is [number, number, number] =>
@@ -82,7 +98,7 @@ export function applyLights(built: BuiltScene | null, patch: LightsPatch, warn: 
   for (const key of Object.keys(patch)) {
     if (key !== 'slots' && key !== 'shadowFocus') {
       push(emit, 'LIGHTS_UNKNOWN_KEY', `setLights.${key}`,
-        `setLights 不认识 ${key}；环境参数在 IR.env / setPipeline 里（换 preset 需要 setScene）`);
+        `setLights 不认识 ${key}；环境参数在 IR.env / setRender 里（换 preset 走 setRender）`);
     }
   }
 

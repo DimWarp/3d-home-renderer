@@ -40,7 +40,7 @@ test('最小合法 IR：无告警，默认值齐全', () => {
   );
   assert.equal(ir.lights.slots[0].type, 'sun');
   assert.equal(ir.env.preset, 'interior-day');
-  assert.equal(ir.env.exposure, 1);
+  assert.equal(ir.env.exposure, 0.93, '缺省曝光 0.93 = 旧环境曝光 1 × 旧调色里的 0.93');
   assert.equal(ir.counts.triangles, 10);
   assert.equal(ir.counts.assets, 1);
 });

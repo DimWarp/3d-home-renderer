@@ -36,6 +36,12 @@ export function createMaterial(
    * （mipmap + 各向异性，远处不再有摩尔纹）。没有它（node 环境）退回解析式。
    */
   bake?: (spec: BakeSpec) => BakedSurface,
+  /**
+   * 内建材质走**米制盒式投影**（`IRAsset.uv:'box'`）：资产自己的 uv 是摊平图，
+   * 只留给文件贴图；程序化基底按顶点位置投影出来的 `uv1` 采样。
+   * 对 `base:'generic'`（文件材质本身）没有意义，那种材质不吃这套。
+   */
+  uvBox = false,
 ): Material {
   const base = resolveBase(m.base);
   const ph = m.physical;
@@ -109,8 +115,21 @@ export function createMaterial(
      所有权已随 setScene 移交，这里只赋值，不 dispose、不改调用者的原对象。
      textureScale / textureRotation 的作用域是"这一件的所有贴图"（§8.8：贴图层）。 */
   const tx = m.texture;
+  /* 换不换坐标系，是**逐材质**的判断，不是逐资产的：`asset.uv:'box'` 只说"标准 UV 怎么算"，
+     至于这份材质用不用它，看它自己有没有吃 UV 的程序化层。
+     文件材质（`base:'generic'` + GLB 原贴图）没有任何程序化层，必须继续用资产自己的 uv ——
+     不然沙发的 atlas 贴图会被投影坐标采样，布料纹理当场散架。 */
+  /* 口径与注入器一致：有程序化基底（或显式 surface）才吃 UV，纹样层也吃。
+     `resolveBase('generic')` 是有的（一条平色内核），所以不能拿它当"内建材质"的判据 ——
+     文件材质正是 `generic` + 无 surface，必须留在资产 uv 上。 */
+  const uvBoxed = uvBox && (m.pattern !== null || (wantsSurface && resolveBase(m.base) !== null));
+  /* 盒式投影下 `uv1` 就是米：贴图的米制 repeat 直接用 1/size，
+     并且要挂到 channel 1（three 按 `texture.channel` 选 uv 属性）。 */
+  const texUvMeters: [number, number] = uvBoxed ? [1, 1] : uvMeters;
   const resolve = (id: string | null | undefined) =>
-    textures.resolve(id, uvMeters, { scale: tx.scale, rotation: tx.rotation });
+    textures.resolve(id, texUvMeters, {
+      scale: tx.scale, rotation: tx.rotation, channel: uvBoxed ? 1 : 0,
+    });
 
   /* tint:'replace' = 纯色压平：连贴图一起丢掉，只剩 baseColorFactor。
      注意 orm / normal 不受影响 —— "刷成纯色"不该把表面的凹凸也刷没。 */
@@ -172,9 +191,12 @@ export function createMaterial(
     const texScale = tx.scale || 1;
     const nm = baked.normalMap.clone();
     nm.repeat.set(
-      Math.max(1e-4, (uvMeters[0] / sz[0]) * texScale),
-      Math.max(1e-4, (uvMeters[1] / sz[1]) * texScale),
+      Math.max(1e-4, (texUvMeters[0] / sz[0]) * texScale),
+      Math.max(1e-4, (texUvMeters[1] / sz[1]) * texScale),
     );
+    /* 法线也必须跟着换坐标系：颜色/粗糙度走 vUvM（盒式投影），法线却走资产 uv 的话，
+       木纹和它的凹凸会各铺各的（看着像"浮雕没对齐花纹"）。 */
+    if (uvBoxed) nm.channel = 1;
     nm.needsUpdate = true;
     mat.normalMap = nm;
     const ns = baked.normalScale * (m.normal?.scale ?? 1);
@@ -193,7 +215,7 @@ export function createMaterial(
     mat.envMapIntensity = 1.6;
     /* 薄玻璃几乎不投影：否则窗玻璃会在地板上压出一块实心黑影（验收 #16）。
        buildScene 会读这个标记，把 castShadow 压掉，并记进 h3dCastShadow，
-       免得 setQuality 换档时又把它打开。 */
+       免得 setRender 换档时又把它打开。 */
     mat.userData.h3dNoShadow = true;
   }
 
@@ -222,6 +244,7 @@ export function createMaterial(
   const injected = applyExtensions(mat, {
     instanced,
     glass: isGlass,
+    uvBox: uvBoxed,
     uvMeters,
     baked,
     surface: wantsSurface

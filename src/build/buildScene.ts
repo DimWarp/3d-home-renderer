@@ -5,8 +5,8 @@
  * 合批单独做、并用"开/关合批两图应当一致"来验——否则画面不对时分不清是谁的问题。
  */
 import {
-  AmbientLight, Box3, Color, DirectionalLight, Group, HemisphereLight,
-  InstancedBufferAttribute, InstancedMesh, Matrix4,
+  AmbientLight, Box3, BufferAttribute, Color, DirectionalLight, Group, HemisphereLight,
+  InstancedBufferAttribute, InstancedMesh, Matrix3, Matrix4,
   Mesh, Object3D, PointLight, RectAreaLight, SpotLight, Vector3, BufferGeometry, type Material,
 } from 'three';
 import { DEFAULT_MATERIAL, type NormalizedIR, type Warning } from '../ir/normalize.js';
@@ -81,6 +81,8 @@ export interface BuiltScene {
   fixes: Map<string, Matrix4>;
   /** patch 用：每个物件的 uvMeters（换材质时要按同样的物理尺度铺） */
   uvByItem: Map<string, [number, number]>;
+  /** patch 用：这个物件的内建材质要不要走米制盒式投影（见 IRAsset.uv） */
+  uvBoxByItem: Map<string, boolean>;
   /** patch 建出来的材质：按 (物件#槽位#描述符) 缓存，dispose 时统一释放 */
   patchMats: Map<string, Material>;
   /**
@@ -120,6 +122,8 @@ export interface ItemHandle {
   /** 每个槽的 IR 材质 id（拆组/独立化时按它重建材质） */
   matIds: (string | null)[];
   uvMeters: [number, number];
+  /** 内建材质走米制盒式投影（`uv1`），不碰资产自己的 uv */
+  uvBox: boolean;
   /** 材质是不是这一件独占的（拆过组、或 setOverrides 独立化过） */
   privateMats: boolean;
 }
@@ -166,6 +170,41 @@ function groupGeometry(src: BufferGeometry, capacity: number): BufferGeometry {
   return g;
 }
 
+/**
+ * 米制盒式投影：按顶点法线挑主轴，拿另外两个轴的位置当 uv。
+ *
+ * 为什么需要它：GLB 的 uv 是美术的摊平图（atlas 岛、任意尺度、任意朝向），
+ * 拿它给内建材质铺木纹/板缝没有意义 —— 同一块"1.6×0.4m 橡木"在柜门上和在茶几上
+ * 会变成两种大小。按**位置**投影出来的 uv 单位就是米（已经过资产的单位/轴向修正），
+ * 于是"一块料多大"只由材质决定，与资产怎么展 UV 无关。
+ *
+ * 结果是写进 `uv1`（第二套 UV），不是覆盖 `uv` —— 资产自己的 uv 还要给文件贴图用。
+ */
+function boxUvProjection(geo: BufferGeometry, fix: Matrix4): BufferAttribute {
+  const pos = geo.getAttribute('position');
+  const nor = geo.getAttribute('normal');
+  const n = pos.count;
+  const out = new Float32Array(n * 2);
+  const p = new Vector3();
+  const nv = new Vector3();
+  const nm = new Matrix3().getNormalMatrix(fix);
+  for (let i = 0; i < n; i++) {
+    p.fromBufferAttribute(pos, i).applyMatrix4(fix);
+    /* 没有法线的几何（点云/脏数据）按"朝上"处理，至少能铺出一个面 */
+    if (nor) nv.fromBufferAttribute(nor, i).applyMatrix3(nm).normalize();
+    else nv.set(0, 1, 0);
+    const ax = Math.abs(nv.x), ay = Math.abs(nv.y), az = Math.abs(nv.z);
+    let u: number;
+    let v: number;
+    if (ay >= ax && ay >= az) { u = p.x; v = p.z; }      // 朝上/下：地面
+    else if (ax >= az) { u = p.z; v = p.y; }             // 朝 x：侧墙
+    else { u = p.x; v = p.y; }                           // 朝 z：正/背墙
+    out[i * 2] = u;
+    out[i * 2 + 1] = v;
+  }
+  return new BufferAttribute(out, 2);
+}
+
 /** 方位角/仰角（度）→ 单位方向向量 */
 export function directionFromAngles(azimuthDeg: number, elevationDeg: number): Vector3 {
   const az = azimuthDeg * DEG;
@@ -185,7 +224,7 @@ export function buildScene(
   root.name = 'home-renderer/scene';
 
   /**
-   * 物件在世界里的高度（米）。`setQuality({castShadowMinHeight})` 用它判断"这个摆件配不配投影"。
+   * 物件在世界里的高度（米）。`setRender({castShadowMinHeight})` 用它判断"这个摆件配不配投影"。
    * 几何 boundingBox 存在几何上（共享），乘上世界矩阵的 y 轴缩放即可。
    */
   const worldHeightOf = (geo: BufferGeometry, world: Matrix4): number => {
@@ -231,12 +270,15 @@ export function buildScene(
 
   type FastDims = { color: boolean; roughness: boolean; metalness: boolean };
 
-  const materialVariant = (id: string | null, uv: [number, number], inst: boolean, fast?: FastDims): Material => {
+  const materialVariant = (
+    id: string | null, uv: [number, number], inst: boolean, fast?: FastDims, box = false,
+  ): Material => {
     const desc = descFor(id);
     const scale = needsUvOf(desc) ? `|${uv[0].toFixed(3)}x${uv[1].toFixed(3)}` : '';
-    /* 变体要进键：同一个描述符在"单体 / 实例未中性化 / 各维中性化组合"下是不同的材质 */
+    /* 变体要进键：同一个描述符在"单体 / 实例未中性化 / 各维中性化组合"下是不同的材质。
+       box 也要进键：同一个描述符挂在"资产 UV"和"盒式投影"两件上，采样坐标不一样。 */
     const mode = fast ? `i${fast.color ? 'c' : ''}${fast.roughness ? 'r' : ''}${fast.metalness ? 'm' : ''}:` : '';
-    const key = `${mode}${id ?? '__default'}${scale}`;
+    const key = `${mode}${id ?? '__default'}${scale}${box ? '|box' : ''}`;
     const hit = matCache.get(key);
     if (hit) return hit;
     const src = fast
@@ -247,7 +289,7 @@ export function buildScene(
           metalness: fast.metalness ? 1 : desc.metalness,
         }
       : desc;
-    const mat = createMaterial(src, uv, textures, inst, bake);
+    const mat = createMaterial(src, uv, textures, inst, bake, box);
     mat.userData.h3dFast = fast ?? null;
     matCache.set(key, mat);
     return mat;
@@ -264,6 +306,7 @@ export function buildScene(
   const groups: InstancedGroup[] = [];
   const fixes = new Map<string, Matrix4>();
   const uvByItem = new Map<string, [number, number]>();
+  const uvBoxByItem = new Map<string, boolean>();
   const patchMats = new Map<string, Material>();
   const stat = { meshes: 0, objectCount: 0, instances: 0, triangles: 0 };
 
@@ -273,6 +316,7 @@ export function buildScene(
     geometry: BufferGeometry;
     matIds: (string | null)[];
     uvMeters: [number, number];
+    uvBox: boolean;
     world: Matrix4;
     /** 每个维度单独判断能不能走逐实例属性 */
     fast: { color: boolean; roughness: boolean; metalness: boolean };
@@ -326,6 +370,11 @@ export function buildScene(
     fixes.set(item.id, fix.clone());
     tmp.fromArray(item.matrix).multiply(fix);
     uvByItem.set(item.id, uvMeters);
+    uvBoxByItem.set(item.id, asset.uvBox);
+    /* 盒式投影按资产算一次（几何是共享的）：写进 uv1，资产自己的 uv 原样留给文件贴图 */
+    if (asset.uvBox && !asset.geometry.getAttribute('uv1')) {
+      asset.geometry.setAttribute('uv1', boxUvProjection(asset.geometry, fix));
+    }
     stat.objectCount++;
     stat.triangles += asset.triangles;
 
@@ -335,6 +384,7 @@ export function buildScene(
       geometry: asset.geometry,
       matIds,
       uvMeters,
+      uvBox: asset.uvBox,
       world: tmp.clone(),
       fast,
       hasBase,
@@ -350,6 +400,7 @@ export function buildScene(
     geometry: BufferGeometry;
     matIds: (string | null)[];
     uvMeters: [number, number];
+    uvBox: boolean;
     fast: { color: boolean; roughness: boolean; metalness: boolean };
     entries: { id: string; world: Matrix4; color: Color; rough: number; metal: number }[];
   }
@@ -377,7 +428,8 @@ export function buildScene(
       let b = buckets.get(key);
       if (!b) {
         b = {
-          key, geometry: p.geometry, matIds: p.matIds, uvMeters: p.uvMeters, fast: p.fast, entries: [],
+          key, geometry: p.geometry, matIds: p.matIds, uvMeters: p.uvMeters, uvBox: p.uvBox,
+          fast: p.fast, entries: [],
         };
         buckets.set(key, b);
       }
@@ -389,7 +441,7 @@ export function buildScene(
   }
 
   function singleMesh(p: Prep): Mesh {
-    const mats = p.matIds.map((id) => materialVariant(id, p.uvMeters, false));
+    const mats = p.matIds.map((id) => materialVariant(id, p.uvMeters, false, undefined, p.uvBox));
     const mesh = new Mesh(p.geometry, mats.length === 1 ? mats[0]! : mats);
     mesh.name = p.id;
     mesh.matrixAutoUpdate = false;
@@ -397,7 +449,7 @@ export function buildScene(
     mesh.matrixWorldNeedsUpdate = true;
     mesh.visible = p.item.visible;
     /* 三件事要分开记，否则互相覆盖：
-       - h3dCastShadow：IR 的意愿（item.castShadow），setQuality 换档时按它恢复；
+       - h3dCastShadow：IR 的意愿（item.castShadow），setRender 换档时按它恢复；
        - h3dMatNoShadow：材质的否决（玻璃）—— 薄玻璃投影会在地板上压出一块实心黑影；
        - castShadow：两者相与的最终结果。 */
     const vetoShadow = mats.some((mm) => mm.userData?.h3dNoShadow === true);
@@ -416,6 +468,7 @@ export function buildScene(
       geometry: p.geometry,
       matIds: p.matIds.slice(),
       uvMeters: p.uvMeters,
+      uvBox: p.uvBox,
       privateMats: false,
     });
     stat.meshes++;
@@ -430,7 +483,7 @@ export function buildScene(
     }
 
     const fast = b.fast;
-    const mats = b.matIds.map((id) => materialVariant(id, b.uvMeters, true, fast));
+    const mats = b.matIds.map((id) => materialVariant(id, b.uvMeters, true, fast, b.uvBox));
     const geometry = groupGeometry(b.geometry, b.entries.length);
     const inst = new InstancedMesh(geometry, mats.length === 1 ? mats[0]! : mats, b.entries.length);
     inst.name = `h3d-inst:${b.entries.length}`;
@@ -462,6 +515,7 @@ export function buildScene(
         geometry: b.geometry,
         matIds: b.matIds.slice(),
         uvMeters: b.uvMeters,
+        uvBox: b.uvBox,
         privateMats: false,
       });
     });
@@ -507,7 +561,7 @@ export function buildScene(
         light.position.copy(shadowFocus).addScaledVector(dir, 60);
         light.target.position.copy(shadowFocus);
         light.castShadow = slot.shadow;
-        /* 记下"IR 想让它投影"和它自己的基准尺寸：setQuality 只在两者之间做限制，
+        /* 记下"IR 想让它投影"和它自己的基准尺寸：setRender 只在两者之间做限制，
            不回写 IR。基准尺寸不同是有意的 —— 聚光照亮范围小，1024 够用。 */
         light.userData.h3dShadowWanted = slot.shadow;
         light.userData.h3dShadowSize = 2048;
@@ -580,6 +634,7 @@ export function buildScene(
     objects,
     fixes,
     uvByItem,
+    uvBoxByItem,
     items,
     groups,
     counters: stat,
@@ -605,7 +660,7 @@ export function buildScene(
       return handle.matIds.map((mid, i) => {
         const desc = descFor(mid);
         const src = Object.keys(over).length ? { ...desc, ...over } : desc;
-        const mat = createMaterial(src, handle.uvMeters, textures, false, bake);
+        const mat = createMaterial(src, handle.uvMeters, textures, false, bake, handle.uvBox);
         patchMats.set(`priv:${id}:${i}:${patchMats.size}`, mat);
         return mat;
       });
@@ -637,6 +692,7 @@ export function buildScene(
       objects.clear();
       fixes.clear();
       uvByItem.clear();
+      uvBoxByItem.clear();
       root.clear();
     },
   };

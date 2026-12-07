@@ -391,6 +391,10 @@ draw call 81 → 61，**四机位与实例化前逐像素几乎一致**（mean �
 
 ### M4-1 setQuality 能力化参数集 ✅ 已完成
 
+> **后续收敛**：三个入口（`setPipeline` / `setQuality` / `setEnv`）已经合并成一个
+> `setRender(patch)`，参数名不再带 `pipeline.` / `quality.` 前缀；本节里的旧名字只作历史记录。
+> 现行契约见 [render-params.md](./render-params.md)。
+
 ```ts
 setQuality({
   // 画质预算（不碰 composer）
