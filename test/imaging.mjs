@@ -108,6 +108,42 @@ test('可调色调曲线：custom 的出厂系数 = ACES 的拟合系数', async
   assert.ok(IMG.TONE_MAPPING_MODES.includes('custom'));
 });
 
+test('环境/背景旋转补偿：世界的 +Z 必须采到贴图的天顶', () => {
+  /* three 的等距柱状采样写死 `v = asin(dir.y)/π + 0.5`（贴图天顶在 +Y），
+     而库的世界天顶在 +Z。writeImaging 靠 environmentRotation / backgroundRotation
+     补这一刀。这里按 three 自己的算法复算一遍 uniform，钉住补偿角与 order。 */
+  const euler = new THREE.Euler();
+  const target = {
+    renderer: { toneMapping: 0, toneMappingExposure: 1, setClearColor() {} },
+    scene: {
+      background: null, backgroundIntensity: 1, backgroundBlurriness: 0, environmentIntensity: 1,
+      environmentRotation: { order: 'XYZ', set(x, y, z) { euler.set(x, y, z, this.order); } },
+      backgroundRotation: { order: 'XYZ', set(x, y, z) { euler.set(x, y, z, this.order); } },
+    },
+  };
+  /* three：uniform = transpose(makeRotationFromEuler(E))（WebGLMaterials / WebGLBackground） */
+  const uniform = () => new THREE.Matrix4().makeRotationFromEuler(euler).transpose();
+  const up = (m) => new THREE.Vector3(0, 0, 1).applyMatrix4(m).toArray().map((v) => +v.toFixed(6));
+
+  IMG.writeImaging({ ...fresh(), environmentRotation: 0 }, target, null, new THREE.Color());
+  assert.equal(target.scene.environmentRotation.order, 'ZYX', 'order 必须是 ZYX：默认的 XYZ 复合不出这个矩阵');
+  assert.deepEqual(up(uniform()), [0, 1, 0], '世界的 +Z 要采到贴图的 +Y（天顶）');
+
+  /* 用户绕竖直轴转 θ：环境图正转 θ，等价于把查表方向先绕世界 Z 反转 θ。
+     转完之后世界 +Z 仍然必须落在贴图天顶 —— 补偿角不能被用户旋转带歪。 */
+  for (const th of [0.4, -1.3, Math.PI]) {
+    IMG.writeImaging({ ...fresh(), environmentRotation: th }, target, null, new THREE.Color());
+    assert.deepEqual(up(uniform()), [0, 1, 0], `θ=${th} 时天顶仍然要朝上`);
+    const want = new THREE.Matrix4().makeRotationX(-Math.PI / 2)
+      .multiply(new THREE.Matrix4().makeRotationZ(-th));
+    const got = uniform();
+    for (let i = 0; i < 16; i++) {
+      assert.ok(Math.abs(got.elements[i] - want.elements[i]) < 1e-6,
+        `θ=${th} 时矩阵第 ${i} 项应为 ${want.elements[i]}，实际 ${got.elements[i]}`);
+    }
+  }
+});
+
 test('HomeRenderer.setRender：没 setScene 时只记状态、可读回、不抛', () => {
   const r = new HomeRenderer({ canvas: {}, renderer: {} });
   assert.equal(r.imaging.environment, IMG.DEFAULT_IMAGING.environment, '默认状态与 IR 缺省值一致');

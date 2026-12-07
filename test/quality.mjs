@@ -51,13 +51,12 @@ test('未知键要告警，不静默吞掉', () => {
 
 test('超范围会被 clamp，并如实告警', () => {
   const { quality, warnings } = q.splitQuality({
-    dprCap: 99, shadowLights: 9, shadowUpdateHz: -1, shadowRadius: 99,
+    dprCap: 99, shadowUpdateHz: -1, shadowRadius: 99,
   });
   assert.equal(quality.dprCap, 2, '像素比的绝对上限是 2（4 倍像素），再高没有可看的收益');
-  assert.equal(quality.shadowLights, 2, '投影灯硬上限是 2');
   assert.equal(quality.shadowUpdateHz, 0);
   assert.equal(quality.shadowRadius, 16);
-  assert.equal(warnings.filter((w) => w.code === 'QUALITY_CLAMPED').length, 4);
+  assert.equal(warnings.filter((w) => w.code === 'QUALITY_CLAMPED').length, 3);
 });
 
 test('阴影贴图向下取 2 的幂（它是上限，不是目标值）', () => {
@@ -91,7 +90,7 @@ test('describe() 把画质档位也报出来（调用者别自己抄一份滑杆
   const qKeys = new Set(Object.keys(q.DEFAULT_QUALITY));
   const keys = d.params.filter((p) => qKeys.has(p.key)).map((p) => p.key);
   assert.deepEqual(keys.sort(), [
-    'dprCap', 'shadowAlgorithm', 'shadowLights', 'shadowRadius',
+    'dprCap', 'shadowAlgorithm', 'shadowRadius',
     'shadowSize', 'shadowUpdateHz',
   ]);
   for (const p of d.params.filter((x) => qKeys.has(x.key))) {
@@ -104,10 +103,9 @@ test('describe() 把画质档位也报出来（调用者别自己抄一份滑杆
 });
 
 test('describe() 的默认值跟随传入的档位', () => {
-  const d = describeMod.describeRenderer(undefined, { ...q.DEFAULT_QUALITY, dprCap: 1.25, shadowLights: 0 });
+  const d = describeMod.describeRenderer(undefined, { ...q.DEFAULT_QUALITY, dprCap: 1.25 });
   const by = Object.fromEntries(d.params.map((p) => [p.key, p]));
   assert.equal(by.dprCap.value, 1.25);
-  assert.equal(by.shadowLights.value, 0);
   assert.equal(by.dprCap.def, q.DEFAULT_QUALITY.dprCap, 'def 是出厂值，不跟着当前档位走');
 });
 

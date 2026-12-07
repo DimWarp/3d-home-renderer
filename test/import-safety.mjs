@@ -59,7 +59,7 @@ test('构造与释放：参数校验、幂等 dispose', async () => {
 
   // node 环境没有 canvas，这里只传一个占位对象验证"构造不发散"
   const r = new HomeRenderer({ canvas: {}, renderer: {} });
-  assert.deepEqual(r.options, { units: 'm', up: 'y' });
+  assert.deepEqual(r.options, { units: 'm', up: 'z' });
   assert.equal(r.disposed, false);
 
   r.dispose();

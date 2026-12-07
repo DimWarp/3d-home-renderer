@@ -393,7 +393,8 @@ draw call 81 → 61，**四机位与实例化前逐像素几乎一致**（mean �
 
 > **后续收敛**：三个入口（`setPipeline` / `setQuality` / `setEnv`）已经合并成一个
 > `setRender(patch)`，参数名不再带 `pipeline.` / `quality.` 前缀；本节里的旧名字只作历史记录。
-> 现行契约见 [render-params.md](./render-params.md)。
+> **`shadowLights` 也已废弃**：投影改成逐灯 `shadow`（`setLights` / 光源详情卡），
+> 本节里关于"全局预算"的记录仅作历史。现行契约见 [render-params.md](./render-params.md)。
 
 ```ts
 setQuality({
@@ -459,8 +460,10 @@ setQuality({
    也不该在每次 shadow pass 里再画一遍。开灯时解冻并 `needsUpdate = true` 补画一次。
    这一手只在单盏灯上生效，不动 `castShadow`，所以**不改 define、不重编译**。
 
-接口：`setLights({ slots:[{ slot, intensity?, color?, dir?, pos?, target?, distance?, decay?, angle?, penumbra? }], shadowFocus? })`，
-按槽位寻址（不走"场景里第几盏灯"，那会被 three 自己的 target 对象错位）。太阳改了会同步管线里的
+接口：`setLights({ slots:[{ slot, intensity?, color?, dir?, pos?, rot?, size?, distance?, decay?, angle?, penumbra?, shadow? }], shadowFocus? })`，
+按槽位寻址（不走"场景里第几盏灯"，那会被 three 自己的 target 对象错位）。`rot` 是弧度：
+spot 给 `[rx,ry]`（无 Z 滚转，局部 -Z 先绕 X 再绕 Y），area 给 `[rx,ry,rz]`（三轴 YXZ）；
+`size` 只有面光有（宽高，米）。聚光的 `target` 现在只是由 `rot` 派生的内部对象，不再是控制手柄。太阳改了会同步管线里的
 雾色与光轴（`Pipeline.setSun`，几个 uniform）。
 
 **emissive 覆盖也补上了**（灯具的另一半）：`patch({ op:'materialParams', params:{ emissive:{ color, intensity } } })`

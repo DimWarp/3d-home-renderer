@@ -268,12 +268,13 @@ lib.describe() → {
   /* 渲染参数的**大项**：面板上一节一个折叠块，标题右侧一个总开关。
      顺序 = 面板顺序（AO → 阴影 → 辉光 → 雾 → 景深 → 调色 → 分辨率）。
      `toggle` 由库定义"哪个参数算这一节的开关、什么值代表关"——调用者不用猜：
-     bool 型 off=false，强度型 off=0（AO 强度 0 就是摘掉 pass，阴影预算 0 就是全不投影）。
+     bool 型 off=false，强度型 off=0（AO 强度 0 就是摘掉 pass）。
+     阴影没有整节总开关 —— 投不投影是逐灯的 `shadow`（见 §7.6）。
      参数用 `section` 挂到大项上；`group`（管线/画质）仍是**数据来源**，两者不是一回事：
      管线这一筐里同时住着 AO、辉光、雾、景深，按 group 分只会得到两个筐。 */
   sections: [
     { key:'ao',     label:'环境光遮蔽', toggle:{ key:'pipeline.aoStrength', off:0 } },
-    { key:'shadow', label:'阴影',       toggle:{ key:'quality.shadowLights', off:0 } },
+    { key:'shadow', label:'阴影',       toggle: undefined },  // 逐灯 shadow，没有总开关
     { key:'bloom',  label:'辉光',       toggle:{ key:'pipeline.bloomOn', off:false } },
     { key:'fog',    label:'雾与光轴',   toggle:{ key:'pipeline.fogOn', off:false } },
     { key:'dof',    label:'景深',       toggle:{ key:'pipeline.dofOn', off:false } },
@@ -421,14 +422,14 @@ lib.describe() → {
 - 贴图压缩（KTX2）从刚需降为可选；
 - **实例化只解 draw call，不解顶点**（同一个 2 万面模型放 6 份，顶点照样跑 6 遍）；
 - **阴影默认用原模**。OBB 粗壳会毁掉影子形状（椅子变一个实心方块），所以它只在**低档位**作为可选项，属于降档手段而非默认；
-- **LOD 只用于阴影**。调用者给不了低模，所以主视角永远用原模；`asset.lods` 字段预留，一旦提供，**只有 shadow pass 换低模**（影子本来就软，看不出差别，顶点直接减半）。主视角的顶点压力靠 `shadowSize` / 关整节（`shadowLights=0`）降，不靠 LOD。
+- **LOD 只用于阴影**。调用者给不了低模，所以主视角永远用原模；`asset.lods` 字段预留，一旦提供，**只有 shadow pass 换低模**（影子本来就软，看不出差别，顶点直接减半）。主视角的顶点压力靠 `shadowSize` / 把那几盏灯的 `shadow` 关掉来降，不靠 LOD。
 
 ### 7.6 画质参数集（不是档位枚举）
 
 ```js
 // 管线、画质、成像共用一个入口（键就是 describe().params[].key，不带前缀）
 setRender({ msaa, aoScale, aoStrength, fogScale, bloom, dof,
-            shadowSize, shadowLights,
+            shadowSize,
             shadowUpdateHz, shadowSoftness, shadowRadius, dprCap,
             exposure, toneMapping, background, environment, environmentIntensity,
             gradeContrast, gradeSaturation, gradeTemperature, gradeLift, gradeVignette })
@@ -437,7 +438,10 @@ setRender({ msaa, aoScale, aoStrength, fogScale, bloom, dof,
 `dprCap` 是**绝对像素比**：`缓冲 = CSS × 这个数`（0.25~2，默认 1）。不跟设备 dpr 取 min，
 也没有"0 = 跟随设备"的特例 —— 绝对值下那个取值没有意义，而"面板上的数"与"缓冲多大"必须一一对应。
 
-`shadowLights` 是硬预算（默认 2，上限 2）：每盏投影灯 = 一次全场景 pass。点光阴影是 cube map（6 遍），直接不支持。
+**投不投影归每盏灯自己**：`IR.lights.slots[i].shadow` / `setLights({slots:[{slot, shadow}]})`。
+每盏投影灯 = 一次全场景深度 pass，代价由调用者逐灯权衡；没有全局预算替他截断。
+只有 sun / spot 支持 —— 点光阴影是 cube map（6 遍），area / hemi 在 three 里不投影。
+`describe().lights[].fields` 只给可投影的灯放 `shadow` 这一项，UI 不另抄类型表。
 
 `shadowUpdateHz` 是**阴影节流**（默认 0 = 每帧）：动画期间阴影更新频率可以低于渲染帧率（建议 15）。影子本来就软，慢半拍肉眼几乎看不出，成本降到 1/4。
 
@@ -446,15 +450,15 @@ setRender({ msaa, aoScale, aoStrength, fogScale, bloom, dof,
 不做 `'high'|'low'` 这种黑盒枚举——不同低端设备的瓶颈不一样（有的怕填充，有的怕顶点），枚举档位总有一档不合适。**库不做自动降档**，只暴露 `stats`（draw call / 帧耗时 / 顶点数 / 显存估算）让调用者自己决定何时换档。
 
 > **M4-1 落地情况**：全部收在 `setRender` 一个入口里（`msaa` / `dprCap` / `shadowSize` /
-> `shadowLights` / `shadowDistance` / `castShadowMinHeight` / `shadowUpdateHz` /
+> `shadowDistance` / `castShadowMinHeight` / `shadowUpdateHz` /
 > `shadowSoftness` / `shadowRadius`）。调用者不必记哪个键归哪个 setter —— 那三个 setter 已经删了。
 >
 > 三处与初稿的偏差，都是实测逼出来的：
 >
 > 1. **`msaa` 走 composer 主缓冲的 `samples`**，不是 `WebGLRenderer({antialias:true})`。
 >    后者创建后改不了，而且开了它 three 会绕过 composer 的离屏缓冲 —— 后期链直接失效。
-> 2. **`shadowLights` 默认 2**（初稿写 1）。参考场景是 sun + spot 各一盏，默认 1 会把
->    室内主光的影子摘掉；那已经是改画面，不是降档。
+> 2. **投影预算后来改成了逐灯 `shadow`**。初稿的全局 `shadowLights=1` 会把室内主光的
+>    影子摘掉（那是改画面，不是降档）；先提到 2，最终取消预算，交给每盏灯自己决定。
 > 3. **`shadowSize` 对方向光是目标值、对聚光是上限**，且向下取 2 的幂。
 >    第一版写成"一律取 min(基准, 值)"，结果太阳基准 2048 → 调 4096 完全不生效。
 >    实测 2048→4096 只在影子边缘一个像素内有差别（0.165% 像素），代价是 4 倍显存。
@@ -610,16 +614,19 @@ glTF 的 `occlusion` 贴图（材质里的 AO 通道，预烘）和我们的 **G
 // setScene 时声明：一盏现在关着的落地灯 + 一盏正在用的太阳
 lights: { slots: [
   { type:'sun',  dir:[az, el], color:'#fff2e0', intensity:2.1, shadow:true },
-  { type:'spot', color:'#ffd9a8', intensity:0, pos:[x,y,z], target:[x,0,z], angle:0.62, shadow:true },
-], shadowFocus:[0, 1, 0] }
+  { type:'spot', color:'#ffd9a8', intensity:0, pos:[x,y,z], rot:[rx,ry], angle:0.62, shadow:true },
+  { type:'area', color:'#ffe6c0', intensity:2, pos:[x,y,z], size:[1.2,0.6], rot:[rx,ry,rz] },
+], shadowFocus:[0, 0, 1] }                  // Z-up：第三个数是高度
 
 // 运行时只改数值（按槽位下标）
 setLights({ slots: [
   { slot: 1, intensity: 3.2 },              // 开灯
   { slot: 1, intensity: 0 },                // 关灯（阴影贴图随之冻结）
-  { slot: 1, pos:[x,y,z], target:[x,0,z] }, // 移动灯具：灯的世界坐标由调用者从模型矩阵算
+  { slot: 1, pos:[x,y,z] },                 // 移动灯具：朝向由 rot 决定，内部 target 跟着走
+  { slot: 1, rot:[0.2,-0.4] },              // 聚光只有 XY 两轴，局部 -Z 先绕 X 再绕 Y
+  { slot: 2, size:[2,1], rot:[rx,ry,rz] },  // 面光的宽长与三轴旋转
   { slot: 1, angle: 0.5, penumbra: 0.35 },  // 锥角 / 半影
-], shadowFocus:[0, 1, 0] })                 // 太阳的位置中心（dir 绕它转）
+], shadowFocus:[0, 0, 1] })                 // 太阳的位置中心（dir 绕它转）
 ```
 
 | 改动 | 代价 |
@@ -627,9 +634,10 @@ setLights({ slots: [
 | 强度 / 颜色 | uniform，1 帧 |
 | 方向 / 位置 / 锥角 | shadow map 脏，重画一遍阴影 pass（几 ms），**不重编译** |
 | 强度归零 | 同上，而且这盏灯的阴影贴图会被**冻结**（零强度灯不需要影子，也不该每帧再画） |
-| 增 / 删灯、改 `type`、改 `shadow` | **全场景重编译 → 禁止**，库只给 `LIGHT_FIXED_AT_SCENE` 告警 |
+| 增 / 删灯、改 `type` | **全场景重编译 → 禁止**，库只给 `LIGHT_FIXED_AT_SCENE` 告警 |
+| 改 `shadow`（逐灯投影） | three 在渲染时按 `castShadow` 收集阴影灯，不重编译；要求重画一次该灯的阴影贴图 |
 | 换 IBL preset | 换纹理，不重编译（前提：**永远绑着一张 envMap，从不设 null**）。当前只能改 `IR.env` 后 `setScene` |
-| 投影灯数量 | 默认 1，上限 2；点光阴影是 cube map（6 遍）→ 不支持 |
+| 投影灯数量 | 无全局上限，逐灯配置；每盏多一趟深度 pass，建议 ≤2。点光 cube map（6 遍）→ 不支持 |
 
 **画面底子是 `setRender` 的 imaging 那一段**：色调映射、曝光、背景、环境图、环境强度与旋转。同样只写 uniform，
 可以每帧跟着滑杆调；`renderer.env` 读回当前值（"现在环境到底是什么样"以它为准，不要从
@@ -646,9 +654,9 @@ three 对象反查）。**换 preset 不在这条通道**：要重新数学生�
 只沿新方向重摆，**距离保持现状** —— 如果按固定距离重摆，灯会被甩到 far 平面之外，
 采样落在视锥外按"无遮挡"算，表现为灯亮着、画面正常、**影子整体消失**（有回归测试）。
 
-**投影预算与亮灭无关**：`shadow:true` 的灯即使 `intensity:0` 也占着一个预算（预算在 `setScene`
-时定，改它要重编译）。所以要"以后还会开"的灯就保持 `shadow:true`，关着时它的贴图被冻结、
-不额外花钱；确定永不开、又要把预算让给别人的，声明时写 `shadow:false`。
+**投影与亮灭是两件事**：每盏灯自己决定 `shadow`。`shadow:true` 且 `intensity:0` 的灯贴图会被
+冻结，不额外花钱；开灯时再解冻并要求重画一次。`shadow` 可以运行时改（不重编译），
+所以"先按不投影摆着、以后再打开"也支持。
 
 **强度单位**：three r155+ 是物理光照，`sun`/`point`/`area` 的 intensity 单位互不相同。对外统一成**相对强度**（`1.0` = 基准场景里调好的基准），库内部换算——否则调用者按 three 文档填数，光照会偏 100 倍。
 

@@ -63,9 +63,10 @@ export interface ParamSection {
    * 这一节的**整体开关**：哪个参数承载它、什么值代表关。
    *
    * 规则：**有独立渲染趟的用布尔**（`bloomOn` / `fogOn` / `dofOn`，off=false）——
-   * 关掉真的少一趟；**没有独立趟的用强度归零**（`aoStrength` / `shadowLights`，off=0）——
+   * 关掉真的少一趟；**没有独立趟的用强度归零**（`aoStrength`，off=0）——
    * 布尔省不到东西，只会多一个"关掉"和"归零"的区别要解释。
-   * 调色属于后者（这一趟永远在链上），所以它的"关"就是五系数归中性，没有 toggle。
+   * 阴影没有总开关：投不投影是逐灯的（光源详情卡里的 `shadow`）。
+   * 调色这一趟永远在链上，所以它的"关"就是五系数归中性，没有 toggle。
    */
   toggle?: { key: string; off: boolean | number };
 }
@@ -121,8 +122,8 @@ export interface DescribeAnimation {
 
 /** 一盏灯的**可编辑面**：哪些字段、范围多少、现在是什么值。UI 据此生成控件 */
 export interface DescribeLightField {
-  key: 'intensity' | 'color' | 'pos' | 'target' | 'dir' | 'distance' | 'decay' | 'angle' | 'penumbra';
-  type: 'float' | 'color' | 'vec3' | 'vec2';
+  key: 'intensity' | 'color' | 'pos' | 'rot' | 'size' | 'dir' | 'distance' | 'decay' | 'angle' | 'penumbra' | 'shadow';
+  type: 'float' | 'color' | 'vec3' | 'vec2' | 'bool';
   min?: number;
   max?: number;
   step?: number;
@@ -134,21 +135,26 @@ export interface DescribeLight {
   /** `IR.lights.slots` 的下标，`setLights({slot})` 用它 */
   slot: number;
   type: 'sun' | 'spot' | 'point' | 'area' | 'hemi';
-  /** 当前值（库坐标：米 / Y-up；角度弧度）。形状随类型而定 */
+  /** 当前值（库坐标：米 / Z-up；角度弧度）。形状随类型而定 */
   value: {
     intensity: number;
     color: string;
+    /** 这盏灯想不想投影；只有 sun/spot 有这一项 */
+    shadow?: boolean;
     pos?: [number, number, number];
-    target?: [number, number, number];
+    /** spot = [rx, ry]，area = [rx, ry, rz]，弧度 */
+    rot?: [number, number] | [number, number, number];
+    /** area 的宽高（米） */
+    size?: [number, number];
     dir?: [number, number];
     distance?: number;
     decay?: number;
     angle?: number;
     penumbra?: number;
   };
-  /** 这盏灯能调什么。类型与投影不可改（`setScene` 时定死） */
+  /** 这盏灯能调什么。灯型不可改（`setScene` 时定死）；投影可逐灯改 */
   fields: DescribeLightField[];
-  /** 是否投影（只读） */
+  /** 当前是否真的在投影（只读镜像；要改走 `setLights({shadow})`） */
   castShadow: boolean;
   /** 强度是否被 `setLights` 压成 0（等价于"关着"） */
   off: boolean;
@@ -310,7 +316,7 @@ const RENDER_SECTIONS: ParamSection[] = [
   { key: 'grade', label: '影调', bucket: 'grade' },
   { key: 'env', label: '环境光', bucket: 'light' },
   { key: 'background', label: '背景', bucket: 'light' },
-  { key: 'shadow', label: '阴影', bucket: 'light', toggle: { key: 'shadowLights', off: 0 } },
+  { key: 'shadow', label: '阴影', bucket: 'light' },
   { key: 'ao', label: '环境光遮蔽', bucket: 'post', toggle: { key: 'aoStrength', off: 0 } },
   { key: 'bloom', label: '辉光', bucket: 'post', toggle: { key: 'bloomOn', off: false } },
   { key: 'fog', label: '雾与光轴', bucket: 'post', toggle: { key: 'fogOn', off: false } },
@@ -338,8 +344,19 @@ export function describeLights(
       fields.push({ key: 'intensity', type: 'float', min: r('intensity')[0], max: r('intensity')[1], step: r('intensity')[2], unit: 'cd' });
     }
     if (keys.has('color')) fields.push({ key: 'color', type: 'color' });
+    if (keys.has('shadow')) fields.push({ key: 'shadow', type: 'bool' });
     if (keys.has('pos')) fields.push({ key: 'pos', type: 'vec3', unit: 'm' });
-    if (keys.has('target')) fields.push({ key: 'target', type: 'vec3', unit: 'm' });
+    if (keys.has('size')) {
+      const sr = r('size');
+      fields.push({ key: 'size', type: 'vec2', unit: 'm', min: sr[0], max: sr[1], step: sr[2] });
+    }
+    if (keys.has('rot')) {
+      const rr = r('rot');
+      fields.push({
+        key: 'rot', type: l.type === 'spot' ? 'vec2' : 'vec3', unit: 'rad',
+        min: rr[0], max: rr[1], step: rr[2],
+      });
+    }
     if (keys.has('dir')) fields.push({ key: 'dir', type: 'vec2', unit: 'rad' });
     if (keys.has('distance')) {
       fields.push({ key: 'distance', type: 'float', min: r('distance')[0], max: r('distance')[1], step: r('distance')[2], unit: 'm' });
@@ -493,22 +510,15 @@ export function describeRenderer(
       note: '只绕竖直轴。转别的轴会把地平线转歪 —— 方向性交给主光',
     }),
 
-    /* ── 阴影 ─────────────────────────────────────── */
-    R({
-      key: 'shadowLights', label: '可投影灯数', section: 'shadow', type: 'int',
-      def: DEFAULT_QUALITY.shadowLights, value: q.shadowLights,
-      min: r('shadowLights')[0], max: r('shadowLights')[1], step: 1,
-      persist: 'view', affects: 'uniform', cost: 'expensive',
-      note: '最多允许几盏灯投出影子。每盏投影灯 = 每帧多做一趟全场景的深度渲染，'
-        + '所以这是个硬上限：超出的灯照样亮，只是没有影子。0 = 所有灯都不投影',
-    }),
+    /* ── 阴影 ───────────────────────────────────────
+       没有"可投影灯数"这个全局预算：投影开关是逐灯的（光源详情卡 → 投影），
+       每盏投影灯 = 每帧多一趟深度渲染，代价由用户逐灯权衡。这一节只管"怎么投"。 */
     R({
       key: 'shadowSize', label: '阴影贴图上限', section: 'shadow', type: 'int',
       def: DEFAULT_QUALITY.shadowSize, value: q.shadowSize,
       min: r('shadowSize')[0], max: r('shadowSize')[1], step: 512,
       options: ['256', '512', '1024', '2048', '4096'],
       persist: 'view', affects: 'uniform', cost: 'medium',
-      requires: ['shadowLights'],
       note: '方向光用这个值（升降都生效），聚光只做上限（≤1024）；向下取 2 的幂。'
         + '2048→4096 只在影子边缘有像素级差别，代价是 4 倍显存',
     }),
@@ -517,7 +527,6 @@ export function describeRenderer(
       def: DEFAULT_QUALITY.shadowUpdateHz, value: q.shadowUpdateHz,
       min: r('shadowUpdateHz')[0], max: r('shadowUpdateHz')[1], step: 1,
       unit: 'Hz', persist: 'view', affects: 'uniform', cost: 'cheap',
-      requires: ['shadowLights'],
       note: '0 = 每帧。动画/拖动期间降到 15 几乎看不出差别，成本只剩 1/4',
     }),
     R({
@@ -525,7 +534,6 @@ export function describeRenderer(
       def: DEFAULT_QUALITY.shadowAlgorithm, value: q.shadowAlgorithm,
       options: ['pcf', 'vsm'],
       persist: 'view', affects: 'uniform', cost: 'expensive',
-      requires: ['shadowLights'],
       note: 'pcf = 硬边、便宜；vsm = 宽半影，每盏投影灯多两遍模糊，有漏光风险。'
         + '这是换算法（shadow map 的生成与采样方式不同），不是调节柔化程度',
     }),
@@ -534,7 +542,6 @@ export function describeRenderer(
       def: DEFAULT_QUALITY.shadowRadius, value: q.shadowRadius,
       min: r('shadowRadius')[0], max: r('shadowRadius')[1], step: 0.5,
       persist: 'view', affects: 'uniform', cost: 'cheap',
-      requires: ['shadowLights'],
       note: '两种柔化模式都生效：PCF 拿它放大采样核、VSM 拿它当高斯半径。调大 = 影子更软',
     }),
 

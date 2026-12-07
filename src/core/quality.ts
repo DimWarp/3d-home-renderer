@@ -11,7 +11,8 @@
  *   管线那一半的老路：uniform 级的即时生效，开关/缓冲尺寸的会重建 composer。
  *   它们不在这里重复定义 —— 两套默认值一定会漂移。
  * - **这一半**（`dprCap` / `shadow*`）不碰 composer，改的是渲染器像素比与灯/物件的
- *   投影预算。代价是"下一次阴影更新"，不是"重建整条 pass 链"。
+ *   投影贴图的尺寸/频率。能不能投影由每盏灯自己的 `shadow` 决定，
+ *   不在这里做全局预算。代价是"下一次阴影更新"，不是"重建整条 pass 链"。
  */
 import type { Warning } from '../ir/normalize.js';
 import {
@@ -44,13 +45,6 @@ export interface QualityParams {
    */
   shadowSize: number;
   /**
-   * 最多几盏灯投影（硬预算，上限 2）。每盏投影灯 = 一趟全场景 pass。
-   *
-   * 默认 2 而不是 1：参考场景是 sun + spot 各一盏，室内主光就是那盏 spot，
-   * 默认 1 会直接把主光的影子摘掉 —— 那是改变画面，不是降档。
-   */
-  shadowLights: number;
-  /**
    * 阴影更新频率（Hz）。0 = 每帧。
    *
    * 拖动/动画期间阴影不必跟着每一帧重算：影子本来就软，慢半拍肉眼几乎看不出，
@@ -81,7 +75,6 @@ export const DEFAULT_QUALITY: QualityParams = {
      库没法知道调用者想看多清楚，只能给一个"不超采样也不含糊"的中性值。 */
   dprCap: 1,
   shadowSize: 2048,
-  shadowLights: 2,
   shadowUpdateHz: 0,
   shadowAlgorithm: 'pcf',
   shadowRadius: 1,
@@ -97,7 +90,6 @@ export const QUALITY_RANGES: Record<Exclude<keyof QualityParams, 'shadowAlgorith
   /* 0.25 = 省 16 倍填充率；2 = 4 倍像素。再往上没有可看的收益，只有显存和热量 */
   dprCap: [0.25, 2],
   shadowSize: [256, 4096],
-  shadowLights: [0, 2],
   shadowUpdateHz: [0, 120],
   shadowRadius: [0, 16],
 };
@@ -192,7 +184,6 @@ export function splitQuality(input: QualityInput): SplitQuality {
         }
         v = Math.min(hi, Math.max(lo, snapped));
       }
-      if (key === 'shadowLights') v = Math.round(v);
       if (outOfRange) {
         warnings.push({
           code: 'QUALITY_CLAMPED',

@@ -2,7 +2,7 @@ import type { AnimationClip, BufferGeometry, Object3D, Texture } from 'three';
 
 /** 长度单位。内部一律米，只在入口换算 */
 export type LengthUnit = 'm' | 'mm' | 'cm';
-/** 上方向。内部一律 Y-up，只在入口换算 */
+/** 上方向。库的世界一律 Z-up，只在入口换算一次 */
 export type UpAxis = 'y' | 'z';
 
 /**
@@ -274,7 +274,12 @@ export interface IRAsset {
   uv?: 'authored' | 'box';
   /** 该资产的源文件单位，覆盖 IR 的全局 units */
   units?: LengthUnit;
-  /** 该资产的源文件上方向，覆盖 IR 的全局 up */
+  /**
+   * 该资产的源文件上方向，覆盖 IR 的全局 up。
+   *
+   * 库的世界是 Z-up。缺省 `'z'` = 源文件已经是 Z-up（不换轴）；
+   * **GLB / glTF 必须写 `'y'`** —— 那是格式规范写死的轴向。
+   */
   up?: UpAxis;
   normalFlipY?: boolean;
   lods?: BufferGeometry[];
@@ -325,9 +330,17 @@ export interface IRLight {
   matrix?: ArrayLike<number>;
   /** area：宽高（米） */
   size?: [number, number];
-  /** point/spot */
+  /** point/spot/area：世界坐标（米） */
   pos?: [number, number, number];
-  /** spot 的照射目标点 */
+  /**
+   * 朝向（弧度，**无 Z 滚转**）：spot 是 [rx, ry]（局部 -Z 先绕 X 再绕 Y）；
+   * area 是 [rx, ry, rz]（欧拉 YXZ，三轴都能转）。
+   *
+   * spot 的 `target` 只作老场景的兼容输入；给了 rot 就以 rot 为准，
+   * 灯对象内部的 target 永远由 rot 派生出来，不再是用户的控制手柄。
+   */
+  rot?: [number, number] | [number, number, number];
+  /** spot 的照射目标点（老场景兼容；新场景用 rot） */
   target?: [number, number, number];
   distance?: number;
   decay?: number;
@@ -338,11 +351,11 @@ export interface IRLight {
   skyColor?: string | number;
   groundColor?: string | number;
   /**
-   * 只有 sun / spot 允许投影。
+   * 只有 sun / spot 允许投影。缺省 `false`。
    *
-   * 注意：`intensity:0` 的灯**仍然占着一个投影预算**（预算在 setScene 时定，改它要重编译）。
-   * 这盏灯以后还要开，就保持 `shadow:true`，关着时它的阴影贴图会被冻结，不额外花钱；
-   * 确定永不开、又没预算分给它的，写 `false`。
+   * 这是逐灯开关，运行时可用 `setLights({slots:[{slot, shadow}]})` 改。
+   * 每盏投影灯 = 每帧多一趟全场景深度渲染，没有全局预算替你截断。
+   * `intensity:0` 的灯即便 `shadow:true` 也会冻结阴影贴图，不额外花钱。
    */
   shadow?: boolean;
 }
@@ -390,7 +403,12 @@ export interface IREnv {
  * 本质是一次解析的遮挡测试：从采样点朝太阳走，看是否穿过这个矩形。
  */
 export interface IRFogAperture {
-  /** 窗口所在平面的法向轴，缺省 'z' */
+  /**
+   * 窗口所在平面的法向轴，缺省 `'y'`。
+   *
+   * 世界是 Z-up：`'x'` / `'y'` 是**墙上的窗**（u 取水平轴、v 取高度 z），
+   * `'z'` 是天窗 / 顶面开口（u = x、v = y，两个面内轴都是水平的）。
+   */
   axis?: 'x' | 'y' | 'z';
   /** 平面在该轴上的坐标 */
   at?: number;

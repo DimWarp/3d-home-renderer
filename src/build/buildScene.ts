@@ -7,7 +7,8 @@
 import {
   AmbientLight, Box3, BufferAttribute, Color, DirectionalLight, Group, HemisphereLight,
   InstancedBufferAttribute, InstancedMesh, Matrix3, Matrix4,
-  Mesh, Object3D, PointLight, RectAreaLight, SpotLight, Vector3, BufferGeometry, type Material,
+  Euler, Mesh, Object3D, PointLight, Quaternion, RectAreaLight, SpotLight, Vector3,
+  BufferGeometry, type Material,
 } from 'three';
 import { DEFAULT_MATERIAL, type NormalizedIR, type Warning } from '../ir/normalize.js';
 import type { LightType } from '../ir/types.js';
@@ -18,9 +19,10 @@ import type { BakedSurface, BakeSpec } from '../materials/surface/bake.js';
 /**
  * 一盏已建出来的灯。
  *
- * 运行时可改的只有数值（强度/颜色/位置/锥角…）；**类型与是否投影在 setScene 时定死**，
- * 因为 three 把灯的数量与类型编译进 shader 的 `NUM_*_LIGHTS`/`NUM_*_SHADOWS`，
+ * 运行时可改数值（强度/颜色/位置/锥角…）和逐灯的 `shadow`；**类型在 setScene 时定死**，
+ * 因为 three 把灯的数量与类型编译进 shader 的 `NUM_*_LIGHTS`，
  * 改它等于全场景重编译（200ms+，表现为"点一下开灯卡一下"）。
+ * 逐灯的 `shadow` 不受此限：three 在渲染时按 `castShadow` 收集阴影灯。
  * 想把灯关掉就写 `intensity: 0` —— 槽位还在，开回来只是改一个 uniform。
  */
 export interface BuiltLight {
@@ -43,7 +45,7 @@ export interface BuiltScene {
    * 灯槽表：下标与 `IR.lights.slots` 一一对齐，空槽是 `null`。
    *
    * `setLights` 靠它寻址 —— 不用"场景里第几盏灯"那种位置寻址，那会在
-   * three 自己插进来的 target 对象上错位。类型与投影意愿也记在这里（不可改，见 lights.ts）。
+   * three 自己插进来的 target 对象上错位。类型不可改；投影意愿可经 `shadow` 改（见 lights.ts）。
    */
   lights: (BuiltLight | null)[];
   /** 阴影拟合中心：太阳的位置 = 它 + 方向 × 60，`setLights({shadowFocus})` 改的就是它 */
@@ -144,7 +146,7 @@ export interface InstancedGroup {
 
 export interface TransformPatch {
   id: string;
-  /** IR 坐标（米 / Y-up）下的物件矩阵，列主序。库内部会再乘资产的 fix */
+  /** IR 坐标（米 / Z-up）下的物件矩阵，列主序。库内部会再乘资产的 fix */
   matrix: ArrayLike<number>;
 }
 
@@ -192,29 +194,72 @@ function boxUvProjection(geo: BufferGeometry, fix: Matrix4): BufferAttribute {
     p.fromBufferAttribute(pos, i).applyMatrix4(fix);
     /* 没有法线的几何（点云/脏数据）按"朝上"处理，至少能铺出一个面 */
     if (nor) nv.fromBufferAttribute(nor, i).applyMatrix3(nm).normalize();
-    else nv.set(0, 1, 0);
+    else nv.set(0, 0, 1);
     const ax = Math.abs(nv.x), ay = Math.abs(nv.y), az = Math.abs(nv.z);
     let u: number;
     let v: number;
-    if (ay >= ax && ay >= az) { u = p.x; v = p.z; }      // 朝上/下：地面
-    else if (ax >= az) { u = p.z; v = p.y; }             // 朝 x：侧墙
-    else { u = p.x; v = p.y; }                           // 朝 z：正/背墙
+    /* 世界是 Z-up：法线朝 ±z 才是"地面"，侧墙按"水平轴当 u、竖直轴当 v"，
+       于是板条永远沿水平方向铺。
+
+       **负号不是笔误**：库的世界从 Y-up 换成 Z-up 时，两个世界的对应关系是
+       (x, y, z)新 = (x, −z, y)旧。于是"地面"的 v 必须是 −y：它对应的正是旧世界里
+       那个 z。写 v = +y 会让地板的拼缝整体镜像（人字拼朝向、板条错缝都翻过来），
+       而轴向改造不该改变画面 —— 有人照着调好的地板不该因为换个坐标系就翻面。 */
+    if (az >= ax && az >= ay) { u = p.x; v = -p.y; }     // 朝上/下：地面
+    else if (ax >= ay) { u = -p.y; v = p.z; }            // 朝 x：侧墙
+    else { u = p.x; v = p.z; }                           // 朝 y：正/背墙
     out[i * 2] = u;
     out[i * 2 + 1] = v;
   }
   return new BufferAttribute(out, 2);
 }
 
-/** 方位角/仰角（度）→ 单位方向向量 */
+/**
+ * 方位角/仰角（度）→ 单位方向向量。**Z-up**：仰角沿 +Z，方位角在 XY 平面内量。
+ *
+ * 方位角 0° 指向 -Y（往屋里看）、90° 指向 +X，与"站在门口朝里看"的直觉一致。
+ */
 export function directionFromAngles(azimuthDeg: number, elevationDeg: number): Vector3 {
   const az = azimuthDeg * DEG;
   const el = elevationDeg * DEG;
   return new Vector3(
     Math.cos(el) * Math.sin(az),
+    -Math.cos(el) * Math.cos(az),
     Math.sin(el),
-    Math.cos(el) * Math.cos(az),
   ).normalize();
 }
+
+/**
+ * 聚光朝向：局部 -Z 先绕 X（rx）再绕 Y（ry），**没有 Z 滚转**。
+ * 这是编辑器里那两个角度的唯一口径：rx 抬/压，ry 左右摆；Z 轴不给转。
+ * 向量结果 = R_y(ry)·R_x(rx)·(0,0,-1)。
+ */
+export function spotDirection(rot: readonly [number, number]): Vector3 {
+  const rx = rot[0] || 0;
+  const ry = rot[1] || 0;
+  return new Vector3(
+    -Math.sin(ry) * Math.cos(rx),
+    Math.sin(rx),
+    -Math.cos(ry) * Math.cos(rx),
+  );
+}
+
+/** spotDirection 的逆：老场景只有 target 时用它换算出 [rx, ry] */
+export function spotRotFromDirection(dir: Vector3): [number, number] {
+  const d = dir.clone().normalize();
+  return [
+    Math.asin(Math.max(-1, Math.min(1, d.y))),
+    Math.atan2(-d.x, -d.z),
+  ];
+}
+
+/** 欧拉 YXZ：z=0 时正好等于 spotDirection 的那两次旋转 */
+export const spotQuaternion = (rot: readonly [number, number]): Quaternion =>
+  new Quaternion().setFromEuler(new Euler(rot[0] || 0, rot[1] || 0, 0, 'YXZ'));
+
+/** 面光三轴旋转：欧拉 YXZ，欧拉值可以从 describe().lights 原样读回来 */
+export const areaQuaternion = (rot: readonly [number, number, number]): Quaternion =>
+  new Quaternion().setFromEuler(new Euler(rot[0] || 0, rot[1] || 0, rot[2] || 0, 'YXZ'));
 
 export function buildScene(
   ir: NormalizedIR,
@@ -225,14 +270,15 @@ export function buildScene(
 
   /**
    * 物件在世界里的高度（米）。`setRender({castShadowMinHeight})` 用它判断"这个摆件配不配投影"。
-   * 几何 boundingBox 存在几何上（共享），乘上世界矩阵的 y 轴缩放即可。
+   *
+   * 世界是 Z-up，高度沿 z。包围盒整个过一遍世界矩阵再取 z 的跨度 —— 只乘"矩阵第 2 列的
+   * 长度"在资产被换轴（fix 是 90° 旋转）时会把资产的 y 跨度当成高度，算出来是错的。
    */
   const worldHeightOf = (geo: BufferGeometry, world: Matrix4): number => {
     if (!geo.boundingBox) geo.computeBoundingBox();
     const bb = geo.boundingBox;
     if (!bb || bb.isEmpty()) return 0;
-    const sy = new Vector3().setFromMatrixColumn(world, 1).length();
-    return (bb.max.y - bb.min.y) * sy;
+    return new Box3().copy(bb).applyMatrix4(world).getSize(new Vector3()).z;
   };
 
   /** UV 0~1 跨越多少米：优先用调用者声明的，缺省按包围盒最大的两个边推断 */
@@ -540,7 +586,7 @@ export function buildScene(
   const lights = new Group();
   lights.name = 'home-renderer/lights';
   let sunInfo: BuiltScene['sun'] = null;
-  const shadowFocus = new Vector3(...(ir.lights.shadowFocus ?? [0, 1, 0]));
+  const shadowFocus = new Vector3(...(ir.lights.shadowFocus ?? [0, 0, 1]));
   const lightSlots: (BuiltLight | null)[] = ir.lights.slots.map(() => null);
   /** 关着的灯：阴影贴图冻结（不投影、也不每帧花钱）；开灯时再解冻 */
   const freezeIfOff = (light: object, intensity: number): void => {
@@ -561,6 +607,10 @@ export function buildScene(
         light.position.copy(shadowFocus).addScaledVector(dir, 60);
         light.target.position.copy(shadowFocus);
         light.castShadow = slot.shadow;
+        /* three 的阴影相机用 `lookAt` 定向，up 取自 shadowCamera.up，默认是 (0,1,0)
+           —— 那是 three 自己的 Y-up 假设。世界的竖直轴是 z：太阳在正上方时
+           视线与默认 up 共线，lookAt 直接退化（影子歪掉甚至整片消失）。 */
+        light.shadow.camera.up.set(0, 0, 1);
         /* 记下"IR 想让它投影"和它自己的基准尺寸：setRender 只在两者之间做限制，
            不回写 IR。基准尺寸不同是有意的 —— 聚光照亮范围小，1024 够用。 */
         light.userData.h3dShadowWanted = slot.shadow;
@@ -575,14 +625,24 @@ export function buildScene(
         break;
       }
       case 'spot': {
-        const pos = new Vector3(...(slot.pos ?? [0, 2, 0]));
-        const tgt = new Vector3(...(slot.target ?? [pos.x, 0, pos.z]));
+        const pos = new Vector3(...(slot.pos ?? [0, 0, 2]));
+        /* 朝向由 XY 旋转量决定；老场景只写了 target 就把它换算成 rot，
+           three 内部那个 target 对象永远摆在 pos + dir 上（不是用户的控制手柄）。 */
+        const rot: [number, number] = slot.rot
+          ? [slot.rot[0], slot.rot[1]]
+          : slot.target
+            ? spotRotFromDirection(new Vector3(...slot.target).sub(pos))
+            : [0, 0];
+        const dir = spotDirection(rot);
+        const tgt = pos.clone().add(dir);
         const light = new SpotLight(
           new Color(slot.color), slot.intensity, slot.distance, slot.angle, slot.penumbra, slot.decay,
         );
         light.position.copy(pos);
+        light.quaternion.copy(spotQuaternion(rot));
         light.target.position.copy(tgt);
         light.castShadow = slot.shadow;
+        light.shadow.camera.up.set(0, 0, 1);
         light.userData.h3dShadowWanted = slot.shadow;
         light.userData.h3dShadowSize = 1024;
         light.shadow.mapSize.set(1024, 1024);
@@ -597,13 +657,18 @@ export function buildScene(
         const light = new PointLight(
           new Color(slot.color), slot.intensity, slot.distance, slot.decay,
         );
-        light.position.set(...(slot.pos ?? [0, 2, 0]));
+        light.position.set(...(slot.pos ?? [0, 0, 2]));
         lights.add(light);
         lightSlots[i] = { slot: i, type: 'point', light, dir: null, shadow: false };
         break;
       }
       case 'hemi': {
         const light = new HemisphereLight(new Color(slot.skyColor), new Color(slot.groundColor), slot.intensity);
+        /* three 的半球光**方向取自 light.position**（WebGLLights 里
+           `direction.setFromMatrixPosition(light.matrixWorld)`），而 HemisphereLight
+           构造时把 position 设成 `Object3D.DEFAULT_UP` = (0,1,0) —— 那是 three 自己的
+           Y-up 假设。世界是 Z-up，不改的话天顶永远在 +y，skyColor / groundColor 上下颠倒。 */
+        light.position.set(0, 0, 1);
         lights.add(light);
         lightSlots[i] = { slot: i, type: 'hemi', light, dir: null, shadow: false };
         break;
@@ -612,10 +677,17 @@ export function buildScene(
         /* 区域光要 LTC 查找表：表由 HomeRenderer 在 setScene 里 init（一次，全局静态数据），
            灯本身在这里建，setLights 才能按槽位寻址到它。 */
         const light = new RectAreaLight(new Color(slot.color), slot.intensity, ...(slot.size ?? [1, 1]));
-        if (slot.matrix) {
+        if (slot.rot) {
+          /* 新建的灯：位置与三轴角度是编辑器直接改的那一套 */
+          if (slot.pos) light.position.set(...slot.pos);
+          light.quaternion.copy(areaQuaternion([slot.rot[0], slot.rot[1], slot.rot[2]]));
+        } else if (slot.matrix) {
+          /* 老场景：matrix 里带着位置和朝向，仍然原样认 */
           const m = new Matrix4().fromArray(slot.matrix);
           light.position.setFromMatrixPosition(m);
           light.quaternion.setFromRotationMatrix(m);
+        } else if (slot.pos) {
+          light.position.set(...slot.pos);
         }
         lights.add(light);
         lightSlots[i] = { slot: i, type: 'area', light, dir: null, shadow: false };

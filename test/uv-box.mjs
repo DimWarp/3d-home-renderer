@@ -78,7 +78,7 @@ function cabinet() {
 const norm = (uv) => normalizeIR({
   version: 1,
   assets: {
-    cab: { geometry: cabinet(), slots: 2, uv },
+    cab: { geometry: cabinet(), slots: 2, uv, up: 'y' },
   },
   materials: {
     oak: {
@@ -108,7 +108,8 @@ test('uv:box → 生成米制 uv1，长度等于投影的那两个轴', () => {
     uMin = Math.min(uMin, uv1.getX(i)); uMax = Math.max(uMax, uv1.getX(i));
     vMin = Math.min(vMin, uv1.getY(i)); vMax = Math.max(vMax, uv1.getY(i));
   }
-  /* 六个面覆盖 X∈[-1.2,1.2]、Y∈[0,1.8]、Z∈[-0.3,0.3]，
+  /* 柜子按 glTF 的 Y-up 建模（2.4×1.8×0.6），声明 up:'y' 后进 Z-up 世界：
+     X∈[-1.2,1.2]、Y∈[-0.3,0.3]（进深）、Z∈[0,1.8]（高度）。
      盒式投影的 uv 分量必然落在这些米制范围里（不是 0~1） */
   assert.ok(Math.abs(uMax - uMin) > 1.5, `uv1 的 u 跨度只有 ${(uMax - uMin).toFixed(3)}，不像米制`);
   assert.ok(Math.abs(vMax - vMin) > 1.5, `uv1 的 v 跨度只有 ${(vMax - vMin).toFixed(3)}，不像米制`);

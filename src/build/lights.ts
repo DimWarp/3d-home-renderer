@@ -13,9 +13,12 @@
  * 由调用者在同一次操作里各自发一条。库不猜"哪盏灯属于哪个桌子上的台灯"。
  */
 import {
-  Color, DirectionalLight, PointLight, SpotLight, Vector3,
+  Color, DirectionalLight, PointLight, RectAreaLight, SpotLight, Vector3,
 } from 'three';
-import { directionFromAngles, type BuiltLight, type BuiltScene } from './buildScene.js';
+import {
+  areaQuaternion, directionFromAngles, spotDirection, spotQuaternion,
+  type BuiltLight, type BuiltScene,
+} from './buildScene.js';
 import type { Warning } from '../ir/normalize.js';
 
 /** 单个灯槽的增量修改。字段缺省 = 不改 */
@@ -27,16 +30,23 @@ export interface LightSlotPatch {
   color?: string | number;
   /** sun：方位角/仰角（度）。方向改了，太阳的位置会跟着重算 */
   dir?: [number, number];
-  /** point / spot / area：世界坐标（米，Y-up） */
+  /** point / spot / area：世界坐标（米，Z-up） */
   pos?: [number, number, number];
-  /** spot：照射目标点 */
-  target?: [number, number, number];
+  /**
+   * 朝向（弧度）。spot = [rx, ry]（局部 -Z 转向，无 Z 滚转），
+   * area = [rx, ry, rz]（三轴，欧拉 YXZ）。spot 的 target 由它派生，不再是控制手柄。
+   */
+  rot?: [number, number] | [number, number, number];
+  /** area：宽高（米） */
+  size?: [number, number];
   distance?: number;
   decay?: number;
   /** spot：锥角（弧度，上限 π/2） */
   angle?: number;
   /** spot：半影 0~1 */
   penumbra?: number;
+  /** sun / spot：这盏灯要不要投影子（逐灯开关，等价于 IR 里的 `shadow`） */
+  shadow?: boolean;
 }
 
 export interface LightsPatch {
@@ -50,16 +60,19 @@ type WarnFn = (w: Warning) => void;
 const push = (warn: WarnFn, code: string, path: string, message: string) =>
   warn({ code, path, message });
 
-/** 类型与投影不可运行时改：说清楚原因，别让调用者以为是参数写错了 */
-const FIXED_FIELDS = new Set(['type', 'shadow', 'visible', 'castShadow']);
+/** 类型不可运行时改；`castShadow` 是 three 的原始字段，统一走 `shadow` */
+const FIXED_FIELDS = new Set(['type', 'visible', 'castShadow']);
 
 /** 每种类型认哪些字段。写错了给"这个类型没有这项"，而不是静默忽略。
-    也是 `describe().lights[].fields` 的来源：UI 不该自己抄第二份表。 */
+    也是 `describe().lights[].fields` 的来源：UI 不该自己抄第二份表。
+
+    `shadow` 只有 sun/spot 有：点光阴影是 cube map（6 遍），area/hemi 在 three 里
+    根本不投影。打开代价是每盏多一趟全场景深度渲染，没有全局预算替用户做选择。 */
 export const LIGHT_FIELDS: Record<BuiltLight['type'], ReadonlySet<string>> = {
-  sun: new Set(['intensity', 'color', 'dir']),
-  spot: new Set(['intensity', 'color', 'pos', 'target', 'distance', 'decay', 'angle', 'penumbra']),
+  sun: new Set(['intensity', 'color', 'dir', 'shadow']),
+  spot: new Set(['intensity', 'color', 'pos', 'rot', 'distance', 'decay', 'angle', 'penumbra', 'shadow']),
   point: new Set(['intensity', 'color', 'pos', 'distance', 'decay']),
-  area: new Set(['intensity', 'color', 'pos']),
+  area: new Set(['intensity', 'color', 'pos', 'size', 'rot']),
   hemi: new Set(['intensity', 'color']),
 };
 
@@ -76,6 +89,10 @@ export const LIGHT_RANGES = {
   decay: [0, 4, 0.01],
   angle: [0.05, Math.PI / 2, 0.005],
   penumbra: [0, 1, 0.01],
+  /** 面光宽高（米）：0 不是合法矩形 */
+  size: [0.05, 20, 0.05],
+  /** 旋转量（弧度）：编辑器按度数显示，Z-up 无滚转的聚光只给前两项 */
+  rot: [-Math.PI, Math.PI, Math.PI / 180],
 } as const;
 
 const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
@@ -105,7 +122,7 @@ export function applyLights(built: BuiltScene | null, patch: LightsPatch, warn: 
   const focus = patch.shadowFocus;
   if (focus !== undefined) {
     if (focus === null) {
-      built.shadowFocus.set(0, 1, 0);
+      built.shadowFocus.set(0, 0, 1);
     } else if (isVec3(focus)) {
       built.shadowFocus.set(focus[0], focus[1], focus[2]);
     } else {
@@ -141,7 +158,7 @@ export function applyLights(built: BuiltScene | null, patch: LightsPatch, warn: 
       if (key === 'slot') continue;
       if (FIXED_FIELDS.has(key)) {
         push(emit, 'LIGHT_FIXED_AT_SCENE', `${path}.${key}`,
-          '灯的类型与投影在 setScene 时定死（改它会全场景重编译）；关灯请用 intensity: 0');
+          '灯的类型在 setScene 时定死（改它会全场景重编译）；投影走 shadow，关灯用 intensity: 0');
         continue;
       }
       if (!FIELDS[entry.type].has(key)) {
@@ -190,20 +207,50 @@ export function applyLights(built: BuiltScene | null, patch: LightsPatch, warn: 
       } else if (!isVec3(p.pos)) {
         push(emit, 'LIGHT_BAD_VALUE', `${path}.pos`, 'pos 要 [x, y, z]');
       } else {
+        /* 聚光挪位置时把派生 target 一起挪：方向只由 rot 决定，拖灯不该顺手改朝向 */
+        const dir = entry.type === 'spot'
+          ? new Vector3(0, 0, -1).applyQuaternion(light.quaternion)
+          : null;
         (light as PointLight).position.set(p.pos[0], p.pos[1], p.pos[2]);
+        if (dir) {
+          (light as SpotLight).target.position.set(
+            p.pos[0] + dir.x, p.pos[1] + dir.y, p.pos[2] + dir.z,
+          );
+          (light as SpotLight).target.updateMatrixWorld();
+        }
         moved = true;
       }
     }
 
-    if (p.target !== undefined) {
-      if (entry.type !== 'spot') {
-        push(emit, 'LIGHT_FIELD_UNSUPPORTED', `${path}.target`, '只有 spot 有照射目标点');
-      } else if (!isVec3(p.target)) {
-        push(emit, 'LIGHT_BAD_VALUE', `${path}.target`, 'target 要 [x, y, z]');
-      } else {
-        (light as SpotLight).target.position.set(p.target[0], p.target[1], p.target[2]);
-        (light as SpotLight).target.updateMatrixWorld();
+    if (p.rot !== undefined) {
+      if (entry.type !== 'spot' && entry.type !== 'area') {
+        push(emit, 'LIGHT_FIELD_UNSUPPORTED', `${path}.rot`, '只有 spot / area 有旋转角度');
+      } else if (entry.type === 'spot' && !isVec2(p.rot)) {
+        push(emit, 'LIGHT_BAD_VALUE', `${path}.rot`, 'spot 的 rot 要 [rx, ry]（弧度，没有 Z）');
+      } else if (entry.type === 'area' && !isVec3(p.rot)) {
+        push(emit, 'LIGHT_BAD_VALUE', `${path}.rot`, 'area 的 rot 要 [rx, ry, rz]（弧度）');
+      } else if (entry.type === 'spot') {
+        const r = p.rot as [number, number];
+        light.quaternion.copy(spotQuaternion(r));
+        const dir = spotDirection(r);
+        const sl = light as SpotLight;
+        sl.target.position.set(sl.position.x + dir.x, sl.position.y + dir.y, sl.position.z + dir.z);
+        sl.target.updateMatrixWorld();
         moved = true;
+      } else {
+        light.quaternion.copy(areaQuaternion(p.rot as [number, number, number]));
+      }
+    }
+
+    if (p.size !== undefined) {
+      if (entry.type !== 'area') {
+        push(emit, 'LIGHT_FIELD_UNSUPPORTED', `${path}.size`, '只有 area 有宽高');
+      } else if (!isVec2(p.size) || p.size[0] <= 0 || p.size[1] <= 0) {
+        push(emit, 'LIGHT_BAD_VALUE', `${path}.size`, 'size 要两个正数（米）');
+      } else {
+        const sl = light as RectAreaLight;
+        sl.width = p.size[0];
+        sl.height = p.size[1];
       }
     }
 
@@ -250,6 +297,30 @@ export function applyLights(built: BuiltScene | null, patch: LightsPatch, warn: 
       }
     }
 
+    if (p.shadow !== undefined) {
+      if (entry.type !== 'sun' && entry.type !== 'spot') {
+        /* 上面的字段白名单已经给了 LIGHT_FIELD_UNSUPPORTED，这里不重复报一条 */
+      } else if (typeof p.shadow !== 'boolean') {
+        push(emit, 'LIGHT_BAD_VALUE', `${path}.shadow`, 'shadow 要 true / false');
+      } else {
+        /* 改 castShadow 会改 shader 的 NUM_*_SHADOWS —— 但 three 是在渲染时按
+           light.castShadow 收集阴影灯并重编译，不是 setScene 时定死。
+           这里同步三处：three 灯对象、BuiltLight 的镜像、userData 的"投影意愿"
+           （setRender 的 #applyQuality 会按它重贴尺寸，不能让它把开关改回去）。 */
+        const shadowLight = light as DirectionalLight & SpotLight;
+        entry.shadow = p.shadow;
+        shadowLight.userData.h3dShadowWanted = p.shadow;
+        shadowLight.castShadow = p.shadow;
+        const sm = shadowLight.shadow;
+        if (sm) {
+          /* 关灯时贴图本来就该冻住：强度为 0 的灯不需要影子 */
+          sm.autoUpdate = p.shadow && shadowLight.intensity > 0;
+          sm.needsUpdate = sm.autoUpdate;
+        }
+        built.shadowDirty = true;
+      }
+    }
+
     if (moved) markShadowDirty(entry, built);
   }
 
@@ -286,7 +357,7 @@ function writeIntensity(entry: BuiltLight, value: number, built: BuiltScene): vo
  */
 function placeSun(entry: BuiltLight, built: BuiltScene): void {
   const light = entry.light as DirectionalLight;
-  const dir = entry.dir ?? new Vector3(0, 1, 0);
+  const dir = entry.dir ?? new Vector3(0, 0, 1);
   const dist = light.position.distanceTo(light.target.position) || 60;
   light.position.copy(built.shadowFocus).addScaledVector(dir, dist);
   light.target.position.copy(built.shadowFocus);

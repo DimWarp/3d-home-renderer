@@ -225,9 +225,15 @@ function attachDepth(rt: { depthTexture: DepthTexture | null }, w: number, h: nu
   rt.depthTexture = dt;
 }
 
-/** 窗口平面 → (法向, 面内两轴)。u/v 轴序与 IR 文档一致 */
+/**
+ * 窗口平面 → (法向, 面内两轴)。u/v 轴序与 IR 文档一致。
+ *
+ * 世界是 Z-up：**墙上的窗**（axis 为 x 或 y）u 取水平轴、v 取竖直轴 z，
+ * 于是 `aperture.rect = [uMin, vMin, uMax, vMax]` 就是"水平范围 + 高度范围"；
+ * **天窗 / 顶面开口**（axis 为 z）两个面内轴都是水平的，u = x、v = y。
+ */
 function apertureAxes(axis: 'x' | 'y' | 'z'): [Vector3, Vector3, Vector3] {
-  if (axis === 'x') return [new Vector3(1, 0, 0), new Vector3(0, 0, 1), new Vector3(0, 1, 0)];
+  if (axis === 'x') return [new Vector3(1, 0, 0), new Vector3(0, 1, 0), new Vector3(0, 0, 1)];
   if (axis === 'y') return [new Vector3(0, 1, 0), new Vector3(1, 0, 0), new Vector3(0, 0, 1)];
   return [new Vector3(0, 0, 1), new Vector3(1, 0, 0), new Vector3(0, 1, 0)];
 }

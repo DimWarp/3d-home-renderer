@@ -42,16 +42,23 @@ test('setTransforms 只写矩阵：mesh.matrix = item.matrix × asset.fix', () =
   assert.equal(built.objects.size, 1, '变换通道不能增删物件');
 });
 
-test('Z-up 资产的 fix 仍然参与：变换不会丢掉单位/轴向修正', () => {
-  const built = builtFor('z');
+test('Y-up 资产的 fix 仍然参与：变换不会丢掉单位/轴向修正', () => {
+  const built = builtFor('y');
   applyTransforms(built, [{ id: 'c1', matrix: identity() }]);
   const expected = new Matrix4().fromArray(identity()).multiply(built.fixes.get('c1'));
   assert.deepEqual(built.objects.get('c1').matrix.toArray(), expected.toArray());
   assert.notDeepEqual(built.objects.get('c1').matrix.toArray(), identity());
 });
 
+test('Z-up 资产不换轴：fix 只剩缩放（这里是单位阵）', () => {
+  const built = builtFor('z');
+  assert.deepEqual(built.fixes.get('c1').toArray(), identity());
+  applyTransforms(built, [{ id: 'c1', matrix: identity() }]);
+  assert.deepEqual(built.objects.get('c1').matrix.toArray(), identity());
+});
+
 test('坏 id / 坏矩阵只写 warning，不抛异常、不影响其他物件', () => {
-  const built = builtFor();
+  const built = builtFor('z');
   const warnings = applyTransforms(built, [
     { id: 'missing', matrix: identity() },
     { id: 'c1', matrix: [1, 2, 3] },

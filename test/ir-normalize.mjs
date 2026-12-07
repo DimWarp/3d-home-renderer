@@ -31,7 +31,7 @@ test('最小合法 IR：无告警，默认值齐全', () => {
 
   assert.deepEqual(warnings, []);
   assert.equal(ir.units, 'm');
-  assert.equal(ir.up, 'y');
+  assert.equal(ir.up, 'z');
   assert.equal(ir.items.length, 1);
   assert.equal(ir.items[0].dynamic, true);
   assert.deepEqual(
@@ -82,13 +82,15 @@ test('资产级单位覆盖：与场景不一致时换算并告警', () => {
   assert.ok(codes({ warnings }).includes('ASSET_UNIT_OVERRIDE'));
 });
 
-test('Z-up → Y-up：局部修正矩阵把 (0,0,1) 转到 (0,1,0)', () => {
-  const f = localFixMatrix(1, 'z');
+test('Y-up → Z-up：局部修正矩阵把 (0,1,0) 转到 (0,0,1)', () => {
+  const f = localFixMatrix(1, 'y');
   const apply = (m, v) => [0, 1, 2].map(i => m[i] * v[0] + m[4 + i] * v[1] + m[8 + i] * v[2]);
 
-  assert.deepEqual(apply(f, [0, 0, 1]), [0, 1, 0]);
-  assert.deepEqual(apply(f, [0, 1, 0]), [0, 0, -1]);
-  assert.deepEqual(localFixMatrix(2, 'y').slice(0, 3), [2, 0, 0]);
+  assert.deepEqual(apply(f, [0, 1, 0]), [0, 0, 1], 'glTF 的 +Y 是高度，要变成世界的 +Z');
+  assert.deepEqual(apply(f, [0, 0, 1]), [0, -1, 0], 'glTF 的 +Z 朝观众，变成世界的 -Y（进深）');
+  /* Z-up 源文件不换轴，只缩放 */
+  assert.deepEqual(localFixMatrix(2, 'z').slice(0, 3), [2, 0, 0]);
+  assert.deepEqual(localFixMatrix(2, 'z'), [2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1]);
 });
 
 test('坏数据不抛异常：缺矩阵 / 未知资产 / 未知材质 / 重复 id', () => {

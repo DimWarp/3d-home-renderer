@@ -367,9 +367,27 @@ export interface ImagingTarget {
     backgroundIntensity: number;
     backgroundBlurriness: number;
     environmentIntensity: number;
-    environmentRotation: { set(x: number, y: number, z: number): void };
+    environmentRotation: { set(x: number, y: number, z: number): void; order: string };
+    backgroundRotation: { set(x: number, y: number, z: number): void; order: string };
   };
 }
+
+/**
+ * 世界 Z-up → 等距柱状贴图 Y-up 的补偿角。
+ *
+ * three 的环境图 / 天空是等距柱状图，采样写死 `v = asin(dir.y)/π + 0.5` —— 贴图空间
+ * 的天顶在 **+Y**。库的世界天顶在 +Z，所以必须给 `scene.environmentRotation` /
+ * `scene.backgroundRotation` 一个把 (0,0,1) 转到 (0,1,0) 的旋转，否则窗外是倒的、
+ * 金属上反射的那扇窗也是倒的。
+ *
+ * three 内部把它做成 `uniform = transpose(makeRotationFromEuler(E))`（见
+ * WebGLMaterials / WebGLBackground），所以 `E` 是"贴图空间 → 世界"的旋转：
+ * `E = (π/2, 0, θ)`、order `'ZYX'` 时 `R(E) = Rz(θ)·Rx(π/2)`，转置后正好是
+ * `Rx(−π/2)·Rz(−θ)`：先把世界方向绕竖直轴反向转 θ（等价于环境图正转 θ），
+ * 再把 +Z 压成 +Y。**order 必须是 'ZYX'** —— 默认的 'XYZ' 复合出来的不是这个矩阵。
+ * `test/imaging.mjs` 用 three 的真实矩阵钉住了这条。
+ */
+export const ENV_UP_COMPENSATION = Math.PI / 2;
 
 /**
  * 写进 three。
@@ -387,7 +405,11 @@ export function writeImaging(
   target.renderer.toneMappingExposure = state.exposure;
 
   target.scene.environmentIntensity = state.environmentIntensity;
-  target.scene.environmentRotation.set(0, state.environmentRotation, 0);
+  /* 先定 order 再 set：`Euler.set` 不改 order，而补偿角依赖 'ZYX' 的复合次序 */
+  target.scene.environmentRotation.order = 'ZYX';
+  target.scene.environmentRotation.set(ENV_UP_COMPENSATION, 0, state.environmentRotation);
+  target.scene.backgroundRotation.order = 'ZYX';
+  target.scene.backgroundRotation.set(ENV_UP_COMPENSATION, 0, state.environmentRotation);
 
   if (bgTexture) {
     target.scene.background = bgTexture;

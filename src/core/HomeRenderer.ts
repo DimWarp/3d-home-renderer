@@ -1,6 +1,6 @@
 import {
-  ACESFilmicToneMapping, Box3, Color, DirectionalLight, Group, InstancedMesh, Matrix4, Mesh,
-  PCFShadowMap, PMREMGenerator, SRGBColorSpace, Scene, SpotLight, Vector3, VSMShadowMap,
+  ACESFilmicToneMapping, Box3, Color, DirectionalLight, Euler, Group, InstancedMesh, Matrix4, Mesh,
+  PCFShadowMap, PMREMGenerator, Quaternion, SRGBColorSpace, Scene, SpotLight, Vector3, VSMShadowMap,
   WebGLRenderer, type Camera, type Light, type Object3D, type Texture,
 } from 'three';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
@@ -32,7 +32,7 @@ export type RenderTarget = HTMLCanvasElement | { canvas: HTMLCanvasElement; rend
 export interface HomeRendererOptions {
   /** IR 声明的单位。库内部统一米，只在入口换算一次 */
   units?: 'm' | 'mm' | 'cm';
-  /** IR 声明的上方向。库内部统一 Y-up，只在入口换算一次 */
+  /** IR 声明的上方向。库的世界一律 Z-up，只在入口换算一次 */
   up?: 'y' | 'z';
   /** 管线参数覆盖，缺的沿用 DEFAULT_PIPELINE */
   pipeline?: Partial<PipelineParams>;
@@ -168,7 +168,7 @@ export class HomeRenderer {
       throw new TypeError('HomeRenderer: 需要一个 canvas 或 { canvas, renderer }');
     }
     this.#target = target;
-    this.#options = { units: options.units ?? 'm', up: options.up ?? 'y' };
+    this.#options = { units: options.units ?? 'm', up: options.up ?? 'z' };
     this.#pipelineParams = { ...DEFAULT_PIPELINE, ...(options.pipeline ?? {}) };
     const q = splitQuality(options.quality ?? {});
     this.#quality = { ...DEFAULT_QUALITY, ...q.quality };
@@ -272,7 +272,7 @@ export class HomeRenderer {
   }
 
   /**
-   * 灯槽的当前值（库坐标：米 / Y-up；锥角与方位仰角都是弧度/度，见 `LightSlotPatch`）。
+   * 灯槽的当前值（库坐标：米 / Z-up；锥角与方位仰角都是弧度/度，见 `LightSlotPatch`）。
    *
    * 为什么要从库读：`setLights` 之后调用者手里的初始值已经不是画面上那盏灯了
    * （mood 一类的驱动每帧都在改）。这里读的是 three 对象本身，所见即所得。
@@ -284,7 +284,9 @@ export class HomeRenderer {
       if (!e) return null;
       const l = e.light as unknown as {
         intensity: number; color: Color;
-        position: Vector3; distance?: number; decay?: number;
+        position: Vector3; quaternion: Quaternion;
+        distance?: number; decay?: number;
+        width?: number; height?: number;
         angle?: number; penumbra?: number;
         target?: { position: Vector3 };
       };
@@ -292,29 +294,42 @@ export class HomeRenderer {
       const value: DescribeLight['value'] = {
           intensity: l.intensity,
           color: `#${l.color.getHexString()}`,
+          shadow: e.shadow,
         };
       if (e.type === 'point' || e.type === 'spot' || e.type === 'area') value.pos = pos();
+      /* 朝向从 three 的 quaternion 读回来（原样是 setLights 写进去的那套），
+         归一化到 −π..π 免得连续拖过 180° 后数字框里出现 10π 这种读数。 */
+      const wrap = (v: number) => Math.atan2(Math.sin(v), Math.cos(v));
+      const euler = new Euler().setFromQuaternion(l.quaternion, 'YXZ');
       if (e.type === 'spot') {
-        const t = l.target?.position ?? new Vector3();
-        value.target = [t.x, t.y, t.z];
+        value.rot = [wrap(euler.x), wrap(euler.y)];
         value.distance = l.distance ?? 0;
         value.decay = l.decay ?? 2;
         value.angle = l.angle ?? Math.PI / 6;
         value.penumbra = l.penumbra ?? 0;
+      }
+      if (e.type === 'area') {
+        value.size = [l.width ?? 1, l.height ?? 1];
+        value.rot = [wrap(euler.x), wrap(euler.y), wrap(euler.z)];
       }
       if (e.type === 'point') {
         value.distance = l.distance ?? 0;
         value.decay = l.decay ?? 2;
       }
       if (e.type === 'sun') {
-        /* 方向 → 方位角/仰角（度），与 `LightSlotPatch.dir` 同口径 */
-        const d = e.dir ?? new Vector3(0, 1, 0);
+        /* 方向 → 方位角/仰角（度），与 `LightSlotPatch.dir` 同口径。
+           `directionFromAngles` 的逆：方位角 atan2(x, −y)，仰角 asin(z)（Z-up）。 */
+        const d = e.dir ?? new Vector3(0, 0, 1);
         value.dir = [
-          (Math.atan2(d.x, d.z) * 180) / Math.PI,
-          (Math.asin(Math.max(-1, Math.min(1, d.y))) * 180) / Math.PI,
+          (Math.atan2(d.x, -d.y) * 180) / Math.PI,
+          (Math.asin(Math.max(-1, Math.min(1, d.z))) * 180) / Math.PI,
         ];
       }
-      return { slot: e.slot, type: e.type, castShadow: e.shadow, value };
+      return {
+        slot: e.slot, type: e.type,
+        castShadow: (e.light as { castShadow?: boolean }).castShadow === true,
+        value,
+      };
     }));
   }
 
@@ -417,8 +432,9 @@ export class HomeRenderer {
    * 效果与"少一盏灯"完全一样，同样触发全场景重编译。零强度的灯还会把阴影贴图冻住，
    * 它不投影，也不该每帧再画一遍。
    *
-   * **不能改的**：灯的数量、`type`、`shadow` —— three 把它们编译进 shader 的
-   * `NUM_*_LIGHTS` / `NUM_*_SHADOWS`。要换类型只能重新 `setScene`。
+   * **不能改的**：灯的数量与 `type` —— three 把它们编译进 shader 的
+   * `NUM_*_LIGHTS`。要换类型只能重新 `setScene`。
+   * `shadow`（逐灯投影）可以运行时改：three 在渲染时按 `castShadow` 收集阴影灯。
    *
    * 库不认识"灯具"：灯罩发亮（材质自发光）、真正照亮场景（这里）、灯的世界位置
    * （调用者从模型矩阵算）是三件独立的事，在调用者的"开灯"操作里各发一条即可。
@@ -483,7 +499,7 @@ export class HomeRenderer {
   /**
    * 高频变换通道：只改已有物件的矩阵，不重建场景、不重编译材质。
    *
-   * 矩阵用 IR 坐标（米 / Y-up），列主序；库内部会乘回资产的 units/up 修正。
+   * 矩阵用 IR 坐标（米 / Z-up），列主序；库内部会乘回资产的 units/up 修正。
    * 未知 id / 坏矩阵只写 warnings，不抛异常——拖动时调用者可能拿着过期 id。
    */
   setTransforms(patches: readonly TransformPatch[]): readonly Warning[] {
@@ -984,18 +1000,13 @@ export class HomeRenderer {
     const root = this.#built?.root;
     if (!root) return;
 
-    /* ── 灯：预算 + 贴图尺寸 ── */
-    let budget = q.shadowLights;
+    /* ── 灯：逐灯投影开关 + 贴图尺寸 ──
+       没有全局预算：是否投影由每盏灯的 `shadow`（setLights 可改）决定，
+       这里只负责让贴图尺寸/频率跟着画质档位走。 */
     root.traverse((o) => {
       if (!isShadowLight(o)) return;
       const l = o;
-      if (l.userData.h3dShadowWanted !== true) {
-        /* IR 没让它投影：无论预算多少都不该开 */
-        l.castShadow = false;
-        return;
-      }
-      const on = budget > 0;
-      if (on) budget--;
+      const on = l.userData.h3dShadowWanted === true;
       l.castShadow = on;
       if (!on) return;
       /* 方向光的影子铺满整个场景，尺寸就是调用者要的那个值（升降都生效）；
@@ -1022,7 +1033,7 @@ export class HomeRenderer {
 
     /* ── 物件：IR 想让它投影、材质又没否决，就投。
        不做"高度/距离门槛"：家装场景没有远景，把远处的墙和天花板排除掉省不了多少，
-       却会让"远墙没影子"这种问题变成调参问题。要省就关整节（shadowLights=0）。 ── */
+       却会让"远墙没影子"这种问题变成调参问题。要省就把那几盏灯的 shadow 关掉。 ── */
     root.traverse((o) => {
       if (!isDrawableMesh(o)) return;
       const mesh = o;

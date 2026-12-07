@@ -4,7 +4,7 @@
  * 三条纪律：
  *   1. **不抛异常**。生产环境里调用者的数据脏是常态，坏数据降级 + 写 warnings，
  *      绝不让整个场景白屏。
- *   2. **只做一次换算**。单位与轴向在这里转掉，之后全库只见"米 + Y-up"。
+ *   2. **只做一次换算**。单位与轴向在这里转掉，之后全库只见"米 + Z-up"。
  *   3. **幂等**。同一份 IR 归一化两次结果相同，方便调用者反复 setScene。
  */
 import type { AnimationClip, Object3D } from 'three';
@@ -34,7 +34,7 @@ export interface NormalizedClip {
 
 export interface NormalizedAsset {
   geometry: IRAsset['geometry'];
-  /** 几何 → 米 + Y-up 的局部修正矩阵（列主序），构建时乘在 item 矩阵右侧 */
+  /** 几何 → 米 + Z-up 的局部修正矩阵（列主序），构建时乘在 item 矩阵右侧 */
   fix: number[];
   unitScale: number;
   up: UpAxis;
@@ -198,6 +198,8 @@ export interface NormalizedLight {
   matrix: number[] | null;
   size: [number, number] | null;
   pos: [number, number, number] | null;
+  /** spot = [rx, ry]，area = [rx, ry, rz]，弧度；老场景没给时为 null */
+  rot: [number, number, number] | null;
   target: [number, number, number] | null;
   distance: number;
   decay: number;
@@ -280,15 +282,23 @@ const parseUvMode = (
 };
 const clamp01 = (v: number): number => (v < 0 ? 0 : v > 1 ? 1 : v);
 
-/** 单位 + 上方向 → 局部修正矩阵（列主序，与 three 的 Matrix4.elements 一致） */
+/**
+ * 单位 + 上方向 → 局部修正矩阵（列主序，与 three 的 Matrix4.elements 一致）
+ *
+ * 库的世界是 **Z-up**（家装 / 建筑那一派的约定：XY 是地面，Z 是高度）。
+ * `up` 说的是**资产自己的源文件**用哪套轴向：
+ * - `'z'`（缺省）：源文件已经是 Z-up，只需要缩放。
+ * - `'y'`：glTF / FBX / OBJ 那一派（Y-up），绕 X 轴 +90° 转进 Z-up 世界，
+ *   使 (0,1,0) → (0,0,1)、(0,0,1) → (0,-1,0)。
+ *   **GLB 必须显式写 `up:'y'`** —— 那是 glTF 规范写死的轴向，不是库的缺省。
+ */
 export function localFixMatrix(unitScale: number, up: UpAxis): number[] {
   const s = unitScale;
-  // Z-up → Y-up：绕 X 轴 -90°，使 (0,0,1) → (0,1,0)
-  if (up === 'z') {
+  if (up === 'y') {
     return [
       s, 0, 0, 0,
-      0, 0, -s, 0,
-      0, s, 0, 0,
+      0, 0, s, 0,
+      0, -s, 0, 0,
       0, 0, 0, 1,
     ];
   }
@@ -589,9 +599,9 @@ export function normalizeIR(ir: IR): { ir: NormalizedIR; warnings: Warning[] } {
   if (!isObj(ir)) throw new TypeError('normalizeIR: ir 必须是一个对象');
 
   const units: LengthUnit = ir.units === 'mm' || ir.units === 'cm' ? ir.units : 'm';
-  const up: UpAxis = ir.up === 'z' ? 'z' : 'y';
+  const up: UpAxis = ir.up === 'y' ? 'y' : 'z';
   if (ir.units && !(ir.units in UNIT_SCALE)) warn('IR_UNITS_UNKNOWN', 'units', `未知单位 ${String(ir.units)}，按米处理`);
-  if (ir.up && ir.up !== 'y' && ir.up !== 'z') warn('IR_UP_UNKNOWN', 'up', `未知上方向 ${String(ir.up)}，按 Y-up 处理`);
+  if (ir.up && ir.up !== 'y' && ir.up !== 'z') warn('IR_UP_UNKNOWN', 'up', `未知上方向 ${String(ir.up)}，按 Z-up 处理`);
 
   /* ── 贴图（原样托管，所有权在 setScene 时移交） ─────────
      先于材质处理：材质要按 id 查到贴图，查不到就降级并告警。 */
@@ -828,6 +838,10 @@ export function normalizeIR(ir: IR): { ir: NormalizedIR; warnings: Warning[] } {
       matrix: Array.isArray(raw.matrix) || ArrayBuffer.isView(raw.matrix) ? Array.from(raw.matrix as ArrayLike<number>) : null,
       size: num2(raw.size),
       pos: num3(raw.pos),
+      rot: num3(raw.rot) ?? (() => {
+        const r2 = num2(raw.rot);
+        return r2 ? [r2[0], r2[1], 0] as [number, number, number] : null;
+      })(),
       target: num3(raw.target),
       distance: num(raw.distance, 0),
       decay: num(raw.decay, 2),
@@ -838,7 +852,10 @@ export function normalizeIR(ir: IR): { ir: NormalizedIR; warnings: Warning[] } {
       groundColor: typeof raw.groundColor === 'string' || typeof raw.groundColor === 'number' ? raw.groundColor : '#444444',
     });
   }
-  if (shadowCount > 2) warn('LIGHTS_SHADOW_BUDGET', 'lights.slots', `投影灯 ${shadowCount} 盏，预算上限 2`);
+  /* 只提醒代价，不截断：投影开关是逐灯的，调用者可以自己权衡要不要为第三盏灯
+     多花一趟全场景深度渲染。 */
+  if (shadowCount > 2) warn('LIGHTS_SHADOW_BUDGET', 'lights.slots',
+    `投影灯 ${shadowCount} 盏，每盏 = 每帧一趟全场景深度渲染，建议不超过 2`);
   if (slots.length > 8) warn('LIGHTS_TOO_MANY', 'lights.slots', `灯槽 ${slots.length} 个，建议不超过 8`);
 
   const env = isObj(ir.env) ? ir.env : {};
@@ -861,7 +878,9 @@ export function normalizeIR(ir: IR): { ir: NormalizedIR; warnings: Warning[] } {
 
   const apRaw = isObj(fogRaw.aperture) ? fogRaw.aperture : null;
   const apRect = apRaw ? num4(apRaw.rect) : null;
-  const apAxis = apRaw && (apRaw.axis === 'x' || apRaw.axis === 'y' || apRaw.axis === 'z') ? apRaw.axis : 'z';
+  /* 缺省 'y'：世界是 Z-up，'y' 是进深轴 —— 缺省给的就是"最里那面墙上的窗"。
+     （Y-up 时代缺省是 'z'，那正是同一个物理平面：两个世界的关系是 z旧 = −y新。） */
+  const apAxis = apRaw && (apRaw.axis === 'x' || apRaw.axis === 'y' || apRaw.axis === 'z') ? apRaw.axis : 'y';
   let fogAperture: NormalizedFog['aperture'] = null;
   if (apRaw && apRect) {
     fogAperture = {

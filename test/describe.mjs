@@ -165,7 +165,7 @@ test('sections：总开关必须指向本节里的参数，off 值要能真的�
   }
 });
 
-test('sections：开关落地 —— 关 AO 写强度 0、关阴影写预算 0、关辉光写 bloomOn', () => {
+test('sections：开关落地 —— 关 AO 写强度 0、关辉光写 bloomOn；阴影没有总开关', () => {
   const d = describeMod.describeRenderer();
   const get = (k) => d.params.find(p => p.key === k).def;
   const off = (secKey) => d.sections.find(s => s.key === secKey).toggle;
@@ -174,8 +174,9 @@ test('sections：开关落地 —— 关 AO 写强度 0、关阴影写预算 0�
   /* 用默认值确认"开"的判据：不是 off 就是开 */
   assert.notEqual(set('ao'), off('ao').off);
   assert.equal(typeof set('bloom'), 'boolean');
-  assert.notEqual(set('shadow'), off('shadow').off);
-  /* 关掉后的值本身必须是"真的关"：AO 强度 0 摘 pass，阴影预算 0 关掉所有灯 */
+  /* 关掉后的值本身必须是"真的关"：AO 强度 0 摘 pass */
   assert.equal(off('ao').off, 0);
-  assert.equal(off('shadow').off, 0);
+  /* 阴影改成逐灯开关后，渲染参数里不再有全局预算，也没有整节总开关 */
+  assert.equal(off('shadow'), undefined);
+  assert.equal(d.params.some((p) => p.key === 'shadowLights'), false);
 });

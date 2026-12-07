@@ -20,7 +20,7 @@
 原先三个入口的分工是"实现归属"（哪个对象负责落值），不是"参数语义"：
 
 - `setPipeline` → composer / pass
-- `setQuality` → 渲染器像素比、阴影预算
+- `setQuality` → 渲染器像素比、阴影贴图尺寸/频率（投不投影归每盏灯的 `shadow`）
 - `setEnv` → IBL、曝光、底色
 
 对调用者来说，这三条边界没有意义：他想的是"把阴影调软一点"，而不是"这个键归哪个 setter"。
@@ -76,14 +76,14 @@
 | `environment` | 预设名 / `Texture` | `interior-day` | **content** | 环境图（IBL）。它是"照亮这个房间的光"，不是"看的方式" |
 | `environmentIntensity` | 0–8 | `1` | view | 环境强度 |
 | `environmentRotation` | 弧度 | `0` | view | 只绕竖直轴转 |
-| `shadowLights` | 0–2 | `2` | view | 投影灯预算，每盏 = 一趟全场景 pass；0 = 整节关闭 |
 | `shadowSize` | 256–4096 | `2048` | view | 方向光用这个值，聚光只做上限 |
 | `shadowUpdateHz` | 0–120 | `0` | view | 0 = 每帧 |
 | `shadowSoftness` | `false` / `true` | `false` | view | 关 = PCF（硬边、便宜），开 = VSM（宽半影）。**换的是 shadow map 类型，只有两档，所以是开关不是滑杆** |
 | `shadowRadius` | 0–16 | `1` | view | 半影半径。**两种模式都生效**：PCF 拿它放大采样核，VSM 拿它当高斯半径 |
 
 **没有"投影距离 / 最小高度"两个门槛**：家装场景没有远景，把远处的墙和天花板排除掉
-省不了多少，却让"远墙没影子"变成调参问题。要省就关整节（`shadowLights = 0`）。
+省不了多少，却让"远墙没影子"变成调参问题。要省就把那几盏灯的逐灯投影关掉：
+`setLights({slots:[{slot, shadow:false}]})`（只有 sun / spot 有这一项，UI 在光源详情卡里）。
 
 **环境图与天空各管各的**：库不做"换天空自动换环境图"的联动。原因是联动意味着
 库要记住"调用者有没有显式设过环境图"，那是跨调用的隐式状态——同一类坑（隐式状态

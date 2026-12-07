@@ -543,10 +543,17 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
           float h3dCr = cos(uDetRot);
           float h3dSr = sin(uDetRot);
           vec3 h3dDetS = ${patternReady ? 'h3dDetPos' : 'vH3dWPos'};
-          vec3 h3dWp0 = vec3(h3dCr * vH3dWPos.x - h3dSr * vH3dWPos.z, vH3dWPos.y,
-                             h3dSr * vH3dWPos.x + h3dCr * vH3dWPos.z);
-          vec3 h3dWpS = vec3(h3dCr * h3dDetS.x - h3dSr * h3dDetS.z, h3dDetS.y,
-                             h3dSr * h3dDetS.x + h3dCr * h3dDetS.z);
+          /* 噪声场的相位锚定在**换轴前**的世界轴向上：旧(x, y, z) = 新(x, z, −y)。
+             噪声是 3D 的，同一物理点在新旧两套世界里的坐标数值不同，直接拿新坐标
+             采样会让整面墙的凹凸换一套随机数 —— 换个坐标系不该改变任何像素
+             （和 boxUvProjection 那个负号同一个理由）。旋转也按旧口径绕旧 Y
+             （也就是竖直轴）做，于是 uDetRot 的正负方向与换轴前一致。 */
+          vec3 h3dWo0 = vec3(vH3dWPos.x, vH3dWPos.z, -vH3dWPos.y);
+          vec3 h3dWoS = vec3(h3dDetS.x, h3dDetS.z, -h3dDetS.y);
+          vec3 h3dWp0 = vec3(h3dCr * h3dWo0.x - h3dSr * h3dWo0.z, h3dWo0.y,
+                             h3dSr * h3dWo0.x + h3dCr * h3dWo0.z);
+          vec3 h3dWpS = vec3(h3dCr * h3dWoS.x - h3dSr * h3dWoS.z, h3dWoS.y,
+                             h3dSr * h3dWoS.x + h3dCr * h3dWoS.z);
 
           /* 带限：一个像素在世界里跨过的距离超过"最细那一轴"的周期时，噪声已经不是
              细节而是随机数 —— 法线被掰到随机方向、点积变负，整片表面发黑。跟贴图
