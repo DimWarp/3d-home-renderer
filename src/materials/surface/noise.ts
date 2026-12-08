@@ -49,6 +49,42 @@ export const NOISE_GLSL = /* glsl */ `
       f.z);
   }
 
+  /* 同上 + **解析梯度**（g = dN/dp，对噪声坐标 p）。整体凹凸的法线坡度用它，
+     不用 dFdx(h3dVNoise3(p))：屏幕导数按 2×2 像素 quad 求，同一 quad 里四个像素
+     拿到同一个导数 → 法线扰动在屏幕上就是 2×2 的马赛克（格宽接近 2 像素时整面墙
+     变成"二维码"）。解析梯度逐像素独立，再细的格也分得开。
+     值 = 三线性 smoothstep 展开式，梯度 = 对每一维的偏导：
+       v  = k0 + k1·ux + k2·uy + k3·uz + k4·ux·uy + k5·uy·uz + k6·uz·ux + k7·ux·uy·uz
+       dv/du = (k1 + k4·uy + k6·uz + k7·uy·uz, k2 + k4·ux + k5·uz + k7·ux·uz,
+                k3 + k5·uy + k6·ux + k7·ux·uy)，再乘 du/df = 6f(1−f)。 */
+  float h3dVNoise3G(vec3 p, float seed, out vec3 g) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    vec3 u = f * f * (3.0 - 2.0 * f);
+    vec3 du = 6.0 * f * (1.0 - f);
+    float a = h3dHash3(i, seed);
+    float b = h3dHash3(i + vec3(1, 0, 0), seed);
+    float c = h3dHash3(i + vec3(0, 1, 0), seed);
+    float d = h3dHash3(i + vec3(1, 1, 0), seed);
+    float e = h3dHash3(i + vec3(0, 0, 1), seed);
+    float f1 = h3dHash3(i + vec3(1, 0, 1), seed);
+    float g1 = h3dHash3(i + vec3(0, 1, 1), seed);
+    float h = h3dHash3(i + vec3(1, 1, 1), seed);
+    float k1 = b - a;
+    float k2 = c - a;
+    float k3 = e - a;
+    float k4 = a - b - c + d;
+    float k5 = a - c - e + g1;
+    float k6 = a - b - e + f1;
+    float k7 = -a + b + c - d + e - f1 - g1 + h;
+    g = du * vec3(
+      k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z,
+      k2 + k4 * u.x + k5 * u.z + k7 * u.x * u.z,
+      k3 + k5 * u.y + k6 * u.x + k7 * u.x * u.y);
+    return a + k1 * u.x + k2 * u.y + k3 * u.z
+         + k4 * u.x * u.y + k5 * u.y * u.z + k6 * u.z * u.x + k7 * u.x * u.y * u.z;
+  }
+
   /* 周期性 Worley：圈绒的线圈 / 地毯的绒簇 / 皮革的裂纹 / 水磨石的石子都靠它。
      3×3 邻域取最近特征点；格心用 mod(g, per) 取 hash，所以跨过一块料的边界
      时相邻格还是同一批特征点，拼缝连续。jitter 0.9 接近满格，线圈才不排成方阵。
@@ -161,6 +197,10 @@ export const SURFACE_HEADER = /* glsl */ `
   uniform vec3 uC2;
   uniform vec3 uC3;
   uniform vec4 uP;
+  /* 木材内核的形状常量（WOOD_SHAPE）：uWd = 扭曲场频率/幅度、第二项幅度；
+     uWd2 = 第二项频率、早材过渡起点、顺纹对比度。其它内核不用，声明了也无害。 */
+  uniform vec4 uWd;
+  uniform vec4 uWd2;
   uniform float uBump;
   uniform float uRoughAdd;
   varying vec2 vUvM;

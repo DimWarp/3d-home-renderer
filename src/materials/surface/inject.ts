@@ -15,7 +15,7 @@
  */
 import { Color, Vector2, Vector4, type MeshStandardMaterial } from 'three';
 import { NOISE_GLSL, SURFACE_HEADER } from './noise.js';
-import { kernelOf, resolveBase } from './bases.js';
+import { kernelOf, resolveBase, woodShape } from './bases.js';
 import type { BakedSurface } from './bake.js';
 import { PATTERN_GLSL, patternUniforms } from '../pattern.js';
 import type { NormalizedPattern } from '../../ir/normalize.js';
@@ -210,6 +210,11 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
     uTexScale: { value: Math.max(0, surface?.texScale ?? 1) },
     uTexRot: { value: surface?.texRotation ?? 0 },
     uUvMeters: { value: new Vector2(uvMet[0], uvMet[1]) },
+    /* 木材内核的形状常量（见 bases.ts 的 WOOD_SHAPE）。
+       临时：允许 `globalThis.__H3D_WOOD_SHAPE` 覆盖，用于一次性对比多组参数；
+       调定期结束后删掉这段覆盖，只留常量。 */
+    uWd: { value: new Vector4(...woodShape().slice(0, 4)) },
+    uWd2: { value: new Vector4(...woodShape().slice(4)) },
     uDetScale: { value: detail?.scale ?? 0 },
     uDetAmount: { value: detail?.amount ?? 0 },
     uDetAspect: { value: new Vector4(...(detail?.aspect ?? [1, 1, 1]), 0) },
@@ -567,7 +572,8 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
           float h3dD = uDetAmount * h3dLod;
 
           vec3 h3dWp = h3dWpS * uDetScale * uDetAspect.xyz;
-          float h3dN1 = h3dVNoise3(h3dWp, uSeed);
+          vec3 h3dG1;
+          float h3dN1 = h3dVNoise3G(h3dWp, uSeed, h3dG1);
           float h3dN2 = h3dVNoise3(h3dWp * 3.7 + 19.3, uSeed);
 
           /* 法线**只吃粗频段**：两个频段都拿去掰法线，近看就是一层电视雪花
@@ -577,9 +583,15 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
              近处却炸开。
              系数 0.02 是 scene 的标定。这里曾经写成 0.002（弱 10 倍），后果是把强度
              拉到 3~4 才看得见 —— 而 0.09 的颜色调制、±24% 的粗糙度调制会跟着一起
-             放大，画面就"脏"了。基线对了，默认值才可能好看。 */
+             放大，画面就"脏"了。基线对了，默认值才可能好看。
+
+             坡度走**解析梯度** h3dG1（对噪声坐标 p 的偏导），链式法则乘上"屏幕方向
+             上 p 走了多少"（dFdx(h3dWp)，平滑量，quad 导数对它精确）。早先写的是
+             dFdx(h3dN1)：屏幕导数按 2×2 像素 quad 求，同一 quad 四个像素拿到同一个
+             值，格宽接近 2 像素时整面墙就是 2×2 的马赛克（"二维码"）。 */
           vec2 h3dFpx = vec2(max(length(dFdx(h3dWp0)), 1e-4), max(length(dFdy(h3dWp0)), 1e-4));
-          vec2 h3dDslope = vec2(dFdx(h3dN1), dFdy(h3dN1)) / h3dFpx * (0.02 * h3dD);
+          vec2 h3dDslope = vec2(dot(h3dG1, dFdx(h3dWp)), dot(h3dG1, dFdy(h3dWp)))
+                         / h3dFpx * (0.02 * h3dD);
           float h3dDl = length(h3dDslope);
           if (h3dDl > 0.6) h3dDslope *= 0.6 / h3dDl;   // 掠射角下会爆到几十，法线会被甩到背面
           /* 缝边两像素把这一层收掉：跟随旋转是"绕板心转"，板心在缝两侧不同，

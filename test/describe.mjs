@@ -106,7 +106,7 @@ test('describe() 给出纹样出厂参数（调用者不该自己抄一张表）
     assert.match(String(v.color), /^#[0-9a-f]{6}$/i, `${kind} 缝色不是十六进制`);
   }
   /* 地板（scenes 里手写的板条）与出厂格子一致 → 面板上"缩放 1 倍"不是谎报 */
-  assert.deepEqual(d.overlayDefault.plank.cell, [1.9, 0.4]);
+  assert.deepEqual(d.overlayDefault.plank.cell, [1, 0.15]);
 });
 
 /* ── 渲染参数的大项（面板折叠节 + 总开关）──────────────────────────── */

@@ -50,6 +50,37 @@ export interface BaseDef {
   clearcoat?: number;
 }
 
+/**
+ * 木材内核的**形状常量**（临时：调参期从 `globalThis.__H3D_WOOD_SHAPE` 覆盖）。
+ *
+ * 这 8 个数决定木纹长什么样，但都不该由终端用户调 —— 它们是"这块料是哪一种木头"。
+ * 现在开放出来是为了在一组参数上做视觉对比，选好之后把数值写死回这里、删掉覆盖。
+ *
+ *   wf / wt   扭曲场在板长 / 板宽方向的周期数（决定年轮包卷的急缓）
+ *   wamp      扭曲幅度倍率（缺省 1 = legacy 的 ×uP.y）
+ *   w2a       第二项"顺纹波浪"的幅度
+ *   w2f / w2g 第二项波浪的频率（板长 / 板宽）
+ *   early     早材→晚材的过渡起点（0.45 起变深；小 = 晚材更宽、纹更黑）
+ *   figA      顺纹对比度（越大条纹越花）
+ */
+export const WOOD_SHAPE = {
+  wf: 2, wt: 6, wamp: 1, w2a: 0.35,
+  w2f: 1, w2g: 3, early: 0.45, figA: 0.6,
+} as const;
+
+/**
+ * 当前生效的木材形状。缺省是 `WOOD_SHAPE`；存在 `globalThis.__H3D_WOOD_SHAPE`
+ * 时逐字段覆盖（临时调参用，固化后删掉这个函数）。
+ *
+ * 放在这里而不是 inject：**烘焙器也要用**。烘焙按「内核 + 颜色 + 参数 + seed + bump」
+ * 做缓存键，形状常量不在键里的话，改了形状仍会命中旧贴图 —— 表现就是"怎么调都没变化"。
+ */
+export function woodShape(): [number, number, number, number, number, number, number, number] {
+  const o = (globalThis as { __H3D_WOOD_SHAPE?: Partial<typeof WOOD_SHAPE> }).__H3D_WOOD_SHAPE ?? {};
+  const v = { ...WOOD_SHAPE, ...o };
+  return [v.wf, v.wt, v.wamp, v.w2a, v.w2f, v.w2g, v.early, v.figA];
+}
+
 /* ───────────────────────────── 内核 ───────────────────────────── */
 
 export const KERNELS: Record<string, { glsl: string; bump: number }> = {};
@@ -63,29 +94,27 @@ const WOOD = /* glsl */ `
     float fRing = h3dFade2(vec2(0.0, uP.x), fp);
     float fPor  = h3dFade2(vec2(24.0, 520.0), fp);
 
-    /* 扭曲幅度照 legacy 的 fbm() * uP.y：fbm 出 0~1、均值 .5，所以环的起伏是 ±0.45 圈。
-       这里曾经写成 (fbm-0.5) * 2.0（±0.9），环被扭成两倍幅度 —— 近看年轮一会儿挤在
-       一起、一会儿断开，跟参考场景那种"缓一点的波纹"不是一回事。
+    /* 扭曲场**逐字照抄 legacy/scene.html 的 SURF[1]**：
+         warp = fbm(u*2, v*6, ...) * P[1]
+       legacy 的 fbm 出 0~1，直接乘 P[1]（0.9），所以扭曲场恒为正、幅度 0~0.9。
+       这里曾写成 (fbm-0.5)*uP.y：幅度砍半、相位又整体偏半圈，同一组参数下年轮
+       比参考场景平得多。也曾把频率改成 (5,2) 去躲"局部环距被拉宽"（那一小段
+       全是早材浅色，看着像白斑）—— 代价是板宽方向只剩 2 个周期，一块 0.4m 的
+       板只有两圈年轮，成了大波浪。两者都不如"和参考场景一致"重要，已恢复。
 
-       **相位扰动只许沿 x**（环的走向），也就是只让环上下起伏、不改环距。
-       环距 = 1/(dphase/dy)，相位里带 y 方向的噪声等于直接改环距本身：旧写法
-       （噪声 (2,6) 四层 + (1,3) 两层塞进 sin）在 y 上的相位梯度是 4.1~25.3，
-       而年轮频率只有 14 —— 环距被压到 0.55 倍、再拉到 3.4 倍，画面里就是
-       "某两根木纹隔得特别开"，而它逐 tile 一模一样，放大后直接读成阵列感。
-       现在两处扰动都把 y 压成常量，dphase/dy 恒等于年轮频率 14，环距恒定，
-       起伏只剩沿板长方向的缓波（这才是平切木板该有的样子）。
-       带限按同一口径算：这个场在 y 上恒定，所以只看 x 的像素足迹。 */
-    vec2 fpX = vec2(fp.x, 0.0);
-    vec2 wq = vec2(st.x, 0.0);
-    float warp = (h3dFbmLod(wq * 2.0, vec2(2.0, 1.0), 4, uSeed, fpX) - 0.5) * uP.y;
+       环距 = 1/(uP.x + d(warp)/dy)，y 方向频率高时局部环距会被拉到 2~3 倍；
+       参考场景同样如此，那是这版料本来的样子。 */
+    /* 形状常量走 uWd/uWd2（见 WOOD_SHAPE）：调参期可改，缺省值就是 legacy 那一套 */
+    float warp = h3dFbmLod(st * uWd.xy, uWd.xy, 4, uSeed, fp) * uP.y * uWd.z;
     float wv = st.y * uP.x + warp
-             + 0.35 * sin(st.x * 6.2831853 + h3dFbmLod(wq, vec2(1.0, 1.0), 2, uSeed, fpX) * 3.0);
+             + uWd.w * sin(st.x * 6.2831853
+                           + h3dFbmLod(st * uWd2.xy, uWd2.xy, 2, uSeed, fp) * 3.0);
     float ring = fract(wv);
-    float late = h3dSstep(0.45, 0.85, ring) * (1.0 - h3dSstep(0.90, 1.0, ring));
+    float late = h3dSstep(uWd2.z, 0.85, ring) * (1.0 - h3dSstep(0.90, 1.0, ring));
     late = mix(0.30, late, fRing);
 
     float fig = h3dFbmLod(st * vec2(3.0, 40.0), vec2(3.0, 40.0), 4, uSeed, fp);
-    float t = clamp(late * 0.7 + (fig - 0.5) * 0.6, 0.0, 1.0);
+    float t = clamp(late * 0.7 + (fig - 0.5) * uWd2.w, 0.0, 1.0);
 
     float por = h3dSstep(1.0 - uP.z, 1.0,
                          h3dVNoise(st * vec2(24.0, 520.0), vec2(24.0, 520.0), uSeed));

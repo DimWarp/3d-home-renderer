@@ -19,6 +19,9 @@ const { normalizeIR } = await import(pathToFileURL(path.join(ROOT, 'dist/ir/norm
 const { buildScene } = await import(pathToFileURL(path.join(ROOT, 'dist/build/buildScene.js')).href);
 const { applyPatch } = await import(pathToFileURL(path.join(ROOT, 'dist/build/patch.js')).href);
 const { MATERIAL_PARAM_DEFS } = await import(pathToFileURL(path.join(ROOT, 'dist/materials/params.js')).href);
+/** 板条的出厂参数：这两条测的是"回退到默认"，具体数值由 describe 那条测试钉住 */
+const { OVERLAY_DEFAULT } = await import(pathToFileURL(path.join(ROOT, 'dist/materials/pattern.js')).href);
+const PLANK = OVERLAY_DEFAULT.plank;
 
 const identity = () => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 const geo = () => {
@@ -301,7 +304,7 @@ test('换纹样写的是**全套**工艺参数，不是只改 kind 与格子', (
   const u = h.uniforms;
   assert.equal(u.uPatAmt.value, 1, '强度没抬起来');
   assert.equal(u.uPatKind.value, 0, 'plank 的 kind 码是 0');
-  assert.deepEqual([u.uPatCell.value.x, u.uPatCell.value.y], [1.9, 0.4], '格子不是板条的出厂格子');
+  assert.deepEqual([u.uPatCell.value.x, u.uPatCell.value.y], [1, 0.15], '格子不是板条的出厂格子');
   assert.equal(u.uPatP.value.z, 0.0055, '缝宽还是空纹样的 1mm（画面因此不可见）');
   assert.equal(u.uPatP.value.w, 0.58, '缝深还是 0（缝色根本混不进去）');
   assert.equal(u.uPatTint.value, 0.12, '每块色差没写');
@@ -348,7 +351,8 @@ test('纹样姿态：整层 90° 一个开关；每格姿态是**三选一下拉
     op: 'materialParams', id: 'b', slot: 0, params: { overlayTexture: 'plank', overlayPose: 'rotate4' },
   }], () => {});
   assert.equal(u.uPatPose.value, 0, '板条不是正方形，随机转向必须挡住');
-  assert.deepEqual([u.uPatCell.value.x, u.uPatCell.value.y], [1.9, 0.4]);
+  /* 回到板条的出厂格子（默认值本身在 describe 那条测试里钉住，这里只验"回退到默认"） */
+  assert.deepEqual([u.uPatCell.value.x, u.uPatCell.value.y], [...PLANK.cell]);
   /* 板条上镜像仍成立 */
   applyPatch(built, [{ op: 'materialParams', id: 'b', slot: 0, params: { overlayPose: 'mirror' } }], () => {});
   assert.equal(u.uPatPose.value, 1, '板条支持随机镜像');
@@ -521,7 +525,7 @@ test('纹样逐项：换种类 = 换一套参数（板长不会跟着到方砖�
   applyPatch(built, [{
     op: 'materialParams', id: 'b', slot: 0, params: { overlayTexture: 'plank', overlayLength: 3, overlaySeam: 0.02 },
   }], () => {});
-  assert.deepEqual([u.uPatCell.value.x, u.uPatCell.value.y], [3, 0.4]);
+  assert.deepEqual([u.uPatCell.value.x, u.uPatCell.value.y], [3, PLANK.cell[1]]);
 
   applyPatch(built, [{ op: 'materialParams', id: 'b', slot: 0, params: { overlayTexture: 'tile' } }], () => {});
   assert.deepEqual([u.uPatCell.value.x, u.uPatCell.value.y], [0.6, 0.6], '方砖该用回自己的砖边');

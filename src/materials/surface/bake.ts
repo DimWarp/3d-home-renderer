@@ -28,6 +28,7 @@ import {
   UnsignedByteType, Vector2, Vector4, WebGLRenderTarget, type Texture, type WebGLRenderer,
 } from 'three';
 import { NOISE_GLSL, SURFACE_HEADER } from './noise.js';
+import { woodShape } from './bases.js';
 import { kernelOf, type BaseDef } from './bases.js';
 
 /** 烘焙用的"一块料"分辨率。512 是 sense 的取值：1.6m 的料 → 3.1mm/像素，
@@ -193,6 +194,12 @@ export function createSurfaceBaker(renderer: WebGLRenderer): SurfaceBaker {
         uBump: { value: 1 },
         uRoughAdd: { value: 0 },
         uSeed: { value: seed },
+        /* 木材内核的形状常量必须在这里给：ShaderMaterial 没声明的 uniform 上传为 0，
+           于是烘焙出来的贴图里 `warp = 0`、顺纹对比 = 0 —— 年轮退化成一组平行细线，
+           而且怎么拖形状滑杆都是同一张图（缓存键变了，烤出来的却一样）。
+           `inject.ts` 那边给的是实时渲染用的，烘焙走的是这条独立的 shader，两处都要有。 */
+        uWd: { value: new Vector4(...woodShape().slice(0, 4)) },
+        uWd2: { value: new Vector4(...woodShape().slice(4)) },
       },
       depthTest: false,
       depthWrite: false,
@@ -216,6 +223,9 @@ export function createSurfaceBaker(renderer: WebGLRenderer): SurfaceBaker {
       const key = [
         spec.def.kernel, spec.colors.join(','), spec.params.join(','),
         spec.seed, spec.bump,
+        /* 形状常量（临时调参期会变）：不进键的话改了形状还是命中旧贴图，
+           表现就是"拖滑杆没反应"。固化后这一项是常量，留着无害。 */
+        woodShape().join(','),
       ].join('|');
       const hit = cache.get(key);
       if (hit) return hit;

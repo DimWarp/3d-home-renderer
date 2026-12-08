@@ -128,8 +128,14 @@ const OVERRIDE_KEYS = new Set(['color', 'roughness', 'metalness']);
 
 export type PatchOp =
   | { op: 'visible'; id: string; visible: boolean }
-  /** 换槽位材质。数组下标对应材质槽；`null` = 库的默认中性材质 */
-  | { op: 'materials'; id: string; slots: readonly (IRMaterial | null | undefined)[] }
+  /**
+   * 换槽位材质。数组下标对应材质槽；`null` = 库的默认中性材质。
+   *
+   * `fresh: true` 跳过「(物件, 槽位, 描述符)」缓存，强制新建一份材质。
+   * 用于"描述符没变、但后台的烘焙输入变了"的场合（例如木材形状常量）；
+   * 正常换材质不要用它，否则来回切换会一直新建实例。
+   */
+  | { op: 'materials'; id: string; slots: readonly (IRMaterial | null | undefined)[]; fresh?: boolean }
   | { op: 'materialParams'; id: string; slot: number; params: MaterialParamsPatch };
 
 type WarnFn = (w: Warning) => void;
@@ -710,13 +716,14 @@ export function applyPatch(built: BuiltScene | null, ops: readonly PatchOp[], wa
             : normalizeMaterial(raw, `${op.id}.slot${i}`, (code, p, message) => emit({ code, path: p, message }));
           if (raw != null && !desc) continue;      // 描述符坏了：保留原材质
           const key = `${op.id}#${i}#${JSON.stringify(desc)}`;
-          let mat = built.patchMats.get(key);
+          let mat = op.fresh ? undefined : built.patchMats.get(key);
           if (!mat) {
             /* `built.bake` 必须一路传下去：漏了它，换一次材质就从"烘焙贴图"
                退回解析式 shader —— 木纹的锯齿/摩尔纹当场回来，而且切回原来的
                基底也救不回（换回走的是新描述符 → 新材质 → 还是解析式）。 */
             mat = createMaterial(desc!, uv as [number, number], built.textures, false, built.bake, box);
-            built.patchMats.set(key, mat);
+            /* fresh 的新材质不进缓存：它是"这次新烤的一张图"，不是描述符的规范产物 */
+            if (!op.fresh) built.patchMats.set(key, mat);
           }
           if (next[i] !== mat) {
             next[i] = mat;
