@@ -276,6 +276,12 @@ export const MATERIAL_PARAM_DEFS: MaterialParamDef[] = [
     min: 0, max: 2.5, step: 0.01, affects: 'uniform', cost: 'cheap', categories: ['transparent'],
   },
   {
+    key: 'material.blockLight', ir: 'blockLight', label: '阻挡光源', group: '透明', type: 'bool',
+    affects: 'uniform', cost: 'cheap', categories: ['transparent'],
+    note: '勾上后玻璃在阴影贴图里按不透明遮挡体渲染：投影灯的直射光穿不过去，相机仍能看穿。'
+      + '半球光 / 环境光 / 没开投影的灯挡不住；阴影是实心的，不是半透明',
+  },
+  {
     key: 'material.sheen', ir: 'sheen', label: '柔光', group: '柔光', type: 'float',
     min: 0, max: 1, step: 0.01, affects: 'recompile', cost: 'medium', categories: ['wood', 'fabric'],
     note: '0 ↔ 正值要重编译（USE_SHEEN）',
@@ -418,6 +424,7 @@ function defaultValue(ir: string, def: BaseDef): unknown {
     case 'thickness': return 0;
     case 'attenuationColor': return '#ffffff';
     case 'ior': return 1.5;
+    case 'blockLight': return false;
     case 'sheen': return def.sheen ?? 0;
     case 'sheenColor': return def.sheenColor ?? '#ffffff';
     case 'sheenRoughness': return 0.5;

@@ -165,6 +165,8 @@ export interface NormalizedMaterial {
   /** 0~1，glTF baseColorFactor[3]；只在 alpha='blend' 时生效 */
   opacity: number;
   doubleSided: boolean;
+  /** 玻璃专用：true = 挡光（在阴影贴图里按不透明遮挡体渲染），见 IRMaterial.blockLight */
+  blockLight: boolean;
   defaultOverlay: IRMaterial['defaultOverlay'];
 }
 
@@ -353,6 +355,7 @@ export const DEFAULT_MATERIAL = (id: string): NormalizedMaterial => ({
   alphaCutoff: 0.5,
   opacity: 1,
   doubleSided: false,
+  blockLight: false,
   defaultOverlay: null,
 });
 
@@ -586,6 +589,7 @@ export function normalizeMaterial(
   m.alphaCutoff = Math.min(1, Math.max(0, num(p.alphaCutoff, 0.5)));
   m.opacity = Math.min(1, Math.max(0, num(p.opacity, 1)));
   m.doubleSided = p.doubleSided === true;
+  m.blockLight = p.blockLight === true;
   if (isObj(raw.defaultOverlay) && typeof raw.defaultOverlay.kind === 'string') {
     m.defaultOverlay = raw.defaultOverlay as unknown as NormalizedMaterial['defaultOverlay'];
   }

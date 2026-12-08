@@ -66,7 +66,7 @@ const OBJECT_KEYS = [
   'unevennessScale', 'unevennessRotate90', 'unevennessAmount',
   'overlayTexture', 'overlayRotate', 'overlayStrength',
   'clearcoat', 'clearcoatRoughness',
-  'transmission', 'thickness', 'attenuationColor', 'ior',
+  'transmission', 'thickness', 'attenuationColor', 'ior', 'blockLight',
   'sheen', 'sheenColor', 'sheenRoughness',
   'anisotropy', 'anisotropyRotation',
   'specularIntensity', 'specularColor',

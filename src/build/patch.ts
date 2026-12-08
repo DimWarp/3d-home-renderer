@@ -114,6 +114,8 @@ export interface MaterialParamsPatch {
   thickness?: number;
   attenuationColor?: string | number;
   ior?: number;
+  /** 玻璃专用：true = 挡光（不再否决投影）。见 IRMaterial.blockLight */
+  blockLight?: boolean;
 }
 
 /** 逐实例参数覆盖。**整件**生效（不是单槽）—— 一个实例只有一个颜色/粗糙度/金属度 */
@@ -750,6 +752,21 @@ export function applyPatch(built: BuiltScene | null, ops: readonly PatchOp[], wa
           break;
         }
         writeParams(mat, op.params ?? {}, `${path}.slot${slot}`, emit);
+        /* 「阻挡光源」不是 uniform，是材质上的否决标记 + mesh 的 castShadow：
+           两侧都要跟着改，否则 setRender 换档时按旧标记又翻回去。 */
+        const block = (op.params as MaterialParamsPatch | undefined)?.blockLight;
+        if (block !== undefined) {
+          if (mat.userData?.h3d?.base !== 'glass') {
+            push(emit, 'PATCH_PARAM_UNSUPPORTED', `${path}.slot${slot}`,
+              '只有玻璃材质有「阻挡光源」，忽略');
+          } else {
+            mat.userData.h3dNoShadow = !block;
+            const veto = mats.some((m) => m.userData?.h3dNoShadow === true);
+            mesh.userData.h3dMatNoShadow = veto;
+            mesh.castShadow = mesh.userData.h3dCastShadow === true && !veto;
+            if (built) built.shadowDirty = true;
+          }
+        }
         break;
       }
 

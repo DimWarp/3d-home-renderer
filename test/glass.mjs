@@ -141,3 +141,48 @@ test('玻璃的参数走基底通道：patch 的 params / colors 都能改', () 
   assert.ok(Math.abs(u.uP.value.w - 0.2) < 1e-6);
   built.dispose();
 });
+
+test('「阻挡光源」：勾上玻璃就投影（实心黑影），取消又不投影；非玻璃拒绝', () => {
+  const { ir } = normalizeIR({
+    version: 1,
+    assets: {
+      pane: { geometry: geo(), slots: 1, uvMeters: [1, 1] },
+      box: { geometry: geo(), slots: 1, uvMeters: [1, 1] },
+    },
+    materials: { glass: paneMat(), wood: { base: 'oak', surface: { size: [1, 1] } } },
+    items: [
+      { id: 'p1', asset: 'pane', matrix: at(), materials: ['glass'] },
+      { id: 'w1', asset: 'box', matrix: at(2), materials: ['wood'] },
+    ],
+  });
+  const built = buildScene(ir);
+  const pane = built.items.get('p1').mesh;
+  assert.equal(pane.castShadow, false, '出厂不投影（验收 #16）');
+  assert.equal(built.shadowDirty, false);
+
+  applyPatch(built, [{ op: 'materialParams', id: 'p1', slot: 0, params: { blockLight: true } }], () => {});
+  assert.equal(pane.userData.h3dMatNoShadow, false, '否决标记要撤掉，setRender 换档才不会翻回去');
+  assert.equal(pane.castShadow, true, '勾上阻挡光源 → 玻璃进阴影贴图');
+  assert.equal(built.shadowDirty, true, '阴影贴图要重画（hz 节流下不会自己更新）');
+
+  applyPatch(built, [{ op: 'materialParams', id: 'p1', slot: 0, params: { blockLight: false } }], () => {});
+  assert.equal(pane.castShadow, false, '取消勾选 → 又不投影');
+
+  /* 场景文件里直接写 blockLight 也要走同一条路 */
+  const direct = normalizeIR({
+    version: 1,
+    assets: { pane: { geometry: geo(), slots: 1, uvMeters: [1, 1] } },
+    materials: { glass: { ...paneMat(), pbr: { ...(paneMat().pbr ?? {}), blockLight: true } } },
+    items: [{ id: 'p1', asset: 'pane', matrix: at(), materials: ['glass'] }],
+  }).ir;
+  const b2 = buildScene(direct);
+  assert.equal(b2.items.get('p1').mesh.castShadow, true, 'IR 里写了 blockLight 也要投影');
+  b2.dispose();
+
+  /* 只有玻璃有这一项：木头写了给 warning，投影照旧 */
+  const warns = [];
+  applyPatch(built, [{ op: 'materialParams', id: 'w1', slot: 0, params: { blockLight: true } }], (w) => warns.push(w));
+  assert.ok(warns.some((w) => w.code === 'PATCH_PARAM_UNSUPPORTED'), `非玻璃该报 PATCH_PARAM_UNSUPPORTED，实际 ${JSON.stringify(warns.map((w) => w.code))}`);
+  assert.equal(built.items.get('w1').mesh.castShadow, true, '木头照旧投影');
+  built.dispose();
+});

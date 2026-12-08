@@ -528,6 +528,13 @@ export class HomeRenderer {
   patch(ops: readonly PatchOp[]): readonly Warning[] {
     this.#assertAlive();
     const warnings = applyPatch(this.#built, ops, (w) => this.#warnings.push(w));
+    /* 「阻挡光源」动了 castShadow，阴影贴图要重画。hz 节流下 autoUpdate=false，
+       不置位就得等下一个节拍（setLights 走的是同一条 `shadowDirty` 路）。 */
+    const built = this.#built;
+    if (built?.shadowDirty) {
+      built.shadowDirty = false;
+      if (this.#renderer) this.#renderer.shadowMap.needsUpdate = true;
+    }
     return warnings;
   }
 

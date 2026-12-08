@@ -166,9 +166,15 @@ export function createMaterial(
 
   /* ── 基底烘焙 ──────────────────────────────────────────
      把"每像素跑几十次 hash"换成两次纹理采样（mipmap + 各向异性），
-     远处的高频自动收敛，不再有摩尔纹/锯齿。通用材质没有图案，跳过。 */
+     远处的高频自动收敛，不再有摩尔纹/锯齿。通用材质没有图案，跳过。
+
+     **玻璃不烘焙**：它的内核是常数（`col = uC0; rough = uP.y; h = 0`），烘焙没有
+     任何性能收益，代价却有两个 —— ① 烘焙路径不注入 `SURFACE_HEADER`，而玻璃的
+     菲涅耳段（`GLASS_FRAG_USE`）直接读 `uP` / `uC1`，两个 uniform 没人声明，
+     片元着色器编译失败、整块材质不绘制（表现为"换成玻璃就看不见了"）；
+     ② `uP.y`（磨砂）被焊进 aux 贴图，拖滑杆不重烤就无效。 */
   let baked: BakedSurface | null = null;
-  if (bake && base && wantsSurface && m.base !== 'generic') {
+  if (bake && base && wantsSurface && m.base !== 'generic' && !isGlass) {
     baked = bake({
       def: base,
       colors: (sf?.colors?.length ? sf.colors : base.colors).map(String),
@@ -213,10 +219,13 @@ export function createMaterial(
   if (isGlass) {
     /* 玻璃的反射主要来自 IBL：抬高一点才看得见"一层反光"（默认 1.0 太素） */
     mat.envMapIntensity = 1.6;
-    /* 薄玻璃几乎不投影：否则窗玻璃会在地板上压出一块实心黑影（验收 #16）。
-       buildScene 会读这个标记，把 castShadow 压掉，并记进 h3dCastShadow，
-       免得 setRender 换档时又把它打开。 */
-    mat.userData.h3dNoShadow = true;
+    /* 薄玻璃默认不投影：否则窗玻璃会在地板上压出一块实心黑影（验收 #16）。
+       buildScene 会读这个标记，把 castShadow 压掉，并记进 h3dMatNoShadow，
+       免得 setRender 换档时又把它打开。
+       `blockLight` 勾上 = 取消这条否决：玻璃在阴影贴图里按不透明遮挡体渲染，
+       投影灯的直射光穿不过去（实心黑影，不是半透明）。半球光 / IBL / 没开
+       `shadow` 的灯不走阴影贴图，挡不住 —— 见 IRMaterial.blockLight。 */
+    mat.userData.h3dNoShadow = !m.blockLight;
   }
 
   /* 逐实例参数的开关：走自己的 define，别用 three 的 USE_INSTANCING

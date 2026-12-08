@@ -213,6 +213,15 @@ export interface IRMaterial {
      */
     opacity?: number;
     doubleSided?: boolean;
+    /**
+     * 玻璃专用：勾上后这块玻璃**挡光** —— 它在阴影贴图里按不透明遮挡体渲染，
+     * 投影灯（太阳 / 开了投影的聚光 / 点光）的直射光穿不过去，后面的物体照不到。
+     * 相机仍能看穿它（透明混合不变）。
+     *
+     * 挡不住的东西：半球光、环境光 / IBL、没开 `shadow` 的灯 —— 那些不走阴影贴图。
+     * 阴影是二值的：勾上后投的是实心黑影，不是"透光率 x%"。
+     */
+    blockLight?: boolean;
   };
   /** 叠加层预设（新建物件时拷给物件，不参与渲染） */
   defaultOverlay?: IROverlay | null;
