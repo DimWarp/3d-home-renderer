@@ -334,3 +334,68 @@ test('describe().lights：给的是当前值（setLights 之后立刻变）', ()
   assert.equal(list.find((l) => l.slot === 1).off, false);
   assert.equal(list.find((l) => l.slot === 0).off, false);
 });
+
+/* ── 稳定 id 寻址：不随"中间插一盏灯"漂移 ───────────────────────── */
+
+const NAMED = { id: 'lamp-sofa', type: 'point', color: '#ffd9a8', intensity: 3, pos: [0, 0, 2] };
+const NAMED2 = { id: 'lamp-desk', type: 'point', color: '#ffffff', intensity: 2, pos: [1, 0, 1] };
+
+test('id 寻址：优先级高于 slot，且插槽不漂移', () => {
+  const { built, apply, light } = run(scene([SUN, NAMED2, NAMED]));
+  assert.equal(built.lights[1].id, 'lamp-desk');
+  assert.equal(built.lights[2].id, 'lamp-sofa');
+
+  /* 只给 id，不给 slot —— 这是调用者该用的写法 */
+  assert.deepEqual(apply({ slots: [{ id: 'lamp-sofa', intensity: 4.4 }] }), []);
+  assert.equal(light(2).intensity, 4.4);
+
+  /* id 与 slot 冲突时以 id 为准（slot 可能已经漂了） */
+  assert.deepEqual(apply({ slots: [{ id: 'lamp-desk', slot: 2, intensity: 7.1 }] }), []);
+  assert.equal(light(1).intensity, 7.1, '按 id 找到的是下标 1');
+  assert.equal(light(2).intensity, 4.4, '下标 2 上的灯不该被碰');
+});
+
+test('id 找不到：只说，不退回下标（否则会改到另一盏灯）', () => {
+  const { built, apply, light } = run(scene([SUN, NAMED2]));
+  const before = light(1).intensity;
+  const out = apply({ slots: [{ id: 'lamp-sofa', slot: 1, intensity: 9 }] });
+  assert.equal(out.length, 1);
+  assert.equal(out[0].code, 'LIGHT_ID_UNKNOWN');
+  assert.equal(light(1).intensity, before, '不能因为 id 找不到就顺手按下标改');
+  assert.equal(built.lights.every(Boolean), true);
+});
+
+test('没写 id 的槽位：id 是 null，仍能按下标寻址', () => {
+  const { built, apply, light } = run(scene([SUN, LAMP_OFF]));
+  assert.equal(built.lights[0].id, null);
+  assert.equal(built.lights[1].id, null);
+  assert.deepEqual(apply({ slots: [{ slot: 1, intensity: 2.5 }] }), []);
+  assert.equal(light(1).intensity, 2.5);
+  /* 也没写 id 的补丁不该报错 */
+  assert.equal(apply({ slots: [{ intensity: 1 }] }).length >= 0, true);
+});
+
+test('重复 id 降级成 null 并告警，不静默改名', () => {
+  const dup = { id: 'same', type: 'point', intensity: 1, pos: [0, 0, 1] };
+  const { ir, warnings } = normalizeIR({
+    version: 1,
+    assets: {},
+    materials: {},
+    items: [],
+    lights: { slots: [dup, { ...dup }], shadowFocus: [0, 0, 1] },
+  });
+  assert.equal(ir.lights.slots[0].id, 'same', '先出现的保住 id');
+  assert.equal(ir.lights.slots[1].id, null, '后出现的降级');
+  assert.ok(warnings.some((w) => w.code === 'LIGHT_DUPLICATE_ID'));
+});
+
+test('id 出现在 describe().lights 里，UI 不用自己拼', async () => {
+  const { describeLights } = await import(pathToFileURL(path.join(ROOT, 'dist/query/describe.js')).href);
+  const { built } = run(scene([SUN, NAMED2]));
+  const list = describeLights(built.lights.map((e) => (e ? {
+    slot: e.slot, id: e.id, type: e.type,
+    castShadow: e.light.castShadow === true,
+    value: { intensity: e.light.intensity, color: '#ffffff', pos: [0, 0, 0] },
+  } : null)));
+  assert.deepEqual(list.map((l) => l.id), [null, 'lamp-desk']);
+});

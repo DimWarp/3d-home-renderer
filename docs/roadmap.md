@@ -460,8 +460,9 @@ setQuality({
    也不该在每次 shadow pass 里再画一遍。开灯时解冻并 `needsUpdate = true` 补画一次。
    这一手只在单盏灯上生效，不动 `castShadow`，所以**不改 define、不重编译**。
 
-接口：`setLights({ slots:[{ slot, intensity?, color?, dir?, pos?, rot?, size?, distance?, decay?, angle?, penumbra?, shadow? }], shadowFocus? })`，
-按槽位寻址（不走"场景里第几盏灯"，那会被 three 自己的 target 对象错位）。`rot` 是弧度：
+接口：`setLights({ slots:[{ id?, slot?, intensity?, color?, dir?, pos?, rot?, size?, distance?, decay?, angle?, penumbra?, shadow? }], shadowFocus? })`，
+按 `id` 或槽位下标寻址（不走"场景里第几盏灯"，那会被 three 自己的 target 对象错位）。
+**推荐给 `id`**：增删灯、往中间插物件都会让下标漂移；id 找不到时库直接告警失败，不会退回下标改错灯。`rot` 是弧度：
 spot 给 `[rx,ry]`（无 Z 滚转，局部 -Z 先绕 X 再绕 Y），area 给 `[rx,ry,rz]`（三轴 YXZ）；
 `size` 只有面光有（宽高，米）。聚光的 `target` 现在只是由 `rot` 派生的内部对象，不再是控制手柄。太阳改了会同步管线里的
 雾色与光轴（`Pipeline.setSun`，几个 uniform）。

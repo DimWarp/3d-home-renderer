@@ -193,6 +193,8 @@ export interface NormalizedItem {
 }
 
 export interface NormalizedLight {
+  /** 稳定 id；没写 / 重复时是 null（按下标寻址） */
+  id: string | null;
   type: IRLight['type'];
   color: string | number;
   intensity: number;
@@ -817,6 +819,9 @@ export function normalizeIR(ir: IR): { ir: NormalizedIR; warnings: Warning[] } {
   /* ── 灯槽 ───────────────────────────────────────────── */
   const slots: (NormalizedLight | null)[] = [];
   let shadowCount = 0;
+  /* id 查重：重名不静默改名（那会让调用者手里的 id 悄悄指向另一盏灯），
+     只把后出现的那盏降级成"没有 id"。 */
+  const seenIds = new Set<string>();
   const rawSlots = Array.isArray(ir.lights?.slots) ? ir.lights!.slots : [];
   if (!rawSlots.length) warn('LIGHTS_EMPTY', 'lights.slots', '没有灯槽，场景将只有环境光');
   for (let i = 0; i < rawSlots.length; i++) {
@@ -834,7 +839,19 @@ export function normalizeIR(ir: IR): { ir: NormalizedIR; warnings: Warning[] } {
       shadow = false;
     }
     if (shadow) shadowCount++;
+    /* 空串 / 非字符串等于没写；重名降级并告警 */
+    let id: string | null = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : null;
+    if (id !== null) {
+      if (seenIds.has(id)) {
+        warn('LIGHT_DUPLICATE_ID', `lights.slots[${i}].id`,
+          `灯 id "${id}" 重复，这个槽位改为按下标寻址（不自动改名）`);
+        id = null;
+      } else {
+        seenIds.add(id);
+      }
+    }
     slots.push({
+      id,
       type: t,
       color: typeof raw.color === 'string' || typeof raw.color === 'number' ? raw.color : '#ffffff',
       intensity: Math.max(0, num(raw.intensity, 1)),

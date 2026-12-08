@@ -612,22 +612,32 @@ glTF 的 `occlusion` 贴图（材质里的 AO 通道，预烘）和我们的 **G
 
 ```js
 // setScene 时声明：一盏现在关着的落地灯 + 一盏正在用的太阳
+// `id` 可选但**强烈建议给**：运行时按 id 寻址，中间插一盏灯也不会漂
 lights: { slots: [
-  { type:'sun',  dir:[az, el], color:'#fff2e0', intensity:2.1, shadow:true },
-  { type:'spot', color:'#ffd9a8', intensity:0, pos:[x,y,z], rot:[rx,ry], angle:0.62, shadow:true },
-  { type:'area', color:'#ffe6c0', intensity:2, pos:[x,y,z], size:[1.2,0.6], rot:[rx,ry,rz] },
+  { id:'sun',  type:'sun',  dir:[az, el], color:'#fff2e0', intensity:2.1, shadow:true },
+  { id:'floor', type:'spot', color:'#ffd9a8', intensity:0, pos:[x,y,z], rot:[rx,ry], angle:0.62, shadow:true },
+  { id:'shade', type:'area', color:'#ffe6c0', intensity:2, pos:[x,y,z], size:[1.2,0.6], rot:[rx,ry,rz] },
 ], shadowFocus:[0, 0, 1] }                  // Z-up：第三个数是高度
 
-// 运行时只改数值（按槽位下标）
+// 运行时只改数值。给 id 就按 id 找，只给 slot 才按下标
 setLights({ slots: [
-  { slot: 1, intensity: 3.2 },              // 开灯
-  { slot: 1, intensity: 0 },                // 关灯（阴影贴图随之冻结）
-  { slot: 1, pos:[x,y,z] },                 // 移动灯具：朝向由 rot 决定，内部 target 跟着走
-  { slot: 1, rot:[0.2,-0.4] },              // 聚光只有 XY 两轴，局部 -Z 先绕 X 再绕 Y
-  { slot: 2, size:[2,1], rot:[rx,ry,rz] },  // 面光的宽长与三轴旋转
-  { slot: 1, angle: 0.5, penumbra: 0.35 },  // 锥角 / 半影
+  { id:'floor', intensity: 3.2 },              // 开灯
+  { id:'floor', intensity: 0 },                // 关灯（阴影贴图随之冻结）
+  { id:'floor', pos:[x,y,z] },                 // 移动灯具：朝向由 rot 决定，内部 target 跟着走
+  { id:'floor', rot:[0.2,-0.4] },              // 聚光只有 XY 两轴，局部 -Z 先绕 X 再绕 Y
+  { id:'shade', size:[2,1], rot:[rx,ry,rz] },  // 面光的宽长与三轴旋转
+  { id:'floor', angle: 0.5, penumbra: 0.35 },  // 锥角 / 半影
 ], shadowFocus:[0, 0, 1] })                 // 太阳的位置中心（dir 绕它转）
 ```
+
+**id 与 slot 的关系**：两者都能寻址。都给了却互相矛盾时以 id 为准（id 是"哪一盏灯"，
+下标只是它此刻的位置，随时可能变）。**id 找不到就直接失败并告警 `LIGHT_ID_UNKNOWN`，
+绝不退回下标** —— 那会改到另一盏灯上，比什么都没发生严重得多（调用者拿的可能是上一轮场景的 id）。
+重名不静默改名：后出现的那个降级成"没有 id"并告警 `LIGHT_DUPLICATE_ID`。
+
+**绑定灯具不是库的概念**。一盏灯挂在哪件家具上、家具动了灯怎么跟着动，都由调用者算：
+用物件矩阵乘一个相对偏移得到世界位姿，再 `setLights({ id:'shade', pos, rot })` 发进来。
+库永远只看见一条扁平的槽位表（`lights.ts` 开头那段话就是这件事）。
 
 | 改动 | 代价 |
 |---|---|
@@ -1182,12 +1192,12 @@ CPU/GPU——GPU 查询还有驱动开销），`stats.frame` 读到全零、`sta
 | `dynamic` | 可动标记 | `true` = 永不进合批 |
 | `setLights` | 光照输入 | 按槽位增量改数值；关灯 = `intensity:0`，不重编译 |
 | `setRender` / `getRenderState` | 渲染参数 | 管线 + 画质 + 成像；`imaging` 读回环境与背景，快照不缓存 |
-| 灯槽 `slot` | light slot | 数量与 type 在 `setScene` 定死；空槽 `null` |
+| 灯槽 `slot` / `id` | light slot | 数量与 type 在 `setScene` 定死；空槽 `null`。`id` 是稳定寻址键（`setLights` 优先认它） |
 | `aGlow` | 逐实例自发光 | vec4 = rgb + 强度，灯具亮灭用，不拆组 |
 | IBL | 环境光照 | 全场景一张，只有方向没有位置，**不判断内外** |
 | `uvMeters` | UV 物理尺度 | 一个 UV 单位等于多少米；缺省由 bbox 推断 |
 | `uv:'box'` | 内建材质不吃资产 UV | 按顶点法线做**米制**盒式投影写进 `uv1`；资产自己的 uv 只留给文件贴图 |
-| `describe().lights` | 光源编辑器 | 槽位 / 类型 / 可编辑字段（`LIGHT_FIELDS`）/ 范围（`LIGHT_RANGES`）/ **当前值**；增删灯不在其中 |
+| `describe().lights` | 光源编辑器 | `id` / 槽位 / 类型 / 可编辑字段（`LIGHT_FIELDS`）/ 范围（`LIGHT_RANGES`）/ **当前值**；增删灯不在其中 |
 | `kind:'skinned'` | 骨骼件 | 收养整棵子树，不实例化、不剔视锥、不 dispose 子树 |
 | `pivot` | 枢轴 | 局部点，矩阵绕它生效；门/窗铰链用 |
 | `shadowUpdateHz` | 阴影节流 | 阴影更新频率可低于渲染帧率，动画期建议 15 |

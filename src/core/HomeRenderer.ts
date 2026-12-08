@@ -328,7 +328,7 @@ export class HomeRenderer {
         ];
       }
       return {
-        slot: e.slot, type: e.type,
+        slot: e.slot, id: e.id, type: e.type,
         castShadow: (e.light as { castShadow?: boolean }).castShadow === true,
         value,
       };
@@ -578,7 +578,7 @@ export class HomeRenderer {
   /** 调试口：内建灯的运行时快照。示例的验收脚本要断言"投影真的开着"，
    *  而灯对象是库私有的 —— 从外面只能看到"画面不对"，看不到为什么。 */
   get lightsDebug(): readonly {
-    slot: number; type: string; visible: boolean; castShadow: boolean; intensity: number;
+    slot: number; id: string | null; type: string; visible: boolean; castShadow: boolean; intensity: number;
     position: [number, number, number]; shadowMap: number | null;
     shadowAutoUpdate: boolean | null; shadowNeedsUpdate: boolean | null;
   }[] {
@@ -592,6 +592,7 @@ export class HomeRenderer {
       };
       return {
         slot: e.slot,
+        id: e.id,
         type: e.type,
         visible: l.visible,
         castShadow: (l as { castShadow?: boolean }).castShadow ?? false,

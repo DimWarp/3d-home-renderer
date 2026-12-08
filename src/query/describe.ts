@@ -132,7 +132,9 @@ export interface DescribeLightField {
 }
 
 export interface DescribeLight {
-  /** `IR.lights.slots` 的下标，`setLights({slot})` 用它 */
+  /** IR 里的稳定 id；没写（或重复被降级）时是 null。**优先用它寻址** */
+  id: string | null;
+  /** `IR.lights.slots` 的下标，`setLights({slot})` 用它（没 id 时只能靠它） */
   slot: number;
   type: 'sun' | 'spot' | 'point' | 'area' | 'hemi';
   /** 当前值（库坐标：米 / Z-up；角度弧度）。形状随类型而定 */
@@ -332,7 +334,7 @@ const BUCKET_LABEL = Object.fromEntries(RENDER_BUCKETS.map((b) => [b.key, b.labe
  */
 export function describeLights(
   slots: readonly ({
-    slot: number; type: DescribeLight['type']; castShadow: boolean;
+    slot: number; id?: string | null; type: DescribeLight['type']; castShadow: boolean;
     value: DescribeLight['value'];
   } | null)[],
 ): DescribeLight[] {
@@ -370,7 +372,10 @@ export function describeLights(
     if (keys.has('penumbra')) {
       fields.push({ key: 'penumbra', type: 'float', min: r('penumbra')[0], max: r('penumbra')[1], step: r('penumbra')[2] });
     }
-    return { slot: l.slot, type: l.type, value: l.value, fields, castShadow: l.castShadow, off: l.value.intensity <= 0 };
+    return {
+      slot: l.slot, id: l.id ?? null, type: l.type, value: l.value, fields,
+      castShadow: l.castShadow, off: l.value.intensity <= 0,
+    };
   });
 }
 

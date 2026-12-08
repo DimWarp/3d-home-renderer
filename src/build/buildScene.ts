@@ -26,8 +26,10 @@ import type { BakedSurface, BakeSpec } from '../materials/surface/bake.js';
  * 想把灯关掉就写 `intensity: 0` —— 槽位还在，开回来只是改一个 uniform。
  */
 export interface BuiltLight {
-  /** `IR.lights.slots` 里的下标，`setLights` 用它寻址 */
+  /** `IR.lights.slots` 里的下标，`setLights` 用它寻址（也能用 `id`） */
   slot: number;
+  /** 稳定 id；IR 没写（或重复被降级）时是 null */
+  id: string | null;
   type: LightType;
   /** 真正的 three 灯对象（sun 的 `target` 也在场景里，单独一个对象） */
   light: Object3D;
@@ -620,7 +622,7 @@ export function buildScene(
         light.shadow.normalBias = 0.03;
         freezeIfOff(light, slot.intensity);
         lights.add(light, light.target);
-        lightSlots[i] = { slot: i, type: 'sun', light, dir: dir.clone(), shadow: slot.shadow };
+        lightSlots[i] = { slot: i, id: slot.id, type: 'sun', light, dir: dir.clone(), shadow: slot.shadow };
         sunInfo = { dir: dir.clone(), color: new Color(slot.color), intensity: slot.intensity };
         break;
       }
@@ -650,7 +652,7 @@ export function buildScene(
         light.shadow.normalBias = 0.02;
         freezeIfOff(light, slot.intensity);
         lights.add(light, light.target);
-        lightSlots[i] = { slot: i, type: 'spot', light, dir: null, shadow: slot.shadow };
+        lightSlots[i] = { slot: i, id: slot.id, type: 'spot', light, dir: null, shadow: slot.shadow };
         break;
       }
       case 'point': {
@@ -676,7 +678,7 @@ export function buildScene(
         }
         freezeIfOff(light, slot.intensity);
         lights.add(light);
-        lightSlots[i] = { slot: i, type: 'point', light, dir: null, shadow: slot.shadow };
+        lightSlots[i] = { slot: i, id: slot.id, type: 'point', light, dir: null, shadow: slot.shadow };
         break;
       }
       case 'hemi': {
@@ -687,7 +689,7 @@ export function buildScene(
            Y-up 假设。世界是 Z-up，不改的话天顶永远在 +y，skyColor / groundColor 上下颠倒。 */
         light.position.set(0, 0, 1);
         lights.add(light);
-        lightSlots[i] = { slot: i, type: 'hemi', light, dir: null, shadow: false };
+        lightSlots[i] = { slot: i, id: slot.id, type: 'hemi', light, dir: null, shadow: false };
         break;
       }
       case 'area': {
@@ -707,7 +709,7 @@ export function buildScene(
           light.position.set(...slot.pos);
         }
         lights.add(light);
-        lightSlots[i] = { slot: i, type: 'area', light, dir: null, shadow: false };
+        lightSlots[i] = { slot: i, id: slot.id, type: 'area', light, dir: null, shadow: false };
         break;
       }
     }

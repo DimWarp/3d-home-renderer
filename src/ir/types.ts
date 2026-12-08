@@ -323,6 +323,18 @@ export interface IRItem {
 export type LightType = 'sun' | 'area' | 'point' | 'spot' | 'hemi';
 
 export interface IRLight {
+  /**
+   * 稳定 id（可选）。**推荐给**：`setLights` 既认下标也认 id，用 id 寻址才不怕
+   * "往场景中间插一件物件 / 插一盏灯"导致后面所有槽位整体漂移。
+   *
+   * 不要求全场景都写：没写 id 的槽位只能按下标寻址。id 在场景内必须唯一，
+   * 重复的会被 `normalizeIR` 告警并降级成"这个槽位没有 id"（不会静默改名，
+   * 因为改名会让调用者手里的 id 悄悄指向另一盏灯）。
+   *
+   * 与"灯是不是绑在物件上"无关：绑定是调用者的概念（把灯的 `pos`/`rot`
+   * 从物件矩阵算出来再发 `setLights`），库只看见一个带 id 的扁平槽位。
+   */
+  id?: string;
   type: LightType;
   color?: string | number;
   /**
@@ -370,7 +382,7 @@ export interface IRLight {
 }
 
 export interface IRLights {
-  /** 固定槽位；数量与 type 在 setScene 时定死 */
+  /** 固定槽位；数量与 type 在 setScene 时定死。每槽可带稳定 `id` */
   slots: (IRLight | null)[];
   /** 阴影拟合中心；缺省取相机前方 */
   shadowFocus?: [number, number, number] | null;

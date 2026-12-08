@@ -23,8 +23,15 @@ import type { Warning } from '../ir/normalize.js';
 
 /** 单个灯槽的增量修改。字段缺省 = 不改 */
 export interface LightSlotPatch {
+  /**
+   * IR 里的稳定 id。**给了就优先按 id 找**，找不到才退回 `slot` 下标。
+   *
+   * 为什么两种都要：id 才是不怕"中间插了一盏灯"的寻址方式，但老调用者手里
+   * 只有下标。两个都给且互相矛盾时，以 id 为准（id 是调用者的意图，下标可能已经漂了）。
+   */
+  id?: string;
   /** `IR.lights.slots` 的下标 */
-  slot: number;
+  slot?: number;
   /** 0 = 关掉这盏灯（槽位仍在，开回来只改一个 uniform） */
   intensity?: number;
   color?: string | number;
@@ -142,20 +149,41 @@ export function applyLights(built: BuiltScene | null, patch: LightsPatch, warn: 
   if (!slots?.length) return out;
 
   for (const p of slots) {
-    const path = `setLights.slots.${p && typeof p.slot === 'number' ? p.slot : '?'}`;
-    if (!p || typeof p !== 'object' || !isNum(p.slot) || !Number.isInteger(p.slot)) {
-      push(emit, 'LIGHT_BAD_SLOT', path, '灯槽项缺整数 slot');
+    const path = `setLights.slots.${p && typeof p === 'object' && typeof p.id === 'string'
+      ? p.id : (p && typeof p.slot === 'number' ? p.slot : '?')}`;
+    if (!p || typeof p !== 'object') {
+      push(emit, 'LIGHT_BAD_SLOT', path, '灯槽项要是对象（给 id 或 slot）');
       continue;
     }
-    const entry = built.lights[p.slot];
+    const hasId = typeof p.id === 'string' && p.id.length > 0;
+    const hasSlot = isNum(p.slot) && Number.isInteger(p.slot);
+    if (!hasId && !hasSlot) {
+      push(emit, 'LIGHT_BAD_SLOT', path, '灯槽项缺 id 或整数 slot');
+      continue;
+    }
+    /* 按 id 找优先：调用者拿的是"哪一盏灯"，下标只是它的位置，随时可能变 */
+    let index = -1;
+    if (hasId) {
+      index = built.lights.findIndex((e) => e !== null && e.id === (p.id as string));
+      if (index < 0) {
+        /* id 找不到就直接失败，**不退回下标** —— 那样会改到另一盏灯上，
+           比"什么都没发生"严重得多（调用者拿的是旧场景的 id）。 */
+        push(emit, 'LIGHT_ID_UNKNOWN', path,
+          `没有 id 为 "${p.id}" 的灯（换了场景？这份 id 来自上一轮的 setScene）`);
+        continue;
+      }
+    } else {
+      index = p.slot as number;
+    }
+    const entry = built.lights[index];
     if (!entry) {
       push(emit, 'LIGHT_SLOT_EMPTY', path,
-        `槽位 ${p.slot} ${built.lights.length > p.slot ? '是空的' : `超出范围（共 ${built.lights.length} 个）`}`);
+        `槽位 ${index} ${built.lights.length > index ? '是空的' : `超出范围（共 ${built.lights.length} 个）`}`);
       continue;
     }
 
     for (const key of Object.keys(p)) {
-      if (key === 'slot') continue;
+      if (key === 'slot' || key === 'id') continue;
       if (FIXED_FIELDS.has(key)) {
         push(emit, 'LIGHT_FIXED_AT_SCENE', `${path}.${key}`,
           '灯的类型在 setScene 时定死（改它会全场景重编译）；投影走 shadow，关灯用 intensity: 0');
