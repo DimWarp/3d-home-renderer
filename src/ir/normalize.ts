@@ -229,6 +229,8 @@ export interface NormalizedFog {
     rect: [number, number, number, number];
     softness: number;
   } | null;
+  /** 挡光轴的轴对齐盒（最多 8 个）；空数组 = 不挡 */
+  blockers: Array<[[number, number, number], [number, number, number]]>;
 }
 
 export interface NormalizedIR {
@@ -918,6 +920,25 @@ export function normalizeIR(ir: IR): { ir: NormalizedIR; warnings: Warning[] } {
     });
   }
 
+  /* 光轴遮挡体：最多 8 个（着色器里是定长数组）。非法条目跳过并告警，
+     不要因为一条坏数据把整组光轴关掉。 */
+  const blockRaw = Array.isArray(fogRaw.blockers) ? fogRaw.blockers : [];
+  const fogBlockers: NormalizedFog['blockers'] = [];
+  for (let i = 0; i < blockRaw.length && fogBlockers.length < 8; i++) {
+    const item = blockRaw[i];
+    const boxv = isObj(item) ? item.box : item;
+    const lo = Array.isArray(boxv) ? num3(boxv[0]) : null;
+    const hi = Array.isArray(boxv) ? num3(boxv[1]) : null;
+    if (lo && hi && lo[0] < hi[0] && lo[1] < hi[1] && lo[2] < hi[2]) fogBlockers.push([lo, hi]);
+    else {
+      warnings.push({
+        code: 'FOG_BAD_BLOCKER',
+        path: `atmosphere.fog.blockers[${i}]`,
+        message: '不是合法的 [min,max]，已跳过',
+      });
+    }
+  }
+
   const fogDensity = Math.max(0, num(fogRaw.density, hasFogSection ? 0.012 : 0));
   const fogShaft = Math.max(0, num(fogRaw.shaftGain, 0.16));
   if (fogDensity > 0 && fogShaft > 0 && !fogAperture) {
@@ -936,6 +957,7 @@ export function normalizeIR(ir: IR): { ir: NormalizedIR; warnings: Warning[] } {
       haze: typeof fogRaw.haze === 'string' || typeof fogRaw.haze === 'number' ? fogRaw.haze : '#20242e',
       box: fogBox,
       aperture: fogAperture,
+      blockers: fogBlockers,
     } satisfies NormalizedFog,
   };
 

@@ -39,6 +39,15 @@ export const FogShader = {
     uWinRect: { value: new Vector4(0, 0, 0, 0) },
     uWinSoft: { value: 0.25 },
     uHasWin: { value: 0 },
+    /* 太阳的阴影贴图：光轴要能被墙 / 关着的门挡住。
+       窗口遮罩只回答"这个点连不连得通窗户"，回答不了"中间有没有东西挡着" ——
+       隔断墙和关着的门就在那条通道上，但遮罩看不见它们。 */
+    /* 光轴遮挡体（射线-盒求交）：最多 8 个轴对齐盒。
+       不用阴影贴图采样 —— 那个要额外一个 sampler2D，实测在部分真实 GPU 上
+       会让整趟雾 pass 失效（雾彻底消失）。纯算术各后端一致。 */
+    uBlockMin: { value: Array.from({ length: 8 }, () => new Vector3(1e9, 1e9, 1e9)) },
+    uBlockMax: { value: Array.from({ length: 8 }, () => new Vector3(-1e9, -1e9, -1e9)) },
+    uBlockCount: { value: 0 },
   },
   vertexShader: QUAD_VERT,
   fragmentShader: /* glsl */ `
@@ -119,6 +128,30 @@ export const FogShader = {
       return mx * my;
     }
 
+    uniform vec3 uBlockMin[8];
+    uniform vec3 uBlockMax[8];
+    uniform float uBlockCount;
+
+    /* 从 p 朝太阳走，是否被某个遮挡盒挡住。
+       slab 法：把射线分别投到三对平行平面上求区间，三段区间的交集非空即命中。
+       光轴用平均法算（不积分路径），所以只要"这条通道上有东西"就够了，
+       不需要真实的进入距离。 */
+    float blockerMask(vec3 p) {
+      if (uBlockCount < 0.5) return 1.0;
+      vec3 inv = 1.0 / (uSunDir + step(abs(uSunDir), vec3(1e-6)) * 1e-6);
+      for (int i = 0; i < 8; i++) {
+        if (float(i) >= uBlockCount) break;
+        vec3 ta = (uBlockMin[i] - p) * inv;
+        vec3 tb = (uBlockMax[i] - p) * inv;
+        vec3 tn = min(ta, tb);
+        vec3 tf = max(ta, tb);
+        float t0 = max(max(tn.x, tn.y), max(tn.z, 0.002));
+        float t1 = min(min(tf.x, tf.y), tf.z);
+        if (t1 > t0) return 0.0;
+      }
+      return 1.0;
+    }
+
     /* 体积盒进出点。视线分量接近 0 时 1/0 会出 inf，再乘上 (lo-o) 就是 NaN，
        所以给分量垫一个极小的正偏移。 */
     vec2 roomBox(vec3 o, vec3 d) {
@@ -193,7 +226,7 @@ export const FogShader = {
            实心项取 0.32 而不是 1.0：value noise 三次方的均值大约就是这个量级，
            这样拖滑杆时整体亮度基本不变，变的只有"结构"。 */
         float shaftN = mix(pow(vs, 3.0), 0.32, uUniform);
-        shaft += windowMask(p) * shaftN * stepLen;
+        shaft += windowMask(p) * blockerMask(p) * shaftN * stepLen;
       }
 
       dens *= uDensity;

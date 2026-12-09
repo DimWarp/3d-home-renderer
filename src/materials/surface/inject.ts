@@ -210,9 +210,7 @@ export function applyExtensions(mat: MeshStandardMaterial, ext: Extensions): boo
     uTexScale: { value: Math.max(0, surface?.texScale ?? 1) },
     uTexRot: { value: surface?.texRotation ?? 0 },
     uUvMeters: { value: new Vector2(uvMet[0], uvMet[1]) },
-    /* 木材内核的形状常量（见 bases.ts 的 WOOD_SHAPE）。
-       临时：允许 `globalThis.__H3D_WOOD_SHAPE` 覆盖，用于一次性对比多组参数；
-       调定期结束后删掉这段覆盖，只留常量。 */
+    /* 木材内核的形状常量（见 bases.ts 的 WOOD_SHAPE） */
     uWd: { value: new Vector4(...woodShape().slice(0, 4)) },
     uWd2: { value: new Vector4(...woodShape().slice(4)) },
     uDetScale: { value: detail?.scale ?? 0 },

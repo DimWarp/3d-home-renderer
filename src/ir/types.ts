@@ -453,6 +453,24 @@ export interface IRFog {
   box?: [[number, number, number], [number, number, number]] | null;
   /** 光从哪进来；缺省不投影光轴（等同 shaftGain = 0） */
   aperture?: IRFogAperture | null;
+  /**
+   * 挡光轴的实体（轴对齐盒，世界坐标，最多 8 个）。
+   *
+   * 光轴只认 `aperture` 那个窗口矩形：它回答"这个点连不连得通窗户"，回答不了
+   * "中间有没有墙"。隔断、关着的门就在那条通道上，不登记进来光柱会直接穿过去。
+   *
+   * 为什么是盒子而不是阴影贴图：采样阴影贴图要在雾的片元着色器里多一个
+   * `sampler2D`，实测在部分真实 GPU 上会让**整趟雾 pass 失效**（雾彻底消失，
+   * 而 SwiftShader 上看不出来）。射线-盒求交是纯算术，各后端行为一致。
+   * 代价是遮挡体要显式列出来，不像阴影贴图那样自动包含所有投影物。
+   */
+  blockers?: IRFogBlocker[] | null;
+}
+
+/** 光轴遮挡体：一个轴对齐盒 */
+export interface IRFogBlocker {
+  /** [min, max]，与 `box` / 场景几何同一套坐标（Z-up） */
+  box?: [[number, number, number], [number, number, number]];
 }
 
 export interface IRAtmosphere {

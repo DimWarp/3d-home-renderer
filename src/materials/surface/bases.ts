@@ -51,33 +51,31 @@ export interface BaseDef {
 }
 
 /**
- * 木材内核的**形状常量**（临时：调参期从 `globalThis.__H3D_WOOD_SHAPE` 覆盖）。
+ * 木材内核的**形状常量**。
  *
- * 这 8 个数决定木纹长什么样，但都不该由终端用户调 —— 它们是"这块料是哪一种木头"。
- * 现在开放出来是为了在一组参数上做视觉对比，选好之后把数值写死回这里、删掉覆盖。
+ * 这 8 个数决定木纹长什么样，不该由终端用户调 —— 它们是"这块料是哪一种木头"。
+ * 数值来自一轮视觉对比后选定的一组（临时调参面板已删）。
  *
  *   wf / wt   扭曲场在板长 / 板宽方向的周期数（决定年轮包卷的急缓）
- *   wamp      扭曲幅度倍率（缺省 1 = legacy 的 ×uP.y）
+ *   wamp      扭曲幅度倍率（legacy 是 ×uP.y）
  *   w2a       第二项"顺纹波浪"的幅度
  *   w2f / w2g 第二项波浪的频率（板长 / 板宽）
- *   early     早材→晚材的过渡起点（0.45 起变深；小 = 晚材更宽、纹更黑）
+ *   early     早材→晚材的过渡起点（小 = 晚材更宽、纹更黑）
  *   figA      顺纹对比度（越大条纹越花）
  */
 export const WOOD_SHAPE = {
-  wf: 2, wt: 6, wamp: 1, w2a: 0.35,
-  w2f: 1, w2g: 3, early: 0.45, figA: 0.6,
+  wf: 2, wt: 11, wamp: 0.4, w2a: 0.12,
+  w2f: 1.2, w2g: 8, early: 0.17, figA: 0.46,
 } as const;
 
 /**
- * 当前生效的木材形状。缺省是 `WOOD_SHAPE`；存在 `globalThis.__H3D_WOOD_SHAPE`
- * 时逐字段覆盖（临时调参用，固化后删掉这个函数）。
+ * 打包成两个 vec4（uWd / uWd2）。
  *
  * 放在这里而不是 inject：**烘焙器也要用**。烘焙按「内核 + 颜色 + 参数 + seed + bump」
  * 做缓存键，形状常量不在键里的话，改了形状仍会命中旧贴图 —— 表现就是"怎么调都没变化"。
  */
 export function woodShape(): [number, number, number, number, number, number, number, number] {
-  const o = (globalThis as { __H3D_WOOD_SHAPE?: Partial<typeof WOOD_SHAPE> }).__H3D_WOOD_SHAPE ?? {};
-  const v = { ...WOOD_SHAPE, ...o };
+  const v = WOOD_SHAPE;
   return [v.wf, v.wt, v.wamp, v.w2a, v.w2f, v.w2g, v.early, v.figA];
 }
 

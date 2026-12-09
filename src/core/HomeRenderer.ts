@@ -633,6 +633,14 @@ export class HomeRenderer {
    * 坏值逐项跳过并告警，不影响同一批里别的键（**不是整批否决**：手写 JSON 里
    * 一个拼写错误不该让整份设置失效）。
    */
+  /**
+   * 光轴遮挡体（世界坐标的轴对齐盒，`[min, max]`）。
+   *
+   * 门开了、墙拆了这类运行时变化走这里 —— 不用重建管线，也不用改 IR。
+   * 传 `null` 或空数组等于"什么都不挡"。最多 8 个，超出的忽略。
+   * 语义是"从这一点朝太阳看，通道上有没有东西"，所以盒子不需要精确包住墙体：
+   * 挡住光的那一面在正确位置就够了。
+   */
   setRender(patch: RenderPatch): readonly Warning[] {
     this.#assertAlive();
     const warnings: Warning[] = [];
@@ -886,7 +894,7 @@ export class HomeRenderer {
         scene,
         camera,
         fog: ir?.atmosphere.fog ?? {
-          density: 0, shaftGain: 0, uniform: 0.45, haze: '#20242e', box: null, aperture: null,
+          density: 0, shaftGain: 0, uniform: 0.45, haze: '#20242e', box: null, aperture: null, blockers: [],
         },
         boxMin: this.#boxMin,
         boxMax: this.#boxMax,
@@ -1184,3 +1192,4 @@ export class HomeRenderer {
     return null;
   }
 }
+

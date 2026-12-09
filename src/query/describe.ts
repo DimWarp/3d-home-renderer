@@ -321,7 +321,7 @@ const RENDER_SECTIONS: ParamSection[] = [
   { key: 'shadow', label: '阴影', bucket: 'light' },
   { key: 'ao', label: '环境光遮蔽', bucket: 'post', toggle: { key: 'aoStrength', off: 0 } },
   { key: 'bloom', label: '辉光', bucket: 'post', toggle: { key: 'bloomOn', off: false } },
-  { key: 'fog', label: '雾与光轴', bucket: 'post', toggle: { key: 'fogOn', off: false } },
+  { key: 'fog', label: '雾', bucket: 'post', toggle: { key: 'fogOn', off: false } },
   { key: 'dof', label: '景深', bucket: 'post', toggle: { key: 'dofOn', off: false } },
   { key: 'res', label: '分辨率', bucket: 'res' },
 ];
@@ -603,7 +603,7 @@ export function describeRenderer(
       persist: 'view', affects: 'regroup', cost: 'medium', requires: ['bloomOn'],
     }),
     R({
-      key: 'fogOn', label: '雾与光轴', section: 'fog', type: 'bool',
+      key: 'fogOn', label: '雾', section: 'fog', type: 'bool',
       def: DEFAULT_PIPELINE.fogOn, value: current.fogOn,
       persist: 'view', affects: 'regroup', cost: 'medium',
       note: 'IR 的 atmosphere.fog.density=0 时也会自动摘掉',

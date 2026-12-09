@@ -114,7 +114,7 @@ test('describe() 给出纹样出厂参数（调用者不该自己抄一张表）
 test('sections：每个 render 参数都归到某个大项，大项顺序 = 面板顺序', () => {
   const d = describeMod.describeRenderer();
   assert.deepEqual(d.sections.map(s => s.label),
-    ['影调', '环境光', '背景', '阴影', '环境光遮蔽', '辉光', '雾与光轴', '景深', '分辨率']);
+    ['影调', '环境光', '背景', '阴影', '环境光遮蔽', '辉光', '雾', '景深', '分辨率']);
   /* 桶和节不能同名：面板上会连出两行一样的字，看着像 bug */
   for (const sec of d.sections) {
     const bucket = d.buckets.find((b) => b.key === sec.bucket);

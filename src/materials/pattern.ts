@@ -196,6 +196,12 @@ export const PATTERN_GLSL = /* glsl */ `
      互斥是数据结构决定的，不是这里的 if 顺序 —— 三选一，同一时刻只有一个成立。 */
   uniform float uPatPose;
 
+  /* 倒角坡宽相对"缝宽 + 2.5mm"的倍率。颜色线（cover/halo）按缝宽走、不吃这个数，
+     所以调它只改色线两边的凹凸范围，中间那条暗线宽度不变。
+     1.0 是标定时的样子（坡宽 ≈ 0.9 缝宽 + 2.5mm）；2/3 让坡更窄更陡 = 更锐利。
+     注意坡窄了屏幕上占的像素更少，珠光锯齿的门槛（gLod）也会更早碰到。 */
+  const float H3D_BEVEL = 0.6667;
+
   /* cover ：缝口的覆盖率   → 用缝色替换多少
      halo  ：缝外围的软暗带 → 只给 10% 权重，倒角不该被染成实心色
      gradQ ：高度对 q（米）的**解析梯度**（无量纲）→ 直接进法线，不用 dFdx
@@ -205,7 +211,8 @@ export const PATTERN_GLSL = /* glsl */ `
   /* poseAngle / poseCenter：只有"跟随旋转"会用到 —— 基底纹理要绕板心转一个角，
      颜色走 poseDq（位移形式），法线/整体凹凸靠这两个量在注入段做同一变换。
      没有旋转时 poseAngle = 0，注入段直接跳过（不引入分支代价）。
-     poseFade：离板缝 3 像素内衰减到 0，给整体凹凸那层"在缝边收手"用。绕板心转
+     poseFade：离板缝 3 像素内衰减到 0，**只**给整体凹凸那层"在缝边收手"用
+     （颜色层不乘它，见下面两处的注释）。绕板心转
      意味着采样坐标在板边不连续，而那一层的法线吃 dFdx(噪声)——不连续处导数是
      尖峰，缝边会排出一串锯齿。收的是**这一层的输出**（不是采样位置：把 0.8m 的
      位移摊到几像素上，导数只会更大）。 */
@@ -275,7 +282,7 @@ export const PATTERN_GLSL = /* glsl */ `
 
       /* 倒角与解析梯度：方向取"最近的那条边"的局部轴，再转回 q。
          横板：q = W·R(+45)·loc；竖板：loc 是 p 的转置，轴交换一次。 */
-      float Wh = seam * 0.90 + 0.0025;
+      float Wh = (seam * 0.90 + 0.0025) * H3D_BEVEL;
       float Hh = min(0.0016 + max(0.0, seam - 0.005) * 0.08, 0.0026) * smoothstep(0.0, 0.35, uPatP.w);
       float pt = clamp(dC / Wh, 0.0, 1.0);
       vec2 axis = dX <= dY
@@ -336,8 +343,11 @@ export const PATTERN_GLSL = /* glsl */ `
            · 整体凹凸的法线吃 dFdx(噪声)，采样位置一跳，导数是尖峰 → 珠光锯齿。
            收位移（不是收结果）对贴图是安全的：过渡带里只是沿一个方向把纹理糊一下，
            宽度就两三个像素，压在缝里看不见。远景整块板不到 3 像素时自然整体淡出。 */
+        /* poseFade 只给**整体凹凸**那层收手（见函数头）。颜色这一层必须完整变换：
+           乘上 fade 等于在缝两侧各铺一条 3×AA 宽的过渡带，采样坐标在带里于两种
+           姿态之间插值 —— 纹理被挤平、导数变大、mip 掉级，看着就是缝边糊一圈。 */
         poseFade = smoothstep(0.0, 3.0 * fd, dC);
-        poseDq = (prRot - pvRot) * poseFade;
+        poseDq = prRot - pvRot;
         /* 整层旋转是转置（反射），角度跟着镜像；否则细节层的世界旋转方向会反 */
         poseAngle = uPatRot > 0.5 ? phi : -phi;
         poseCenter = uPatRot > 0.5 ? cQ.yx : cQ;
@@ -443,7 +453,7 @@ export const PATTERN_GLSL = /* glsl */ `
        折线版的坡度是常数，缝一宽就成两条硬棱，像机加工削出来的角。
        坡宽跟着缝走（缝宽了倒角也得宽，否则 19mm 配 5mm 坡就是刀口），
        坡深封顶 —— 真实板边倒角只有一两毫米。 */
-    float W = seam * 0.90 + 0.0025;
+    float W = (seam * 0.90 + 0.0025) * H3D_BEVEL;
     float H = min(0.0016 + max(0.0, seam - 0.005) * 0.08, 0.0026) * smoothstep(0.0, 0.35, uPatP.w);
     float pt = clamp(dGeo / W, 0.0, 1.0);
     /* 高度剖面 h(t) = -H·(0.5 + 0.5·cos(πt))，t=0 缝底、t=1 板面。
@@ -518,7 +528,8 @@ export const PATTERN_GLSL = /* glsl */ `
         /* 3 棋盘格错位旋转：按格子奇偶隔一块转 90°（确定性，不是随机） */
         if (mod(cx + ry, 2.0) > 0.5) pr = vec2(pr.y, -pr.x);
       }
-      poseDq = (pr - pv) * poseFade;
+      /* 同人字拼：颜色层不乘 poseFade（理由见上） */
+      poseDq = pr - pv;
       if (uPatRot > 0.5) poseDq = poseDq.yx;
     }
   }

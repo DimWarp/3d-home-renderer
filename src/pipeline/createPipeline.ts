@@ -197,6 +197,10 @@ export interface Pipeline {
    * 只写 uniform，不重建 pass，也不碰几何。
    */
   setSun(sun: PipelineContext['sun']): void;
+  /**
+   * 光轴遮挡体（轴对齐盒 `[min, max]`）。门开了、墙拆了这类**运行时变化**走这里，
+   * 不用重建管线。传 null / 空数组等于"什么都不挡"。
+   */
   /** 最近一帧的统计（composer 逐 pass 会重置 info，所以在末尾取一次） */
   readonly frame: { calls: number; triangles: number };
   /**
@@ -297,6 +301,28 @@ export function createPipeline(
   fu.uUniform.value = params.fogUniform;
   fu.uBoxMin.value = (fogParams.box ? new Vector3(...fogParams.box[0]) : ctx.boxMin.clone());
   fu.uBoxMax.value = (fogParams.box ? new Vector3(...fogParams.box[1]) : ctx.boxMax.clone());
+  /**
+   * 光轴遮挡体：写进定长数组，其余槽位保持"空盒"（min > max，永不命中）。
+   * 空盒而不是"少写几个"，是为了让着色器里那个定长循环读到确定的值 ——
+   * 跳过不写的话数组尾部还留着上一帧的盒子，门开一半时会看到光柱闪一下。
+   */
+  const writeBlockers = (list: readonly (readonly number[])[][] | null): void => {
+    const arr = list ?? [];
+    const n = Math.min(arr.length, 8);
+    const mins = fu.uBlockMin.value as Vector3[];
+    const maxs = fu.uBlockMax.value as Vector3[];
+    for (let i = 0; i < 8; i++) {
+      if (i < n) {
+        mins[i]!.fromArray(arr[i]![0]!);
+        maxs[i]!.fromArray(arr[i]![1]!);
+      } else {
+        mins[i]!.set(1e9, 1e9, 1e9);
+        maxs[i]!.set(-1e9, -1e9, -1e9);
+      }
+    }
+    (fu.uBlockCount as { value: number }).value = n;
+  };
+  writeBlockers(fogParams.blockers ?? null);
   if (fogParams.aperture) {
     const [n, u, v] = apertureAxes(fogParams.aperture.axis);
     fu.uWinNormal.value = n;
